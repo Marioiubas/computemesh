@@ -159,9 +159,10 @@ coordinator's state directory and `CMESH_LOG=debug` turns on verbose logs.
 The scheduler is a synchronous state machine with no I/O, so every rule is
 unit- and property-tested in isolation; the coordinator wraps it with TLS
 connections and a storage thread that group-commits state changes to
-SQLite. Workers run each task with `sh -c` in its own process group, keep
-the last 8 KiB of stdout/stderr, and kill the whole process tree on timeout,
-cancel or disconnect.
+SQLite. Workers run each task with `sh -c` in its own process group
+(`cmd /C` in its own Job Object on Windows), keep the last 8 KiB of
+stdout/stderr, and kill the whole process tree on timeout, cancel or
+disconnect.
 
 Read more:
 
@@ -182,7 +183,7 @@ Read more:
 | Event | What happens |
 |---|---|
 | Task exits non-zero | Retried (back of the queue) until `--attempts` failures, then `Failed` |
-| Task exceeds `--timeout` | Process tree killed (Unix); counts as a failed attempt |
+| Task exceeds `--timeout` | Process tree killed; counts as a failed attempt |
 | Worker crashes / disconnects | Its tasks are requeued at the front; no attempt used; after 5 such losses a task fails |
 | Worker freezes (no heartbeat for `--heartbeat-timeout`) | Evicted and treated like a disconnect |
 | Network partition | Coordinator evicts after 15 s, worker kills its tasks after 20 s; a task can briefly run twice |
@@ -208,11 +209,13 @@ see [SECURITY.md](SECURITY.md).
 
 ## Platforms
 
-Linux and macOS are tested in CI (unit and end-to-end tests). Windows is
-built and unit-tested in CI, but the end-to-end tests are Unix-only and
-**process-tree cleanup is not implemented on Windows**: tasks run under
-`cmd /C`, and on timeout, cancel or disconnect only that shell is killed,
-not processes it started. Job Objects are planned for 1.x.
+Linux, macOS and Windows are tested in CI (unit and end-to-end tests).
+On Windows tasks run under `cmd /C`, each in its own Job Object, so on
+timeout, cancel or disconnect every process the task started is killed,
+not just the shell (since 1.0.1; 1.0.0 killed only the shell). The
+Windows end-to-end suite (`tests/windows.rs`) covers process-tree cleanup;
+the broader scheduling and failure tests in `tests/mesh.rs` run on Unix
+only.
 
 ## Non-goals
 

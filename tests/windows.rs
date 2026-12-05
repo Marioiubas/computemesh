@@ -1,0 +1,299 @@
+//! Windows end-to-end tests: real coordinator, real worker, real `cmd` and
+//! PowerShell processes. They mirror the process-tree tests of
+//! `tests/mesh.rs` and check that a task's Job Object takes its whole tree
+//! down on timeout, cancel and worker disconnect.
+//!
+//! Commands avoid double quotes: the worker passes the command to `cmd /C`
+//! as one argument, and PowerShell scripts go through `-EncodedCommand`, so
+//! no quoting rules are involved.
+#![cfg(windows)]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use computemesh::client::Client;
+use computemesh::coordinator::{Coordinator, CoordinatorConfig, Credentials};
+use computemesh::protocol::{JobId, JobSpec, JobView, NodeInfo, TaskView};
+use computemesh::worker::{self, WorkerConfig};
+use tokio::task::JoinHandle;
+
+struct Mesh {
+    addr: SocketAddr,
+    fp: String,
+    creds: Credentials,
+    dir: PathBuf,
+    _tmp: tempfile::TempDir,
+    _handle: JoinHandle<anyhow::Result<()>>,
+}
+
+async fn coordinator() -> Mesh {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let mut cfg = CoordinatorConfig::new(&dir);
+    cfg.heartbeat_timeout = Duration::from_secs(5);
+    let c = Coordinator::bind("127.0.0.1:0", cfg).await.unwrap();
+    Mesh {
+        addr: c.local_addr(),
+        fp: c.fingerprint().to_string(),
+        creds: c.credentials().clone(),
+        dir,
+        _tmp: tmp,
+        _handle: tokio::spawn(c.run()),
+    }
+}
+
+fn node(name: &str, slots: u32) -> NodeInfo {
+    NodeInfo {
+        name: name.into(),
+        os: "test".into(),
+        arch: "test".into(),
+        cpus: slots,
+        slots,
+        mem_mb: 4096,
+        tags: vec![],
+    }
+}
+
+fn spawn_worker(m: &Mesh, info: NodeInfo) -> JoinHandle<anyhow::Result<()>> {
+    let mut cfg = WorkerConfig::new(m.addr.to_string(), &m.fp, &m.creds.worker_token, info);
+    cfg.heartbeat = Duration::from_millis(100);
+    tokio::spawn(worker::run(cfg))
+}
+
+fn job(command: &str, n: i64) -> JobSpec {
+    JobSpec {
+        name: "test".into(),
+        command: command.into(),
+        start: 1,
+        end: n,
+        step: 1,
+        cpus: 1,
+        min_mem_mb: 0,
+        mem_mb: 0,
+        require_tags: vec![],
+        max_attempts: 1,
+        timeout_secs: None,
+        cwd: None,
+        env: vec![],
+    }
+}
+
+async fn client(m: &Mesh) -> Client {
+    Client::connect(&m.addr.to_string(), &m.fp, &m.creds.admin_token)
+        .await
+        .unwrap()
+}
+
+async fn wait_for_workers(c: &mut Client, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while c.status().await.unwrap().0.len() < n {
+        assert!(Instant::now() < deadline, "workers never connected");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_done(c: &mut Client, id: JobId, limit: Duration) -> (JobView, Vec<TaskView>) {
+    let deadline = Instant::now() + limit;
+    loop {
+        let (job, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
+        if job.finished {
+            return (job, tasks);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job did not finish in time: {job:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Standard base64 (RFC 4648, padded), enough for `-EncodedCommand`.
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A `powershell` command line running `script`, with no quotes or spaces
+/// inside the encoded part.
+fn powershell(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!(
+        "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
+        base64(&utf16)
+    )
+}
+
+fn ps_quote(p: &Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\'', "''"))
+}
+
+/// A task command that starts a *grandchild* (cmd -> powershell ->
+/// powershell) which rewrites `dir\hb-<task index>` every 200 ms forever,
+/// while the task itself sleeps. If any process of the tree survives, the
+/// heartbeat file keeps coming back.
+fn heartbeat_tree(dir: &Path) -> String {
+    let grandchild = format!(
+        "while ($true) {{ Set-Content -LiteralPath (Join-Path {} ('hb-' + $env:CMESH_TASK_INDEX)) \
+         -Value (Get-Date).Ticks -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}",
+        ps_quote(dir)
+    );
+    let utf16: Vec<u8> = grandchild
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let child = format!(
+        "Start-Process -NoNewWindow -FilePath powershell -ArgumentList \
+         '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{}'; Start-Sleep -Seconds 300",
+        base64(&utf16)
+    );
+    powershell(&child)
+}
+
+fn heartbeats(dir: &Path, n: usize) -> Vec<PathBuf> {
+    (1..=n).map(|i| dir.join(format!("hb-{i}"))).collect()
+}
+
+/// Waits until every heartbeat file exists, i.e. every grandchild runs.
+async fn wait_for_files(files: &[PathBuf], limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while !files.iter().all(|f| f.exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "grandchild processes never started: {files:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Asserts that nothing rewrites the heartbeat files any more: deletes them
+/// (retrying while a dying writer may still hold one open), then checks that
+/// none reappears.
+async fn assert_tree_dead(files: &[PathBuf]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut left = 0;
+        for f in files {
+            if f.exists() && std::fs::remove_file(f).is_err() {
+                left += 1;
+            }
+        }
+        if left == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "heartbeat files still in use");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let back: Vec<_> = files.iter().filter(|f| f.exists()).collect();
+    assert!(back.is_empty(), "grandchild processes survived: {back:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn normal_task_captures_output_and_exit_code() {
+    let m = coordinator().await;
+    let _w = spawn_worker(&m, node("w", 2));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+
+    let mut j = job(
+        "echo out-%CMESH_TASK_INDEX%-%GREETING%& echo oops 1>&2& exit /b 3",
+        2,
+    );
+    j.env = vec![("GREETING".into(), "hi".into())];
+    let (id, _) = c.submit(j).await.unwrap();
+    let (v, tasks) = wait_done(&mut c, id, Duration::from_secs(20)).await;
+    assert_eq!(v.failed, 2, "{v:?}");
+    for t in &tasks {
+        let r = t.last.as_ref().unwrap();
+        assert_eq!(r.exit_code, Some(3), "{r:?}");
+        assert_eq!(r.stdout_tail.trim(), format!("out-{}-hi", t.index));
+        assert_eq!(r.stderr_tail.trim(), "oops");
+        assert!(r.error.is_none(), "{r:?}");
+    }
+
+    let (id, _) = c.submit(job("echo ok-{i}", 3)).await.unwrap();
+    let (v, tasks) = wait_done(&mut c, id, Duration::from_secs(20)).await;
+    assert_eq!(v.succeeded, 3, "{v:?}");
+    for t in &tasks {
+        let r = t.last.as_ref().unwrap();
+        assert_eq!(r.exit_code, Some(0));
+        assert_eq!(r.stdout_tail.trim(), format!("ok-{}", t.index));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_kills_the_whole_process_tree() {
+    let m = coordinator().await;
+    let _w = spawn_worker(&m, node("w", 1));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+
+    let mut j = job(&heartbeat_tree(&m.dir), 1);
+    // Long enough for two PowerShell start-ups on a slow CI machine.
+    j.timeout_secs = Some(20);
+    let (id, _) = c.submit(j).await.unwrap();
+    let files = heartbeats(&m.dir, 1);
+    wait_for_files(&files, Duration::from_secs(19)).await;
+
+    let (v, tasks) = wait_done(&mut c, id, Duration::from_secs(40)).await;
+    assert_eq!(v.failed, 1, "{v:?}");
+    let err = tasks[0].last.as_ref().unwrap().error.clone().unwrap();
+    assert!(err.contains("timed out"), "{err}");
+    assert_tree_dead(&files).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_kills_running_process_trees() {
+    let m = coordinator().await;
+    let _w = spawn_worker(&m, node("w", 2));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+
+    let (id, _) = c.submit(job(&heartbeat_tree(&m.dir), 2)).await.unwrap();
+    let files = heartbeats(&m.dir, 2);
+    wait_for_files(&files, Duration::from_secs(30)).await;
+
+    c.cancel(id).await.unwrap();
+    let (v, _) = wait_done(&mut c, id, Duration::from_secs(10)).await;
+    assert_eq!(v.cancelled, 2, "{v:?}");
+    assert_tree_dead(&files).await;
+
+    // The slots were released: the next job runs right away.
+    let (id2, _) = c.submit(job("echo next", 2)).await.unwrap();
+    let (v2, _) = wait_done(&mut c, id2, Duration::from_secs(10)).await;
+    assert_eq!(v2.succeeded, 2, "{v2:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_disconnect_kills_running_process_trees() {
+    let m = coordinator().await;
+    let doomed = spawn_worker(&m, node("doomed", 2));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+
+    let (_, _) = c.submit(job(&heartbeat_tree(&m.dir), 2)).await.unwrap();
+    let files = heartbeats(&m.dir, 2);
+    wait_for_files(&files, Duration::from_secs(30)).await;
+
+    // The worker's session ends (as on a lost connection): its task futures
+    // are dropped, which closes their job handles.
+    doomed.abort();
+    assert_tree_dead(&files).await;
+}

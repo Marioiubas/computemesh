@@ -59,11 +59,11 @@ exist) is also a failed attempt, with `error: "failed to start: …"`.
 
 ### A task exceeds `--timeout`
 
-The worker kills the task's whole process group (Unix) with SIGKILL and
-reports a failed attempt with `error: "timed out after Ns"`. It is retried
-like any other failure. **Windows:** only the `cmd` shell is killed;
-processes it started keep running (process-tree cleanup via Job Objects is
-planned for 1.x, see [ROADMAP](../ROADMAP.md)).
+The worker kills the task's whole process tree and reports a failed
+attempt with `error: "timed out after Ns"`. It is retried like any other
+failure. On Unix the tree is the task's process group, killed with
+SIGKILL. On Windows it is the task's Job Object (see
+[Process trees](#process-trees)).
 
 ### A worker crashes or its connection drops
 
@@ -74,7 +74,10 @@ attempt, but counts as a loss; after 5 losses the task is marked `Failed`
 (this stops a command that crashes every machine it runs on from taking the
 cluster down one by one). If the worker process survived (only the network
 dropped), it kills its running tasks as soon as it notices and reconnects
-as a new worker.
+as a new worker. If the worker process itself dies, Windows kills its tasks'
+process trees (the kernel closes the job handles); on Unix nothing kills
+them, the orphaned task processes run until they exit (or die writing to
+their closed stdout).
 
 Any result the old worker sends later is stale and ignored.
 
@@ -128,11 +131,11 @@ stays cancelled after a restart.
 The job is marked cancelled (committed before the CLI gets `ok`). Pending
 tasks become `Cancelled` immediately. Running tasks become `Cancelled` and
 their workers receive an `Abort`; the worker kills the task's process
-group and reports it, which frees the slots and memory it held. Nothing in a
-cancelled job is ever retried or requeued, including when a worker running
-one of its tasks is lost. A task that finishes successfully in the instant
+tree (see [Process trees](#process-trees)) and reports it, which frees the
+slots and memory it held. Nothing in a cancelled job is ever retried or
+requeued, including when a worker running one of its tasks is lost. A task that finishes successfully in the instant
 between cancel and abort keeps status `Cancelled` (its output is still
-stored). On Windows the abort kills only the shell.
+stored).
 
 ### Storage failure (disk full, I/O error, database locked)
 
@@ -163,6 +166,32 @@ fingerprint and new tokens; every worker must be restarted with them. Back
 up the state directory if that matters to you (see
 [security-model.md](security-model.md#files-and-permissions)).
 
+## Process trees
+
+A task's command usually starts other programs (`sh -c "blender …"`,
+`cmd /C "render.bat"`). The worker tracks the whole tree, not just the
+shell:
+
+* **Unix:** each task runs in its own process group; the worker kills the
+  group with `killpg(SIGKILL)`. A descendant that calls `setsid` or
+  `setpgid` leaves the group and escapes.
+* **Windows:** each task runs in its own Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The shell is created suspended,
+  assigned to the job and only then resumed, so it cannot start a process
+  outside the job; every descendant joins the job automatically and cannot
+  break away from it. Closing the job handle kills every process in it.
+  If the job cannot be created or the shell cannot be assigned to it, the
+  shell is killed before it runs and the attempt fails with
+  `error: "failed to start: cannot … job object: …"`; a task never runs
+  unconfined.
+
+The tree is killed on timeout, on cancel and when the worker's connection
+ends. After a task exits normally it is **not** killed, on either platform:
+background processes the task deliberately started keep running (on
+Windows the worker clears the job's kill-on-close limit before closing it).
+This keeps the 1.0 behaviour; if you want a clean machine after each task,
+have the task wait for or stop what it started.
+
 ## Limits worth knowing
 
 * **Output is a tail.** Only the last 8 KiB of stdout and of stderr is kept,
@@ -174,10 +203,10 @@ up the state directory if that matters to you (see
   last 256 bytes. Worst case for a million-task job is therefore roughly
   0.5 GiB of output instead of 16 GiB. The budget counter restarts with the
   coordinator, so it is approximate across restarts.
-* **Background processes.** On Unix the process group is killed on timeout,
-  abort and disconnect, but not after a task exits normally. A task that
-  leaves a daemon running and holding its stdout open keeps the task
-  "running" until the timeout.
+* **Background processes.** The process tree is killed on timeout,
+  abort and disconnect, but not after a task exits normally, on every
+  platform. A task that leaves a daemon running and holding its stdout open
+  keeps the task "running" until the timeout.
 * **Unplaceable jobs wait silently.** A job whose `--require`, `--min-mem`,
   `--mem` or `--cpus` no connected worker can satisfy stays pending until
   such a worker joins. Neither `submit` nor `status` warns about it in 1.0;

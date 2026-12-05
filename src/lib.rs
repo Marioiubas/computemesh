@@ -23,4 +23,6 @@ pub mod scheduler;
 pub mod storage;
 pub mod transport;
 mod util;
+#[cfg(windows)]
+mod winjob;
 pub mod worker;

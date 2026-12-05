@@ -37,6 +37,17 @@ tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Job Objects for process-tree cleanup (src/winjob.rs). Same version line as
+# tokio's, so no second copy is built.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 # Benchmarks use a plain `main` and std::time::Instant (no criterion), so they
 # add no dependencies. Run with `cargo bench`; see docs/benchmarks.md.
 [[bench]]
