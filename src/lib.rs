@@ -15,6 +15,7 @@
 //! [`scheduler`] is a pure state machine, [`coordinator`] and [`worker`] add
 //! the networking, and [`protocol`] defines the wire format.
 
+pub mod artifacts;
 pub mod client;
 pub mod coordinator;
 pub mod persist;

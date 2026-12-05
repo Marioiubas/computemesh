@@ -64,3 +64,8 @@ harness = false
 [profile.release]
 lto = "thin"
 strip = true
+
+# SHA-256 is many times slower unoptimised and the artifact-store tests hash
+# hundreds of MiB; optimising just this crate keeps `cargo test` fast.
+[profile.dev.package.sha2]
+opt-level = 3
