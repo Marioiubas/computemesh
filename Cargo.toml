@@ -1,0 +1,31 @@
+[package]
+name = "computemesh"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Turn the computers you own into a personal compute cluster: a hardware-aware, fault-tolerant job scheduler."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["distributed", "scheduler", "cluster", "render-farm", "batch"]
+categories = ["command-line-utilities", "concurrency"]
+
+[[bin]]
+name = "cmesh"
+path = "src/bin/cmesh.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.38", features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time", "process", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,432 @@
+//! The worker agent: connects to a coordinator, advertises its hardware, runs
+//! assigned shell commands concurrently and reports results.
+
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+use crate::protocol::{read_msg, write_msg, Msg, NodeInfo, TaskResult, TaskSpec, PROTOCOL_VERSION};
+use crate::util::AbortOnDrop;
+
+/// Bytes of stdout/stderr kept per task (the tail is what you want when a
+/// render or test run fails).
+pub const OUTPUT_TAIL: usize = 8 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    pub coordinator: String,
+    pub token: String,
+    pub info: NodeInfo,
+    pub heartbeat: Duration,
+    /// Give up on the connection if the coordinator (which pings regularly)
+    /// stays silent this long, killing in-flight tasks it has already
+    /// reassigned elsewhere.
+    pub idle_timeout: Duration,
+    /// Keep reconnecting after the coordinator goes away.
+    pub reconnect: bool,
+}
+
+impl WorkerConfig {
+    pub fn new(coordinator: impl Into<String>, token: impl Into<String>, info: NodeInfo) -> Self {
+        Self {
+            coordinator: coordinator.into(),
+            token: token.into(),
+            info,
+            heartbeat: Duration::from_secs(3),
+            idle_timeout: Duration::from_secs(20),
+            reconnect: true,
+        }
+    }
+}
+
+enum SessionEnd {
+    /// Connection dropped after a successful handshake.
+    Lost,
+    /// The coordinator refused us; retrying won't help.
+    Rejected(String),
+}
+
+/// Runs the worker until rejected (or until the connection ends, when
+/// `reconnect` is false).
+pub async fn run(cfg: WorkerConfig) -> Result<()> {
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        match session(&cfg).await {
+            Ok(SessionEnd::Rejected(reason)) => bail!("coordinator rejected worker: {reason}"),
+            Ok(SessionEnd::Lost) => {
+                warn!("lost connection to coordinator");
+                backoff = Duration::from_millis(500);
+            }
+            Err(e) => debug!("connect to {} failed: {e:#}", cfg.coordinator),
+        }
+        if !cfg.reconnect {
+            return Ok(());
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
+    let stream = TcpStream::connect(&cfg.coordinator).await?;
+    stream.set_nodelay(true)?;
+    let (mut rd, mut wr) = stream.into_split();
+
+    write_msg(
+        &mut wr,
+        &Msg::HelloWorker {
+            version: PROTOCOL_VERSION,
+            token: cfg.token.clone(),
+            info: cfg.info.clone(),
+        },
+    )
+    .await?;
+    let id = match read_msg(&mut rd).await? {
+        Some(Msg::Welcome { id }) => id,
+        Some(Msg::Rejected { reason }) => return Ok(SessionEnd::Rejected(reason)),
+        other => return Err(anyhow!("unexpected handshake reply: {other:?}")),
+    };
+    info!(
+        id,
+        coordinator = %cfg.coordinator,
+        slots = cfg.info.slots,
+        "connected to coordinator"
+    );
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
+    let _writer = AbortOnDrop(tokio::spawn(async move {
+        while let Some(m) = out_rx.recv().await {
+            if write_msg(&mut wr, &m).await.is_err() {
+                break;
+            }
+        }
+    }));
+    let (in_tx, mut in_rx) = mpsc::channel::<Msg>(64);
+    let _reader = AbortOnDrop(tokio::spawn(async move {
+        while let Ok(Some(m)) = read_msg(&mut rd).await {
+            if in_tx.send(m).await.is_err() {
+                break;
+            }
+        }
+    }));
+
+    // Dropping the JoinSet aborts the task futures, and `kill_on_drop` then
+    // kills the child processes, so a lost connection never leaves orphans
+    // running work the coordinator has already handed to someone else.
+    let mut running: JoinSet<TaskResult> = JoinSet::new();
+    let mut heartbeat = tokio::time::interval(cfg.heartbeat);
+    let name = cfg.info.name.clone();
+    let mut last_inbound = Instant::now();
+
+    loop {
+        tokio::select! {
+            m = in_rx.recv() => match m.inspect(|_| last_inbound = Instant::now()) {
+                Some(Msg::Assign { task }) => {
+                    debug!(job = task.job, index = task.index, attempt = task.attempt, "running task");
+                    running.spawn(run_task(task, name.clone()));
+                }
+                Some(other) => debug!("ignoring {other:?}"),
+                None => break,
+            },
+            Some(done) = running.join_next(), if !running.is_empty() => {
+                if let Ok(result) = done {
+                    if result.success {
+                        debug!(job = result.job, index = result.index, ms = result.duration_ms, "task ok");
+                    } else {
+                        warn!(job = result.job, index = result.index, code = ?result.exit_code, err = ?result.error, "task failed");
+                    }
+                    if out_tx.send(Msg::TaskDone { result }).is_err() {
+                        break;
+                    }
+                }
+            },
+            _ = heartbeat.tick() => {
+                if last_inbound.elapsed() > cfg.idle_timeout {
+                    warn!("coordinator silent for {:?}, reconnecting", cfg.idle_timeout);
+                    break;
+                }
+                if out_tx.send(Msg::Heartbeat { running: running.len() as u32 }).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    running.shutdown().await;
+    Ok(SessionEnd::Lost)
+}
+
+fn shell(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    }
+}
+
+/// Reads a stream to the end, keeping only the last `OUTPUT_TAIL` bytes so a
+/// chatty task can't exhaust the worker's memory.
+async fn read_tail<R: AsyncRead + Unpin>(mut r: R) -> String {
+    let mut keep: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                keep.extend_from_slice(&buf[..n]);
+                if keep.len() > OUTPUT_TAIL * 2 {
+                    keep.drain(..keep.len() - OUTPUT_TAIL);
+                }
+            }
+        }
+    }
+    if keep.len() > OUTPUT_TAIL {
+        keep.drain(..keep.len() - OUTPUT_TAIL);
+    }
+    String::from_utf8_lossy(&keep).into_owned()
+}
+
+pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
+    let start = Instant::now();
+    let mut result = TaskResult {
+        job: task.job,
+        slot: task.slot,
+        index: task.index,
+        attempt: task.attempt,
+        worker,
+        success: false,
+        exit_code: None,
+        duration_ms: 0,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        error: None,
+    };
+
+    let mut cmd = shell(&task.command);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("CMESH_JOB", task.job.to_string())
+        .env("CMESH_TASK_INDEX", task.index.to_string())
+        .env("CMESH_ATTEMPT", task.attempt.to_string())
+        .env("CMESH_CPUS", task.cpus.to_string());
+    for (k, v) in &task.env {
+        cmd.env(k, v);
+    }
+    if let Some(dir) = &task.cwd {
+        cmd.current_dir(dir);
+    }
+
+    // Each task gets its own process group so a timeout or lost connection
+    // kills everything the command started (e.g. `sh -c "blender ..."`), not
+    // just the shell.
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            result.error = Some(format!("failed to start: {e}"));
+            result.duration_ms = start.elapsed().as_millis() as u64;
+            return result;
+        }
+    };
+    let mut group = GroupGuard(child.id());
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+
+    let work = async {
+        let (status, out, err) = tokio::join!(child.wait(), read_tail(stdout), read_tail(stderr));
+        (status, out, err)
+    };
+    let outcome = match task.timeout_secs {
+        Some(s) => tokio::time::timeout(Duration::from_secs(s), work)
+            .await
+            .ok(),
+        None => Some(work.await),
+    };
+
+    match outcome {
+        Some((status, out, err)) => {
+            group.disarm();
+            result.stdout_tail = out;
+            result.stderr_tail = err;
+            match status {
+                Ok(s) => {
+                    result.exit_code = s.code();
+                    result.success = s.success();
+                    if s.code().is_none() {
+                        result.error = Some("terminated by signal".into());
+                    }
+                }
+                Err(e) => result.error = Some(format!("wait failed: {e}")),
+            }
+        }
+        None => {
+            drop(group);
+            let _ = child.kill().await;
+            result.error = Some(format!(
+                "timed out after {}s",
+                task.timeout_secs.unwrap_or(0)
+            ));
+        }
+    }
+    result.duration_ms = start.elapsed().as_millis() as u64;
+    result
+}
+
+/// Kills a task's whole process group when dropped, unless disarmed after the
+/// task exited normally.
+struct GroupGuard(Option<u32>);
+
+impl GroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.take() {
+            // SAFETY: killpg only sends a signal; a stale pgid is harmless
+            // (ESRCH) and the guard is disarmed once the task exits normally.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Detects this machine's hardware. `slots` defaults to the logical CPU count.
+pub fn detect_node_info(name: Option<String>, slots: Option<u32>, tags: Vec<String>) -> NodeInfo {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    NodeInfo {
+        name: name.unwrap_or_else(hostname),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        cpus,
+        slots: slots.unwrap_or(cpus).max(1),
+        mem_mb: total_memory_mb().unwrap_or(0),
+        tags,
+    }
+}
+
+fn hostname() -> String {
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(h) = std::env::var(var) {
+            if !h.is_empty() {
+                return h;
+            }
+        }
+    }
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "worker".into())
+}
+
+fn total_memory_mb() -> Option<u64> {
+    if cfg!(target_os = "linux") {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        return Some(kb / 1024);
+    }
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        let bytes: u64 = String::from_utf8(out.stdout).ok()?.trim().parse().ok()?;
+        return Some(bytes / (1024 * 1024));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(cmd: &str, timeout: Option<u64>) -> TaskSpec {
+        TaskSpec {
+            job: 1,
+            slot: 0,
+            index: 7,
+            attempt: 1,
+            command: cmd.into(),
+            cpus: 1,
+            timeout_secs: timeout,
+            cwd: None,
+            env: vec![("GREETING".into(), "hi".into())],
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn captures_output_env_and_exit_code() {
+        let r = run_task(
+            task(
+                "echo $GREETING $CMESH_TASK_INDEX; echo oops >&2; exit 3",
+                None,
+            ),
+            "w".into(),
+        )
+        .await;
+        assert!(!r.success);
+        assert_eq!(r.exit_code, Some(3));
+        assert_eq!(r.stdout_tail.trim(), "hi 7");
+        assert_eq!(r.stderr_tail.trim(), "oops");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_task() {
+        let t0 = Instant::now();
+        let r = run_task(task("sleep 30", Some(1)), "w".into()).await;
+        assert!(!r.success);
+        assert!(r.error.unwrap().contains("timed out"));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_truncated_to_tail() {
+        let r = run_task(
+            task("yes abcdefgh | head -c 200000; echo END", None),
+            "w".into(),
+        )
+        .await;
+        assert!(r.success);
+        assert!(r.stdout_tail.len() <= OUTPUT_TAIL);
+        assert!(r.stdout_tail.trim_end().ends_with("END"));
+    }
+
+    #[test]
+    fn detects_hardware() {
+        let n = detect_node_info(Some("x".into()), None, vec!["gpu".into()]);
+        assert_eq!(n.name, "x");
+        assert!(n.cpus >= 1 && n.slots == n.cpus);
+        assert_eq!(n.tags, vec!["gpu".to_string()]);
+    }
+}
