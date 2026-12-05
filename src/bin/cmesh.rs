@@ -172,7 +172,7 @@ enum Cmd {
         conn: Conn,
         id: u64,
     },
-    /// Cancel a job's pending tasks.
+    /// Cancel a job: drop its pending tasks and kill its running ones.
     Cancel {
         #[command(flatten)]
         conn: Conn,
@@ -438,7 +438,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Cancel { conn, id } => {
             let mut client = connect(&conn).await?;
             client.cancel(id).await?;
-            println!("cancelled pending tasks of job {id}");
+            println!("cancelled job {id} (pending tasks dropped, running tasks killed)");
             Ok(0)
         }
     }
@@ -469,11 +469,16 @@ async fn wait_job(client: &mut Client, id: u64) -> Result<i32> {
 
 fn print_summary(job: &JobView) {
     println!(
-        "job {} \"{}\": {} succeeded, {} failed, {} running, {} pending of {} ({})",
+        "job {} \"{}\": {} succeeded, {} failed, {}{} running, {} pending of {} ({})",
         job.id,
         job.name,
         job.succeeded,
         job.failed,
+        if job.cancelled > 0 {
+            format!("{} cancelled, ", job.cancelled)
+        } else {
+            String::new()
+        },
         job.running,
         job.pending,
         job.total,
