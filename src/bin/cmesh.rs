@@ -207,7 +207,7 @@ enum Cmd {
         /// e.g. 'renders/*.png' (repeatable). Retrieve with `cmesh fetch`.
         #[arg(long = "collect", value_name = "PATTERN")]
         collect: Vec<String>,
-        /// Most bytes of outputs one task may produce, e.g. 2G.
+        /// Most bytes of outputs one task may produce, e.g. 2G (default 16G).
         #[arg(long, value_parser = parse_bytes)]
         max_output_bytes: Option<u64>,
         /// Command template; `{i}` is the task index, `{job}` the job id.
@@ -890,6 +890,13 @@ mod tests {
         assert_eq!(parse_bytes("2K"), Ok(2048));
         assert_eq!(parse_bytes("512M"), Ok(512 << 20));
         assert_eq!(parse_bytes("50G"), Ok(50 << 30));
+        // The CLI's --cache-max-bytes default is the library's, which holds
+        // at least one task's default output limit (asserted at compile
+        // time in `worker`).
+        assert_eq!(
+            parse_bytes("50G"),
+            Ok(computemesh::worker::DEFAULT_CACHE_MAX_BYTES)
+        );
         assert_eq!(parse_bytes("1GiB"), Ok(1 << 30));
         assert_eq!(parse_bytes("3MB"), Ok(3 << 20));
         assert!(parse_bytes("x").is_err());

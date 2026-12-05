@@ -235,9 +235,12 @@ Task by task:
 | Task succeeds, but the reported manifest or a blob is missing, invalid (e.g. a `../` path), or over the limit | The attempt is turned into a **failure** (`outputs rejected: …`) and retried like any other; never a success without outputs. |
 | Task succeeds, worker reports no outputs | Same: failed attempt, retried. |
 | Task fails (non-zero exit, timeout) | Nothing is collected; nothing is published. |
-| Collection or upload fails on the worker (limit, symlink, network) | Failed attempt (`collecting outputs: …`), retried. |
-| Worker crashes or disconnects, before or **during** upload | Task requeued; the lease's candidates are released at once. A partial upload is discarded after 10 minutes (or at restart). The rerun publishes its own outputs only. |
+| Collection fails on the worker (limit, symlink) | Failed attempt (`collecting outputs: …`), retried. |
+| Upload fails on the worker (connection dropped, coordinator busy or restarting) | The worker retries the upload once on a fresh connection, resuming what already arrived; if that fails too, failed attempt (`collecting outputs: …`), retried. |
+| Several tasks (on one or several workers) upload the same new output at once | Each sender streams its own copy; the first complete, verified one is published and the others are verified and deduplicated. All of them succeed. |
+| Worker crashes or disconnects, before or **during** upload | Task requeued; the lease's candidates are released at once, and its partial uploads are aborted (their quota reservation freed). The rerun publishes its own outputs only. |
 | Worker evicted by heartbeat timeout **after** uploading | Same: its lease is dead, candidates released; any later request on its data connections is refused, and a late `task_done` is stale. |
+| An upload that was already streaming finishes **after** the lease ended (result accepted, eviction, cancel) | The upload completes, but the hub notices the lease is over and unpins it again: nothing stays pinned `candidate:<lease>`, and blob GC can delete it. |
 | Half-open partition: the old and new run both finish | Only the run whose lease is current is accepted; the other's result is stale and its candidates are released. |
 | Duplicate or forged `task_done` for a lease the sender does not hold | Stale; it changes nothing, and does not release the candidates of the worker that does hold the lease. |
 | `cmesh cancel` while running | Task becomes `Cancelled`; its result is stored but outputs are never published; candidates released. |
@@ -250,6 +253,14 @@ Because execution is at-least-once, a task's **side effects** in its
 workspace may happen twice on two machines; only one set of outputs is
 ever published. A worker can still report fabricated outputs for a lease it
 legitimately holds (see [security-model.md](security-model.md)).
+
+Fetching: `cmesh fetch` writes each file under a temporary name
+(`.<name>.cmesh-part-<random>`) in the same directory and renames it into
+place only after its digest is verified. A fetch that is interrupted, even
+killed, never leaves an unverified file under a final name; the next fetch
+into the same directory removes the leftover temporary files and succeeds
+without `--force`. (Do not run two fetches into the same directory at
+once.)
 
 Inputs: a submit is refused unless the input manifest and every blob are in
 the coordinator's store (`… upload the inputs first`); once accepted, the

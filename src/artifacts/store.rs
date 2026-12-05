@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -201,13 +201,21 @@ struct State {
     reserved_bytes: u64,
     readers: HashMap<Digest, usize>,
     uploads: HashMap<UploadId, Arc<UploadHandle>>,
-    upload_by_digest: HashMap<Digest, UploadId>,
+    /// In-progress uploads per digest (several senders may upload the same
+    /// digest at once, each into its own temp file).
+    uploads_of: HashMap<Digest, Vec<UploadId>>,
 }
 
 struct UploadHandle {
     id: UploadId,
     expected: Digest,
     size: u64,
+    /// Who may resume this upload ([`BlobStore::claim_upload`]); `""` for
+    /// [`BlobStore::begin_upload`].
+    holder: String,
+    /// Held by a live sender ([`BlobStore::claim_upload`]); only changed
+    /// under the `state` lock.
+    claimed: AtomicBool,
     inner: Mutex<UploadInner>,
 }
 
@@ -582,9 +590,7 @@ impl BlobStore {
                 if st.total_bytes <= target {
                     break;
                 }
-                if st.readers.get(&d).copied().unwrap_or(0) > 0
-                    || st.upload_by_digest.contains_key(&d)
-                {
+                if st.readers.get(&d).copied().unwrap_or(0) > 0 || st.uploads_of.contains_key(&d) {
                     continue;
                 }
                 remove_readonly_file(&self.blob_path(&d))?;
@@ -824,29 +830,66 @@ impl BlobStore {
     /// Starts (or resumes) a resumable upload of a blob of exactly `size`
     /// bytes that must hash to `expected`.
     ///
-    /// There is at most one upload per digest: if one is already in progress
-    /// with the same size, its id is returned and [`Self::upload_offset`]
-    /// says where to continue (this is how a sender resumes after a dropped
-    /// connection). `size` is reserved against the quota until the upload
-    /// finishes or is aborted. Uploads do not survive a restart of the store.
+    /// There is at most one upload per digest started through this method:
+    /// if one is already in progress with the same size, its id is returned
+    /// and [`Self::upload_offset`] says where to continue (this is how a
+    /// single sender resumes after a dropped connection). Callers must not
+    /// write to one upload from two senders at once; independent concurrent
+    /// senders use [`Self::claim_upload`]. `size` is reserved against the
+    /// quota until the upload finishes or is aborted. Uploads do not survive
+    /// a restart of the store.
     ///
     /// Callers should check [`Self::has`] first; uploading a blob that is
     /// already present works but wastes the transfer.
     pub fn begin_upload(&self, expected: Digest, size: u64) -> Result<UploadId> {
+        self.start_upload(expected, size, "", false)
+    }
+
+    /// Starts an upload owned by one sender. Unlike [`Self::begin_upload`],
+    /// concurrent senders of the same digest never share an upload: each
+    /// gets its own temp file and offset, and whoever finishes first
+    /// publishes (the others deduplicate at [`Self::finish_upload`], after
+    /// verifying their own bytes).
+    ///
+    /// An unclaimed upload of the same digest, size and `holder` (one whose
+    /// sender called [`Self::release_upload`], e.g. after its connection
+    /// dropped) is resumed and claimed again; otherwise a new one starts,
+    /// claimed. `holder` names who may resume it (for example `lease:7`):
+    /// one holder never sees or continues another's partial uploads.
+    pub fn claim_upload(&self, expected: Digest, size: u64, holder: &str) -> Result<UploadId> {
+        self.start_upload(expected, size, holder, true)
+    }
+
+    fn start_upload(
+        &self,
+        expected: Digest,
+        size: u64,
+        holder: &str,
+        claim: bool,
+    ) -> Result<UploadId> {
         let limit = self.effective_limit(None);
         if size > limit {
             return Err(ArtifactError::TooLarge { limit });
         }
         let mut st = lock(&self.inner.state);
-        if let Some(id) = st.upload_by_digest.get(&expected).copied() {
-            let h = &st.uploads[&id];
-            if h.size != size {
-                return Err(ArtifactError::Upload(format!(
-                    "an upload of {expected} with size {} is already in progress (asked for {size})",
-                    h.size
-                )));
+        for id in st.uploads_of.get(&expected).into_iter().flatten() {
+            let h = &st.uploads[id];
+            if h.holder != holder {
+                continue;
             }
-            return Ok(id);
+            if !claim {
+                if h.size != size {
+                    return Err(ArtifactError::Upload(format!(
+                        "an upload of {expected} with size {} is already in progress (asked for {size})",
+                        h.size
+                    )));
+                }
+                return Ok(*id);
+            }
+            if h.size == size && !h.claimed.load(Ordering::Relaxed) {
+                h.claimed.store(true, Ordering::Relaxed);
+                return Ok(*id);
+            }
         }
         {
             let mut idx = lock(&self.inner.index);
@@ -858,6 +901,8 @@ impl BlobStore {
             id,
             expected,
             size,
+            holder: holder.to_string(),
+            claimed: AtomicBool::new(claim),
             inner: Mutex::new(UploadInner {
                 tmp: Some(tmp),
                 hasher: Hasher::new(),
@@ -867,8 +912,32 @@ impl BlobStore {
         });
         st.reserved_bytes += size;
         st.uploads.insert(id, handle);
-        st.upload_by_digest.insert(expected, id);
+        st.uploads_of.entry(expected).or_default().push(id);
         Ok(id)
+    }
+
+    /// Gives up a sender's claim on an upload (its connection ended) while
+    /// keeping the bytes received, so the same holder can resume it with
+    /// [`Self::claim_upload`]. Unknown ids are ignored.
+    pub fn release_upload(&self, id: &UploadId) {
+        if let Some(h) = lock(&self.inner.state).uploads.get(id) {
+            h.claimed.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Aborts every upload of `holder` that no sender currently claims;
+    /// returns how many. For holders that can never resume (an ended
+    /// lease), so their quota reservations are released at once.
+    pub fn abort_unclaimed_uploads_of(&self, holder: &str) -> usize {
+        let ids: Vec<UploadId> = lock(&self.inner.state)
+            .uploads
+            .values()
+            .filter(|h| h.holder == holder && !h.claimed.load(Ordering::Relaxed))
+            .map(|h| h.id)
+            .collect();
+        ids.iter()
+            .filter(|id| self.abort_upload(id).is_ok())
+            .count()
     }
 
     fn upload_handle(&self, id: &UploadId) -> Result<Arc<UploadHandle>> {
@@ -1006,7 +1075,12 @@ impl BlobStore {
         if st.uploads.remove(&h.id).is_none() {
             return false;
         }
-        st.upload_by_digest.remove(&h.expected);
+        if let Some(ids) = st.uploads_of.get_mut(&h.expected) {
+            ids.retain(|i| *i != h.id);
+            if ids.is_empty() {
+                st.uploads_of.remove(&h.expected);
+            }
+        }
         st.reserved_bytes = st.reserved_bytes.saturating_sub(h.size);
         true
     }

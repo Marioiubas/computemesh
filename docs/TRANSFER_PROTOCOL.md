@@ -96,10 +96,20 @@ for another worker's leases. A bad token or session gets
 `Rejected{reason: "invalid token"}`; a lease that is not running gets
 `Rejected{reason: "lease L is not running on this worker"}`.
 
-After authentication the connection waits for one of **64 data-connection
-slots** (a semaphore, so transfers cannot exhaust the coordinator's file
-handles or disk bandwidth); after 30 s without a slot it is refused with
-`Rejected{reason: "coordinator busy: too many data connections"}`.
+After authentication, connection limits apply, so transfers cannot exhaust
+the coordinator's file handles or disk bandwidth and no single principal
+can starve the others:
+
+| Limit | Value | When exceeded |
+|---|---|---|
+| Per lease | 4 | refused at once: `Rejected{reason: "coordinator busy: lease L already has 4 data connections"}` |
+| Per worker (control session) | 16 | refused at once, `coordinator busy: …` |
+| All worker connections | 64 slots | waits up to 30 s for a slot, then `coordinator busy: too many data connections` |
+| Admin connections | a separate pool of 8 slots | as above |
+
+Clients (`cmesh`, workers) retry a `coordinator busy` refusal up to 5 times
+with exponential backoff starting at 200 ms (about 6 s in total); any other
+refusal is final.
 
 ## Framing
 
@@ -119,8 +129,8 @@ middle of a stream, is a protocol error that closes the connection.
 
 | Request | Reply | Then |
 |---|---|---|
-| `missing{digests}` (≤ 100,000) | `missing_reply{missing}`: the subset the hub lacks, sorted | |
-| `put_blob{digest, size}` | `stored{digest, size}` if the hub already has it (nothing is sent); else `upload_offset{offset}` | sender streams bytes `offset..size` as chunks, then a zero chunk; hub answers `stored` or `error` |
+| `missing{digests}` (≤ 100,000) | `missing_reply{missing}`: the subset the hub lacks, sorted (for workers, see [Authorization](#authorization)) | |
+| `put_blob{digest, size}` | `stored{digest, size}` if the hub already has it (nothing is sent; for workers only for blobs they may know about); else `upload_offset{offset}` | sender streams bytes `offset..size` as chunks, then a zero chunk; hub answers `stored` or `error` |
 | `put_manifest{digest, size}` | as `put_blob` | the stored bytes must also be a canonical manifest, else `error: not a valid manifest: …` |
 | `get_blob{digest, offset}` | `sending{size, offset}` or `error` | hub streams bytes `offset..size`, then a zero chunk |
 | `get_manifest{digest, offset}` | as `get_blob` | |
@@ -130,19 +140,34 @@ failure the hub closes the connection.
 
 ### Uploads and resume
 
-`put_blob` maps onto the store's resumable uploads: the hub calls
-`begin_upload(digest, size)`, which returns the existing upload if one for
-that digest is in progress, and replies with its current `upload_offset`.
-The sender streams from there. Each chunk is written with `write_at`
-(sequential, or a byte-identical overlap; never a gap), straight to the
-temp file: nothing is buffered in memory beyond one chunk, so a slow disk
-slows the sender down (TCP backpressure). At the zero chunk the hub calls
-`finish_upload`, which verifies size and SHA-256 and publishes atomically.
+`put_blob` maps onto the store's resumable uploads. **Every sender gets
+its own upload**: the hub calls `claim_upload(digest, size, holder)`,
+where the holder is `admin` or `lease:<L>`, and replies with its
+`upload_offset`. A partial upload of the same digest and size by the same
+holder that no connection is streaming (its connection dropped) is resumed;
+otherwise a new one starts at 0. The sender streams from there. Each chunk
+is written with `write_at` (sequential, or a byte-identical overlap; never
+a gap), straight to the sender's own temp file: nothing is buffered in
+memory beyond one chunk, so a slow disk slows the sender down (TCP
+backpressure). At the zero chunk the hub calls `finish_upload`, which
+verifies size and SHA-256 and publishes atomically.
 
+* **Concurrent senders of the same blob** (four tasks writing the same new
+  output, two users submitting the same input) never share an upload, so
+  they cannot disturb each other. The first to finish publishes; the
+  others are verified in full and then deduplicated; every sender gets
+  `stored`, including one that learns mid-stream that the blob arrived.
+  Each in-progress upload reserves its declared size against the quota.
 * A dropped connection leaves the partial upload in place: re-sending
-  `put_blob` resumes at the offset already received. Abandoned uploads are
-  dropped after 10 minutes without a write (`expire_uploads`), and all of
-  them on a coordinator restart.
+  `put_blob` (same holder) resumes at the offset already received.
+  Abandoned uploads are dropped after 10 minutes without a write
+  (`expire_uploads`), all of them on a coordinator restart, and a
+  lease's at once when the lease ends.
+* A worker lease may declare, over all its `put_*` requests, distinct
+  `(digest, size)` pairs totalling at most its task's output limit plus
+  an allowance for the manifest (100,000 entries × 1280 bytes, about
+  122 MiB). Re-declaring the same pair (a retry or resume) costs nothing.
+  This also caps what one lease can reserve in quota.
 * A digest mismatch discards the upload: `error: upload rejected: content
   hashes to sha256:…, not the announced sha256:…`.
 * Quota and size limits are checked at `begin_upload` (the declared size is
@@ -160,8 +185,13 @@ matches. The receiver always verifies too:
   `begin_upload`/`write_at`/`finish_upload`, so a corrupt download is
   discarded and a dropped one resumes from the bytes already received
   (`get_blob{offset}`), up to 3 attempts per blob;
-* `cmesh fetch` hashes every file while writing it and deletes it on a
-  mismatch.
+* `cmesh fetch` hashes every file while writing it to a temporary name
+  (`.<name>.cmesh-part-<random>`) in the target directory, and renames it
+  into place only after the digest matched; on a mismatch, an error or a
+  kill the final name is never written, and the next fetch removes stale
+  temporary files. Two manifest entries that the filesystem maps to the
+  same file (names differing only in Unicode normalisation, on macOS) are
+  refused, even with `--force`, rather than merged.
 
 ## Deadlines
 
@@ -171,7 +201,8 @@ matches. The receiver always verifies too:
 | Chunk read | 60 s | An upload that stalls for 60 s mid-stream is closed (the partial upload stays resumable) |
 | Frame / chunk write | 30 s (`WRITE_TIMEOUT`) | A peer that stops reading is dropped |
 | Client reply wait | 120 s | Client side, per reply or chunk |
-| Slot wait | 30 s | Waiting for one of the 64 data-connection slots |
+| Slot wait | 30 s | Waiting for one of the 64 worker (or 8 admin) data-connection slots |
+| Busy retry | 5 retries, 200 ms doubling | Client side, after a `coordinator busy` refusal |
 
 Transfers a worker makes count toward the task's `--timeout`, and
 cancelling a task drops its connections mid-transfer.
@@ -184,14 +215,22 @@ tests), explained in [security-model.md](security-model.md#artifacts-and-data-co
 | Principal | `missing` | `put_*` | `get_blob` | `get_manifest` |
 |---|---|---|---|---|
 | Admin | yes | yes (quota) | blobs pinned by some `job:<id>` | same |
-| Worker, lease running, task collects outputs | yes, and pins the queried digests `candidate:<lease>` | yes, pinned `candidate:<lease>`, within the task's output limit + 64 MiB | blobs listed in the task's input manifest | the task's input manifest only |
+| Worker, lease running, task collects outputs | yes, but only the task's input set and the lease's own candidates can be reported present (and are pinned `candidate:<lease>`); every other digest is reported missing and nothing else is pinned | yes, pinned `candidate:<lease>`, within the task's output budget; a blob the hub has but the worker may not know about must be sent in full | blobs listed in the task's input manifest | the task's input manifest only |
 | Worker, lease running, no `collect` | no | no | as above | as above |
 | Worker, lease not running | no | no | no | no |
 
+So `missing` and `put` tell a worker nothing about blobs of other jobs: to
+make the hub accept a digest it does not know, a worker has to upload
+exactly those bytes, which the hub verifies before deduplicating.
+
 The lease is re-checked **on every request**, so a connection opened while
 the lease was valid can do nothing once the task's result is in, its worker
-is evicted, or its job is cancelled. (A download or upload already in
-progress finishes; the next request is refused.)
+is evicted, or its job is cancelled. A download or upload already in
+progress finishes; the next request is refused. An upload that finishes
+after the lease ended is pinned and then, because the hub re-checks the
+lease right after every candidate pin, unpinned again (the lease is
+released only after it stopped running, so either that re-check or the
+release removes the pin): nothing an ended lease uploads stays pinned.
 
 ## Where the outputs go
 

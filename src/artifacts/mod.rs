@@ -46,7 +46,11 @@
 //! 2. Pin first ([`BlobStore::pin`] with e.g. `lease:1001`), then fetch:
 //!    pinning an absent digest is allowed and closes the race with GC.
 //! 3. For each missing blob: [`BlobStore::begin_upload`]`(digest, size)`
-//!    (returns the existing id when resuming), [`BlobStore::upload_offset`]
+//!    (returns the existing id when resuming; one sender per digest), or
+//!    [`BlobStore::claim_upload`]`(digest, size, holder)` when several
+//!    independent senders may upload the same digest at once (each gets
+//!    its own upload; release it with [`BlobStore::release_upload`] when
+//!    the sender goes away), [`BlobStore::upload_offset`]
 //!    tells the sender where to restart, stream chunks with
 //!    [`BlobStore::write_at`], then [`BlobStore::finish_upload`] (verifies
 //!    and publishes). On disconnect do nothing (the sender resumes) or
@@ -121,7 +125,7 @@ pub use glob::GlobPattern;
 pub(crate) use manifest::{is_executable, open_nofollow, walk};
 pub use manifest::{Entry, Manifest, ManifestBuilder, MANIFEST_VERSION, MAX_ENTRIES, WALK_LIMIT};
 pub use paths::{RelPath, MAX_COMPONENT_BYTES, MAX_DEPTH, MAX_PATH_BYTES};
-pub use stage::{collect, stage, CollectLimits};
+pub use stage::{collect, stage, CollectLimits, DEFAULT_MAX_OUTPUT_BYTES, MAX_OUTPUT_FILES};
 pub use store::{
     BlobReader, BlobStore, GcPolicy, GcReport, StoreConfig, StoreStats, UploadId, UploadStatus,
     MAX_MANIFEST_BYTES,

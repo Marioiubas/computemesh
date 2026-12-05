@@ -36,26 +36,41 @@ use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
 use crate::artifacts::{
-    ArtifactError, BlobStore, CollectLimits, Digest, GcPolicy, GcReport, MAX_MANIFEST_BYTES,
+    ArtifactError, BlobStore, Digest, GcPolicy, GcReport, UploadId, DEFAULT_MAX_OUTPUT_BYTES,
+    MAX_MANIFEST_BYTES, MAX_OUTPUT_FILES,
 };
 use crate::protocol::{
     read_chunk, read_msg, send_msg, write_chunk, ArtifactStats, JobId, Lease, Msg, TaskResult,
     WorkerId, MAX_CHUNK, MAX_MISSING_DIGESTS,
 };
 
-/// Concurrent data connections the coordinator serves.
+/// Concurrent worker data connections the coordinator serves.
 pub const MAX_DATA_CONNS: usize = 64;
+/// Concurrent admin data connections, a separate pool so that workers can
+/// never starve `cmesh submit --input` and `cmesh fetch` completely.
+pub const MAX_ADMIN_DATA_CONNS: usize = 8;
+/// Concurrent data connections one lease may hold.
+pub const MAX_CONNS_PER_LEASE: usize = 4;
+/// Concurrent data connections one worker (control session) may hold,
+/// across all its leases.
+pub const MAX_CONNS_PER_WORKER: usize = 16;
+/// Input sets (manifest digest plus its blobs) kept in memory.
+const INPUT_SET_CACHE: usize = 32;
 /// How long a data connection waits for a free slot before being refused.
 const DATA_QUEUE_WAIT: Duration = Duration::from_secs(30);
 /// A data connection with no request (or a stream with no chunk) for this
 /// long is closed.
 pub const DATA_IDLE: Duration = Duration::from_secs(60);
+/// Prefix of every "try again later" refusal; clients retry these.
+pub const BUSY: &str = "coordinator busy";
 /// Default output limit per task when the job sets none.
 pub fn default_max_output_bytes() -> u64 {
-    CollectLimits::default().max_total_bytes
+    DEFAULT_MAX_OUTPUT_BYTES
 }
-/// Upload allowance per lease on top of its output limit, for the manifest.
-const MANIFEST_ALLOWANCE: u64 = 64 * 1024 * 1024;
+/// Upload allowance per lease on top of its output limit, for the manifest:
+/// enough for the largest output manifest the hub accepts
+/// ([`MAX_OUTPUT_FILES`] entries with 1024-byte paths).
+const MANIFEST_ALLOWANCE: u64 = MAX_OUTPUT_FILES as u64 * 1280 + 4096;
 
 /// Pin owner of everything a job references (inputs and published outputs).
 pub fn job_owner(job: JobId) -> String {
@@ -164,19 +179,125 @@ impl Default for HubConfig {
 pub struct Hub {
     pub store: BlobStore,
     pub cfg: HubConfig,
+    /// Slots for worker data connections.
     conns: Arc<Semaphore>,
+    /// Separate slots for admin data connections.
+    admin_conns: Arc<Semaphore>,
+    per_lease: Counter<Lease>,
+    per_worker: Counter<WorkerId>,
     open_conns: AtomicUsize,
     uploaded_bytes: AtomicU64,
     uploaded_blobs: AtomicU64,
     downloaded_bytes: AtomicU64,
-    /// Input manifest digest -> manifest digest plus every blob it lists.
-    input_sets: Mutex<HashMap<Digest, Arc<HashSet<Digest>>>>,
-    /// Bytes uploaded per lease, against its output budget.
-    lease_bytes: Mutex<HashMap<Lease, u64>>,
+    /// Input manifest digest -> manifest digest plus every blob it lists
+    /// (a small LRU cache: a big input set can hold a million digests).
+    input_sets: Mutex<InputSets>,
+    /// Upload declarations per lease, against its output budget.
+    lease_budgets: Mutex<HashMap<Lease, LeaseBudget>>,
+}
+
+/// What a lease has declared it will upload: each distinct `(digest, size)`
+/// counts once, so retries and resumes do not eat into the budget.
+#[derive(Default)]
+struct LeaseBudget {
+    used: u64,
+    declared: HashSet<(Digest, u64)>,
+}
+
+/// A small least-recently-used cache of input sets.
+#[derive(Default)]
+struct InputSets {
+    tick: u64,
+    map: HashMap<Digest, (u64, Arc<HashSet<Digest>>)>,
+}
+
+impl InputSets {
+    fn get(&mut self, d: &Digest) -> Option<Arc<HashSet<Digest>>> {
+        self.tick += 1;
+        let t = self.tick;
+        self.map.get_mut(d).map(|(used, s)| {
+            *used = t;
+            s.clone()
+        })
+    }
+
+    fn insert(&mut self, d: Digest, s: Arc<HashSet<Digest>>) {
+        self.tick += 1;
+        self.map.insert(d, (self.tick, s));
+        while self.map.len() > INPUT_SET_CACHE {
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k)
+                .expect("non-empty");
+            self.map.remove(&oldest);
+        }
+    }
+}
+
+/// Counts concurrent connections per key, with a cap.
+struct Counter<K>(Arc<Mutex<HashMap<K, usize>>>);
+
+impl<K: std::hash::Hash + Eq + Copy + Send + 'static> Counter<K> {
+    fn new() -> Self {
+        Counter(Arc::default())
+    }
+
+    /// A slot for `key` if fewer than `max` are taken; released on drop.
+    fn try_take(&self, key: K, max: usize) -> Option<CounterGuard<K>> {
+        let mut m = lock(&self.0);
+        let n = m.entry(key).or_default();
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(CounterGuard(self.0.clone(), key))
+    }
+
+    fn get(&self, key: &K) -> usize {
+        lock(&self.0).get(key).copied().unwrap_or(0)
+    }
+}
+
+struct CounterGuard<K: std::hash::Hash + Eq>(Arc<Mutex<HashMap<K, usize>>>, K);
+
+impl<K: std::hash::Hash + Eq> Drop for CounterGuard<K> {
+    fn drop(&mut self) {
+        let mut m = lock(&self.0);
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Releases a sender's claim on its upload when the request ends, however
+/// it ends (finished, error, dropped connection), so the same holder can
+/// resume the partial upload later.
+struct Claim {
+    store: BlobStore,
+    id: UploadId,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.store.release_upload(&self.id);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Upload holder name (who may resume a partial upload) of a principal.
+fn holder(p: &Principal) -> String {
+    match p {
+        Principal::Admin => "admin".into(),
+        Principal::Worker { lease, .. } => format!("lease:{lease}"),
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
@@ -209,13 +330,26 @@ impl Hub {
             store,
             cfg,
             conns: Arc::new(Semaphore::new(MAX_DATA_CONNS)),
+            admin_conns: Arc::new(Semaphore::new(MAX_ADMIN_DATA_CONNS)),
+            per_lease: Counter::new(),
+            per_worker: Counter::new(),
             open_conns: AtomicUsize::new(0),
             uploaded_bytes: AtomicU64::new(0),
             uploaded_blobs: AtomicU64::new(0),
             downloaded_bytes: AtomicU64::new(0),
-            input_sets: Mutex::new(HashMap::new()),
-            lease_bytes: Mutex::new(HashMap::new()),
+            input_sets: Mutex::new(InputSets::default()),
+            lease_budgets: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Open data connections of `lease` (tests and diagnostics).
+    pub fn lease_connections(&self, lease: Lease) -> usize {
+        self.per_lease.get(&lease)
+    }
+
+    /// Input sets currently cached (tests and diagnostics).
+    pub fn cached_input_sets(&self) -> usize {
+        lock(&self.input_sets).map.len()
     }
 
     pub fn stats(&self) -> Result<ArtifactStats> {
@@ -244,7 +378,7 @@ impl Hub {
     /// The input manifest digest plus every blob it lists (cached).
     pub fn input_set(&self, manifest: &Digest) -> Result<Arc<HashSet<Digest>>> {
         if let Some(s) = lock(&self.input_sets).get(manifest) {
-            return Ok(s.clone());
+            return Ok(s);
         }
         let m = self.store.get_manifest(manifest)?;
         let mut set: HashSet<Digest> = m.blob_digests().into_iter().collect();
@@ -293,11 +427,83 @@ impl Hub {
 
     /// Ends a lease's claim on the hub: unpins its candidates and forgets
     /// its upload budget. Blocking.
+    ///
+    /// Partial uploads of the lease that no connection is streaming are
+    /// aborted (their quota reservation is released at once). An upload
+    /// still streaming finishes, but the data connection notices the lease
+    /// ended right after pinning it and unpins it again
+    /// ([`Self::confirm_candidates`]), so nothing stays pinned.
     pub fn release_lease(&self, lease: Lease) {
-        lock(&self.lease_bytes).remove(&lease);
+        lock(&self.lease_budgets).remove(&lease);
         if let Err(e) = self.store.unpin(&candidate_owner(lease)) {
             warn!(lease, "cannot unpin candidates: {e}");
         }
+        self.store
+            .abort_unclaimed_uploads_of(&holder(&Principal::Worker { worker: 0, lease }));
+    }
+
+    /// Called by a worker connection right after it pinned `digests` as
+    /// candidates of its lease: if the lease is no longer running, the pins
+    /// are undone. Together with [`Self::release_lease`] running only after
+    /// the lease stopped running, this closes the race where an upload that
+    /// finishes after the release re-pins `candidate:<lease>` forever:
+    /// either this check sees the lease running (and the later release
+    /// unpins), or it sees it ended and unpins itself. Blocking.
+    fn confirm_candidates(&self, leases: &dyn Leases, p: &Principal, digests: &[Digest]) {
+        let Principal::Worker { worker, lease } = p else {
+            return;
+        };
+        if leases.running(*worker, *lease).is_some() {
+            return;
+        }
+        let owner = candidate_owner(*lease);
+        for d in digests {
+            if let Err(e) = self.store.unpin_one(d, &owner) {
+                warn!(lease, "cannot unpin late candidate: {e}");
+            }
+        }
+        lock(&self.lease_budgets).remove(lease);
+        self.store.abort_unclaimed_uploads_of(&holder(p));
+    }
+
+    /// Digests a worker may learn are present (and skip uploading): its
+    /// task's input set and what its lease already holds as candidates.
+    /// Anything else is reported missing, so `missing` and `put` are not an
+    /// oracle for other jobs' blobs. Blocking.
+    fn worker_known(
+        &self,
+        lease: Lease,
+        info: &LeaseInfo,
+    ) -> Result<HashSet<Digest>, ArtifactError> {
+        let mut known: HashSet<Digest> = self
+            .store
+            .pins(&candidate_owner(lease))?
+            .into_iter()
+            .collect();
+        if let Some(inputs) = info.inputs {
+            if let Ok(set) = self.input_set(&inputs) {
+                known.extend(set.iter().copied());
+            }
+        }
+        Ok(known)
+    }
+
+    /// [`Self::worker_known`] for one digest, without listing every
+    /// candidate (a lease may upload 100,000 files). Blocking.
+    fn worker_knows(
+        &self,
+        lease: Lease,
+        info: &LeaseInfo,
+        d: &Digest,
+    ) -> Result<bool, ArtifactError> {
+        let owner = candidate_owner(lease);
+        if self.store.pin_owners(d)?.contains(&owner) {
+            return Ok(true);
+        }
+        Ok(info
+            .inputs
+            .and_then(|i| self.input_set(&i).ok())
+            .is_some_and(|s| s.contains(d)))
     }
 
     /// Publishes accepted outputs: pins them `job:<id>`, then releases the
@@ -336,6 +542,13 @@ impl Hub {
                 .store
                 .get_manifest(&md)
                 .map_err(|e| format!("output manifest {md}: {}", store_err(&e)))?;
+            // The same limit workers collect with.
+            if m.len() > MAX_OUTPUT_FILES {
+                return Err(format!(
+                    "outputs have {} files, over the limit of {MAX_OUTPUT_FILES}",
+                    m.len()
+                ));
+            }
             self.store
                 .pin_manifest(&m, Some(&md), &owner)
                 .map_err(|e| store_err(&e))?;
@@ -362,6 +575,13 @@ impl Hub {
     /// Serves one authenticated data connection until it closes, idles out
     /// or breaks the protocol. `principal` was authenticated by the caller
     /// (token, and for workers the session secret).
+    ///
+    /// Connection limits: a lease may hold [`MAX_CONNS_PER_LEASE`] data
+    /// connections and a worker [`MAX_CONNS_PER_WORKER`]; past that the
+    /// connection is refused at once with a [`BUSY`] reason (clients retry
+    /// with backoff). Worker connections then share [`MAX_DATA_CONNS`]
+    /// slots and admin connections a separate pool of
+    /// [`MAX_ADMIN_DATA_CONNS`], waiting up to 30 s for one.
     pub async fn serve<R, W>(
         self: Arc<Self>,
         leases: Arc<dyn Leases>,
@@ -374,20 +594,46 @@ impl Hub {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let permit =
-            match tokio::time::timeout(DATA_QUEUE_WAIT, self.conns.clone().acquire_owned()).await {
-                Ok(Ok(p)) => p,
-                _ => {
-                    send_msg(
-                        &mut wr,
-                        &Msg::Rejected {
-                            reason: "coordinator busy: too many data connections".into(),
-                        },
-                    )
-                    .await?;
-                    return Ok(());
+        let caps = match &principal {
+            Principal::Admin => Ok(None),
+            Principal::Worker { worker, lease } => {
+                match self.per_lease.try_take(*lease, MAX_CONNS_PER_LEASE) {
+                    None => Err(format!(
+                        "{BUSY}: lease {lease} already has {MAX_CONNS_PER_LEASE} data connections"
+                    )),
+                    Some(l) => match self.per_worker.try_take(*worker, MAX_CONNS_PER_WORKER) {
+                        None => Err(format!(
+                            "{BUSY}: this worker already has {MAX_CONNS_PER_WORKER} data connections"
+                        )),
+                        Some(w) => Ok(Some((l, w))),
+                    },
                 }
-            };
+            }
+        };
+        let _caps = match caps {
+            Ok(c) => c,
+            Err(reason) => {
+                send_msg(&mut wr, &Msg::Rejected { reason }).await?;
+                return Ok(());
+            }
+        };
+        let pool = match &principal {
+            Principal::Admin => self.admin_conns.clone(),
+            Principal::Worker { .. } => self.conns.clone(),
+        };
+        let permit = match tokio::time::timeout(DATA_QUEUE_WAIT, pool.acquire_owned()).await {
+            Ok(Ok(p)) => p,
+            _ => {
+                send_msg(
+                    &mut wr,
+                    &Msg::Rejected {
+                        reason: format!("{BUSY}: too many data connections"),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        };
         let facts_for_lease = |p: &Principal| match p {
             Principal::Admin => None,
             Principal::Worker { worker, lease } => leases.running(*worker, *lease),
@@ -441,19 +687,29 @@ impl Hub {
                         .await?;
                         return Ok(());
                     }
-                    let store = self.store.clone();
-                    let owner = match &principal {
-                        Principal::Worker { lease, .. } => Some(candidate_owner(*lease)),
-                        Principal::Admin => None,
-                    };
-                    let r = blocking(move || {
-                        // Pin first, then check: what the hub reports as
-                        // present cannot be collected before the worker's
-                        // result is decided.
-                        if let Some(o) = &owner {
-                            store.pin_all(&digests, o)?;
-                        }
-                        store.missing_of(&digests)
+                    let hub = self.clone();
+                    let (p, ls) = (principal.clone(), leases.clone());
+                    let r = blocking(move || -> Result<Vec<Digest>, ArtifactError> {
+                        let Principal::Worker { lease, .. } = &p else {
+                            return hub.store.missing_of(&digests);
+                        };
+                        // A worker only learns about digests it already
+                        // knows (its inputs, its own candidates); those are
+                        // pinned first, then checked, so what is reported
+                        // present cannot be collected before the result is
+                        // decided. Everything else is reported missing and
+                        // nothing else is pinned.
+                        let info = lease_info(&facts);
+                        let known = hub.worker_known(*lease, info)?;
+                        let (mine, others): (Vec<Digest>, Vec<Digest>) =
+                            digests.iter().partition(|d| known.contains(d));
+                        hub.store.pin_all(&mine, &candidate_owner(*lease))?;
+                        hub.confirm_candidates(&*ls, &p, &mine);
+                        let mut missing = hub.store.missing_of(&mine)?;
+                        missing.extend(others);
+                        missing.sort();
+                        missing.dedup();
+                        Ok(missing)
                     })
                     .await?;
                     match r {
@@ -478,21 +734,28 @@ impl Hub {
                         .await?;
                         return Ok(());
                     }
-                    let owner = match &principal {
+                    let known = match &principal {
                         Principal::Worker { lease, .. } => {
-                            let l = lease_info(&facts);
+                            let l = lease_info(&facts).clone();
                             let budget = l
                                 .max_output_bytes
                                 .unwrap_or_else(default_max_output_bytes)
                                 .saturating_add(MANIFEST_ALLOWANCE);
+                            // Each distinct (digest, size) counts once, so a
+                            // retry or resume costs nothing; together they
+                            // also cap what the lease can reserve in quota.
                             let within = {
-                                let mut used = lock(&self.lease_bytes);
-                                let u = used.entry(*lease).or_default();
-                                let ok = u.saturating_add(size) <= budget;
-                                if ok {
-                                    *u += size;
+                                let mut all = lock(&self.lease_budgets);
+                                let b = all.entry(*lease).or_default();
+                                if b.declared.contains(&(digest, size)) {
+                                    true
+                                } else if b.used.saturating_add(size) <= budget {
+                                    b.used += size;
+                                    b.declared.insert((digest, size));
+                                    true
+                                } else {
+                                    false
                                 }
-                                ok
                             };
                             if !within {
                                 deny_req(
@@ -504,12 +767,34 @@ impl Hub {
                                 .await?;
                                 return Ok(());
                             }
-                            Some(candidate_owner(*lease))
+                            let (hub, lease) = (self.clone(), *lease);
+                            let known =
+                                blocking(move || hub.worker_knows(lease, &l, &digest)).await?;
+                            match known {
+                                Ok(k) => Some(k),
+                                Err(e) => {
+                                    deny_req(&mut wr, store_err(&e)).await?;
+                                    return Ok(());
+                                }
+                            }
                         }
                         Principal::Admin => None,
                     };
-                    self.handle_put(&mut rd, &mut wr, digest, size, manifest, owner)
-                        .await?;
+                    let r = self
+                        .handle_put(
+                            &mut rd, &mut wr, &principal, &leases, digest, size, manifest, known,
+                        )
+                        .await;
+                    if r.is_err() && facts_for_lease(&principal).is_none() {
+                        if let Principal::Worker { lease, .. } = &principal {
+                            // The lease is over: its partial upload can never
+                            // be resumed, release the reservation now.
+                            lock(&self.lease_budgets).remove(lease);
+                            let (store, h) = (self.store.clone(), holder(&principal));
+                            let _ = blocking(move || store.abort_unclaimed_uploads_of(&h)).await;
+                        }
+                    }
+                    r?;
                 }
                 Msg::GetBlob { digest, offset } | Msg::GetManifest { digest, offset } => {
                     let manifest = matches!(req, Msg::GetManifest { .. });
@@ -551,52 +836,82 @@ impl Hub {
         }
     }
 
+    /// One `put_blob`/`put_manifest`. `known` is `None` for admins and, for
+    /// workers, whether the digest is one the lease may learn is present
+    /// ([`Self::worker_known`]).
+    ///
+    /// Every sender streams into its own upload ([`BlobStore::claim_upload`]),
+    /// so concurrent senders of the same new digest never disturb each other:
+    /// the first to finish publishes, the others are verified in full and
+    /// then deduplicated, and every one of them gets `stored`.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_put<R, W>(
-        &self,
+        self: &Arc<Self>,
         rd: &mut R,
         wr: &mut W,
+        principal: &Principal,
+        leases: &Arc<dyn Leases>,
         digest: Digest,
         size: u64,
         manifest: bool,
-        owner: Option<String>,
+        known: Option<bool>,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
         let err = |message: String| Msg::Error { message };
-        let store = self.store.clone();
-        let o = owner.clone();
-        // Already here: deduplicated, nothing to send.
-        let present = blocking(move || -> Result<bool, ArtifactError> {
-            match &o {
-                Some(o) => store.pin(&digest, o),
-                None => store.has(&digest),
-            }
-        })
-        .await?;
-        match present {
-            Ok(true) => {
-                if manifest {
-                    if let Err(e) = self.check_manifest(digest).await {
-                        send_msg(wr, &err(e)).await?;
-                        return Ok(());
-                    }
+        let owner = match principal {
+            Principal::Worker { lease, .. } => Some(candidate_owner(*lease)),
+            Principal::Admin => None,
+        };
+        // Already here: deduplicated, nothing to send. A worker only gets
+        // this shortcut for digests it may know about; for anything else it
+        // has to send the bytes (which proves it has them) and the hub
+        // deduplicates after verifying them.
+        if known != Some(false) {
+            let store = self.store.clone();
+            let o = owner.clone();
+            let present = blocking(move || -> Result<bool, ArtifactError> {
+                match &o {
+                    Some(o) => store.pin(&digest, o),
+                    None => store.has(&digest),
                 }
-                return send_msg(wr, &Msg::Stored { digest, size }).await;
+            })
+            .await?;
+            if owner.is_some() {
+                self.confirm_async(leases, principal, digest).await?;
             }
-            Ok(false) => {}
-            Err(e) => return send_msg(wr, &err(store_err(&e))).await,
+            match present {
+                Ok(true) => {
+                    if manifest {
+                        if let Err(e) = self.check_manifest(digest).await {
+                            send_msg(wr, &err(e)).await?;
+                            return Ok(());
+                        }
+                    }
+                    return send_msg(wr, &Msg::Stored { digest, size }).await;
+                }
+                Ok(false) => {}
+                Err(e) => return send_msg(wr, &err(store_err(&e))).await,
+            }
         }
         let store = self.store.clone();
+        let h = holder(principal);
         let begun = blocking(move || {
-            let id = store.begin_upload(digest, size)?;
+            let id = store.claim_upload(digest, size, &h)?;
             Ok::<_, ArtifactError>((id, store.upload_offset(&id)?))
         })
         .await?;
         let (id, mut pos) = match begun {
             Ok(x) => x,
             Err(e) => return send_msg(wr, &err(store_err(&e))).await,
+        };
+        // Released however this request ends, so the partial upload stays
+        // resumable by the same holder.
+        let _claim = Claim {
+            store: self.store.clone(),
+            id,
         };
         send_msg(wr, &Msg::UploadOffset { offset: pos }).await?;
         let mut buf = Vec::with_capacity(MAX_CHUNK);
@@ -629,7 +944,11 @@ impl Hub {
             }
         }
         let store = self.store.clone();
-        let finished = blocking(move || store.finish_upload(&id, owner.as_deref())).await?;
+        let o = owner.clone();
+        let finished = blocking(move || store.finish_upload(&id, o.as_deref())).await?;
+        if owner.is_some() {
+            self.confirm_async(leases, principal, digest).await?;
+        }
         if let Err(e) = finished {
             debug!(%digest, "upload rejected: {e}");
             return send_msg(wr, &err(store_err(&e))).await;
@@ -641,6 +960,17 @@ impl Hub {
             }
         }
         send_msg(wr, &Msg::Stored { digest, size }).await
+    }
+
+    /// [`Self::confirm_candidates`] for one digest, off the async runtime.
+    async fn confirm_async(
+        self: &Arc<Self>,
+        leases: &Arc<dyn Leases>,
+        principal: &Principal,
+        digest: Digest,
+    ) -> Result<()> {
+        let (hub, ls, p) = (self.clone(), leases.clone(), principal.clone());
+        blocking(move || hub.confirm_candidates(&*ls, &p, &[digest])).await
     }
 
     async fn check_manifest(&self, digest: Digest) -> Result<(), String> {
@@ -1129,5 +1459,73 @@ mod tests {
         assert!(h.store.pins(&job_owner(2)).unwrap().is_empty());
         let set = h.input_set(&md).unwrap();
         assert!(set.contains(&md) && set.len() == 2);
+    }
+
+    #[test]
+    fn the_input_set_cache_is_bounded_lru() {
+        let (_t, h) = hub();
+        let first = put_manifest(&h.store, &[("f", b"first")]);
+        h.input_set(&first).unwrap();
+        for i in 0..(INPUT_SET_CACHE * 3) {
+            let md = put_manifest(&h.store, &[("x", format!("{i}").as_bytes())]);
+            h.input_set(&md).unwrap();
+            // Keep `first` recently used: it must survive the churn.
+            h.input_set(&first).unwrap();
+            assert!(h.cached_input_sets() <= INPUT_SET_CACHE);
+        }
+        assert_eq!(h.cached_input_sets(), INPUT_SET_CACHE);
+        assert!(lock(&h.input_sets).map.contains_key(&first));
+    }
+
+    #[test]
+    fn connection_counters_cap_and_release() {
+        let c: Counter<u64> = Counter::new();
+        let a: Vec<_> = (0..3).map(|_| c.try_take(7, 3).unwrap()).collect();
+        assert!(c.try_take(7, 3).is_none(), "a fourth over the cap");
+        assert!(c.try_take(8, 3).is_some(), "other keys are independent");
+        assert_eq!(c.get(&7), 3);
+        drop(a);
+        assert_eq!(c.get(&7), 0);
+        assert!(lock(&c.0).is_empty(), "released keys are forgotten");
+        assert!(c.try_take(7, 3).is_some());
+        // The per-lease cap is below the per-worker cap, which is below the
+        // worker pool, so one lease or one worker can never take all slots.
+        const { assert!(MAX_CONNS_PER_LEASE < MAX_CONNS_PER_WORKER) };
+        const { assert!(MAX_CONNS_PER_WORKER < MAX_DATA_CONNS) };
+    }
+
+    #[test]
+    fn output_manifests_are_held_to_the_collection_limits() {
+        let (_t, h) = hub();
+        let blob = Digest::of_bytes(b"1");
+        let entries = (0..=MAX_OUTPUT_FILES)
+            .map(|i| crate::artifacts::Entry {
+                digest: blob,
+                executable: false,
+                path: crate::artifacts::RelPath::parse(&format!("f{i}")).unwrap(),
+                size: 1,
+            })
+            .collect();
+        let md = h
+            .store
+            .put_manifest(&Manifest::new(entries).unwrap(), None)
+            .unwrap();
+        match h.check_outputs(true, None, &result(true, Some(md))) {
+            OutputsCheck::Reject(e) => assert!(e.contains("over the limit"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        // The manifest allowance covers the largest acceptable manifest.
+        let longest = format!("{}/", "d".repeat(254)).repeat(4);
+        let entry = crate::artifacts::Entry {
+            digest: blob,
+            executable: true,
+            path: crate::artifacts::RelPath::parse(&longest[..longest.len() - 1]).unwrap(),
+            size: u64::MAX,
+        };
+        let one = Manifest::new(vec![entry])
+            .unwrap()
+            .to_canonical_json()
+            .len() as u64;
+        assert!(one * MAX_OUTPUT_FILES as u64 <= MANIFEST_ALLOWANCE, "{one}");
     }
 }

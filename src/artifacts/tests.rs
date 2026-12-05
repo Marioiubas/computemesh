@@ -703,6 +703,57 @@ fn abort_and_expire_uploads() {
 }
 
 #[test]
+fn claimed_uploads_are_independent_per_sender() {
+    let t = tempfile::tempdir().unwrap();
+    let s = open_store(t.path(), cfg());
+    let data: Vec<u8> = (0..1000u32).map(|i| (i * 13 % 256) as u8).collect();
+    let d = Digest::of_bytes(&data);
+    // Two live senders of the same digest get separate uploads.
+    let a = s.claim_upload(d, 1000, "admin").unwrap();
+    let b = s.claim_upload(d, 1000, "admin").unwrap();
+    assert_ne!(a, b);
+    assert_eq!(s.stats().unwrap().reserved_bytes, 2000);
+    assert_eq!(s.write_at(&a, 0, &data[..600]).unwrap(), 600);
+    assert_eq!(s.upload_offset(&b).unwrap(), 0);
+    assert_eq!(s.write_at(&b, 0, &data).unwrap(), 1000);
+    assert_eq!(s.finish_upload(&b, None).unwrap(), (d, 1000));
+    // A finishes later: verified in full, then deduplicated.
+    assert_eq!(s.write_at(&a, 600, &data[600..]).unwrap(), 1000);
+    assert_eq!(s.finish_upload(&a, Some("lease:1")).unwrap(), (d, 1000));
+    assert_eq!(s.pins("lease:1").unwrap(), vec![d]);
+    let st = s.stats().unwrap();
+    assert_eq!(
+        (st.blob_count, st.reserved_bytes, st.active_uploads),
+        (1, 0, 0)
+    );
+    assert_eq!(tmp_count(&s), 0);
+
+    // A released upload is resumed by the same holder only.
+    let e = Digest::of_bytes(&data[..500]);
+    let a = s.claim_upload(e, 500, "lease:7").unwrap();
+    s.write_at(&a, 0, &data[..200]).unwrap();
+    let spare = s.claim_upload(e, 500, "lease:7").unwrap();
+    assert_ne!(spare, a, "a is still claimed");
+    s.release_upload(&a);
+    assert_ne!(
+        s.claim_upload(e, 500, "lease:8").unwrap(),
+        a,
+        "other holder"
+    );
+    assert_eq!(s.claim_upload(e, 500, "lease:7").unwrap(), a);
+    assert_eq!(s.upload_offset(&a).unwrap(), 200);
+    // Ending a holder aborts its unclaimed uploads, not claimed ones.
+    s.release_upload(&spare);
+    assert_eq!(s.abort_unclaimed_uploads_of("lease:7"), 1, "the spare one");
+    assert!(s.upload_offset(&spare).is_err());
+    assert!(s.upload_offset(&a).is_ok());
+    s.release_upload(&a);
+    assert_eq!(s.abort_unclaimed_uploads_of("lease:7"), 1);
+    assert!(s.upload_offset(&a).is_err());
+    assert_eq!(s.abort_unclaimed_uploads_of("lease:8"), 0, "still claimed");
+}
+
+#[test]
 fn upload_of_existing_blob_deduplicates() {
     let t = tempfile::tempdir().unwrap();
     let s = open_store(t.path(), cfg());

@@ -158,7 +158,7 @@ Worker connections are asynchronous in both directions.
 | `env` | [[string, string]] | [] | Extra environment variables as `[key, value]` pairs. Keys starting with `CMESH_` (any ASCII case) are rejected at submit since 1.0.1, and dropped by 1.0.1+ workers |
 | `inputs` | digest? | null | 1.1: input manifest in the hub; rejected at submit unless the manifest and every blob are there (then pinned `job:<id>`). Incompatible with `cwd` |
 | `collect` | [string] | [] | 1.1: output glob patterns, validated at submit (at most 64) |
-| `max_output_bytes` | u64? | null | 1.1: output limit per task (default 64 GiB) |
+| `max_output_bytes` | u64? | null | 1.1: output limit per task (default 16 GiB) |
 
 The three 1.1 fields are omitted from the JSON when unset, so a job without
 artifacts serialises exactly as in 1.0. A job with `inputs` or `collect` is

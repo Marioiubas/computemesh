@@ -938,3 +938,568 @@ async fn a_worker_cannot_release_or_publish_another_workers_lease() {
     )
     .await;
 }
+
+// ============ regressions from the 1.1 adversarial review (review 11) ============
+
+/// Serves `data[..gate_at]`, then blocks until `go` fires, then the rest.
+struct GatedReader {
+    data: Vec<u8>,
+    pos: usize,
+    gate_at: usize,
+    go: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl std::io::Read for GatedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.gate_at {
+            if let Some(rx) = self.go.take() {
+                let _ = rx.recv();
+            }
+        }
+        let end = if self.go.is_some() {
+            self.gate_at
+        } else {
+            self.data.len()
+        };
+        let n = buf.len().min(end - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// 3 MiB + 11 bytes: crosses several 1 MiB chunks.
+fn big(seed: u8) -> Vec<u8> {
+    (0..(3 * 1024 * 1024 + 11))
+        .map(|i| ((i * 7) as u8) ^ seed)
+        .collect()
+}
+
+type PutTask = JoinHandle<anyhow::Result<transfer::PutOutcome>>;
+
+/// Starts `conn.put` of `data` on a task that stalls after 1 MiB until the
+/// returned sender fires. Also returns the offset the hub asked for.
+fn gated_put(
+    mut conn: DataConn,
+    data: Vec<u8>,
+) -> (
+    PutTask,
+    std::sync::mpsc::Sender<()>,
+    Arc<std::sync::Mutex<Option<u64>>>,
+) {
+    let d = Digest::of_bytes(&data);
+    let len = data.len() as u64;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asked = Arc::new(std::sync::Mutex::new(None));
+    let rd = std::sync::Mutex::new(Some(GatedReader {
+        data,
+        pos: 0,
+        gate_at: 1 << 20,
+        go: Some(rx),
+    }));
+    let a = asked.clone();
+    let open = move |off: u64| -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        *a.lock().unwrap() = Some(off);
+        let mut r = rd.lock().unwrap().take().unwrap();
+        r.pos = off as usize;
+        Ok(Box::new(r))
+    };
+    let h = tokio::spawn(async move { conn.put(d, len, false, open, &mut |_| {}).await });
+    (h, tx, asked)
+}
+
+/// Finding 1: two senders of the same new blob used to share one upload,
+/// so the second resumed at the first's offset and both wrote into it: one
+/// of them failed (`was closed` / `exceeds declared size`). Each sender now
+/// streams its own copy, both get `stored`, and the blob is intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_uploads_of_the_same_new_blob_all_succeed() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let c = client(&m).await;
+    let data = big(2);
+    let d = Digest::of_bytes(&data);
+    let a = c.data_connector().connect().await.unwrap();
+    let mut b = c.data_connector().connect().await.unwrap();
+    // A sends 1 MiB and stalls...
+    let (pa, go, a_offset) = gated_put(a, data.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // ...while B uploads the whole blob from the start, independently.
+    let bytes = data.clone();
+    let b_offset = Arc::new(std::sync::Mutex::new(None));
+    let bo = b_offset.clone();
+    let open_b = move |off: u64| -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        *bo.lock().unwrap() = Some(off);
+        Ok(Box::new(std::io::Cursor::new(
+            bytes[off as usize..].to_vec(),
+        )))
+    };
+    let rb = b
+        .put(d, data.len() as u64, false, open_b, &mut |_| {})
+        .await;
+    assert_eq!(
+        *b_offset.lock().unwrap(),
+        Some(0),
+        "B must not join A's upload"
+    );
+    assert_eq!(rb.unwrap().sent, data.len() as u64);
+    assert!(m.hub.store.has(&d).unwrap());
+    // A learns mid-stream that the blob exists; it finishes and is told
+    // `stored` too (after its own bytes were verified).
+    go.send(()).unwrap();
+    pa.await.unwrap().unwrap();
+    assert_eq!(*a_offset.lock().unwrap(), Some(0));
+    assert!(m.hub.store.verify(&d).unwrap());
+    let st = m.hub.stats().unwrap();
+    assert_eq!((st.active_uploads, st.reserved_bytes), (0, 0));
+
+    // Four senders at once, none gated: all succeed.
+    let data = big(3);
+    let d = Digest::of_bytes(&data);
+    let mut puts = Vec::new();
+    for _ in 0..4 {
+        let mut conn = c.data_connector().connect().await.unwrap();
+        let bytes = data.clone();
+        puts.push(tokio::spawn(async move {
+            let open = move |off: u64| -> std::io::Result<Box<dyn std::io::Read + Send>> {
+                Ok(Box::new(std::io::Cursor::new(
+                    bytes[off as usize..].to_vec(),
+                )))
+            };
+            conn.put(d, 3 * 1024 * 1024 + 11, false, open, &mut |_| {})
+                .await
+        }));
+    }
+    for p in puts {
+        p.await.unwrap().unwrap();
+    }
+    assert!(m.hub.store.verify(&d).unwrap());
+    assert_eq!(m.hub.stats().unwrap().reserved_bytes, 0);
+
+    // A dropped sender still resumes its own partial upload.
+    let data = big(4);
+    let d = Digest::of_bytes(&data);
+    let conn = c.data_connector().connect().await.unwrap();
+    let (pa, go, _) = gated_put(conn, data.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    pa.abort(); // the connection drops after 1 MiB
+    drop(go);
+    let hub = m.hub.clone();
+    wait_for("the partial upload is released", || {
+        hub.stats().unwrap().active_uploads == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut conn = c.data_connector().connect().await.unwrap();
+    let bytes = data.clone();
+    let open = move |off: u64| -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        assert!(off > 0, "resumes where the dropped connection stopped");
+        Ok(Box::new(std::io::Cursor::new(
+            bytes[off as usize..].to_vec(),
+        )))
+    };
+    let r = conn
+        .put(d, data.len() as u64, false, open, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(r.sent < data.len() as u64);
+    assert!(m.hub.store.verify(&d).unwrap());
+}
+
+/// Stalls a 3 MiB candidate upload of `r`'s lease after 1 MiB.
+async fn stalled_candidate_upload(
+    m: &Mesh,
+    r: &Rogue,
+    lease: u64,
+) -> (Digest, PutTask, std::sync::mpsc::Sender<()>) {
+    let junk = big(1);
+    let jd = Digest::of_bytes(&junk);
+    let conn = r.data(m, lease).await;
+    let (put, go, _) = gated_put(conn, junk);
+    let hub = m.hub.clone();
+    wait_for("the upload is under way", || {
+        hub.stats().unwrap().active_uploads == 1
+    })
+    .await;
+    (jd, put, go)
+}
+
+/// Finding 2: an upload that finished after its lease was released used to
+/// re-pin `candidate:<lease>`, and nothing ever unpinned it. Now the late
+/// pin is undone, so the blob is collectable.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_finishing_after_its_lease_ended_leaves_nothing_pinned() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    let mut j = job("true", 1);
+    j.collect = vec!["out/*".into()];
+    let mut r = rogue(&m, "leaky").await;
+    let (id, _) = c.submit(j).await.unwrap();
+    let task = r.assignment().await;
+    let mut d1 = r.data(&m, task.lease).await;
+    let md = upload_outputs(&mut d1, &[("out/ok.txt", b"ok")]).await;
+    let (jd, put, go) = stalled_candidate_upload(&m, &r, task.lease).await;
+    // The result is accepted: published, candidates released.
+    let mut res = TaskResult::for_task(&task, "leaky".into());
+    res.success = true;
+    res.exit_code = Some(0);
+    res.outputs = Some(md);
+    write_msg(&mut r.wr, &Msg::TaskDone { result: res })
+        .await
+        .unwrap();
+    assert_eq!(wait_durable(&mut c, id).await.succeeded, 1);
+    let (hub, lease) = (m.hub.clone(), task.lease);
+    wait_for("released", || {
+        hub.store.pins(&candidate_owner(lease)).unwrap().is_empty()
+    })
+    .await;
+    // Now the stalled upload completes.
+    go.send(()).unwrap();
+    let _ = put.await.unwrap();
+    assert!(m
+        .hub
+        .store
+        .pins(&candidate_owner(lease))
+        .unwrap()
+        .is_empty());
+    assert!(m.hub.store.pin_owners(&jd).unwrap().is_empty());
+    m.hub.gc(Duration::ZERO).unwrap();
+    assert!(
+        !m.hub.store.has(&jd).unwrap(),
+        "the late blob is collectable"
+    );
+    assert_eq!(m.hub.stats().unwrap().reserved_bytes, 0);
+    // The published outputs are untouched.
+    assert_eq!(m.hub.store.pins(&job_owner(id)).unwrap().len(), 2);
+}
+
+/// Finding 2, eviction variant: the worker goes silent and is evicted while
+/// an upload is in flight; the upload completing afterwards pins nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evicted_workers_late_upload_is_unpinned_and_collectable() {
+    let m = coordinator(Duration::from_millis(400)).await;
+    let mut c = client(&m).await;
+    let mut j = job("true", 1);
+    j.collect = vec!["out/*".into()];
+    let mut r = rogue(&m, "evicted").await;
+    let (id, _) = c.submit(j).await.unwrap();
+    let task = r.assignment().await;
+    let (jd, put, go) = stalled_candidate_upload(&m, &r, task.lease).await;
+    // Silent: evicted by the heartbeat timeout, the task requeued.
+    wait_until(&mut c, id, Duration::from_secs(10), |v| v.running == 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    go.send(()).unwrap();
+    let _ = put.await.unwrap();
+    let lease = task.lease;
+    assert!(m
+        .hub
+        .store
+        .pins(&candidate_owner(lease))
+        .unwrap()
+        .is_empty());
+    m.hub.gc(Duration::ZERO).unwrap();
+    assert!(!m.hub.store.has(&jd).unwrap());
+    assert_eq!(m.hub.stats().unwrap().reserved_bytes, 0);
+    drop(r);
+}
+
+/// Finding 3: one lease could hold all 64 data-connection slots and starve
+/// everyone, admins included. Now a lease gets at most 4, and admins have
+/// their own pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_lease_cannot_starve_data_connections() {
+    let m = coordinator(Duration::from_secs(60)).await;
+    let mut c = client(&m).await;
+    let mut j = job("true", 1);
+    j.collect = vec!["out/*".into()];
+    let mut r = rogue(&m, "hog").await;
+    let _ = c.submit(j).await.unwrap();
+    let task = r.assignment().await;
+    let mut held = Vec::new();
+    for _ in 0..computemesh::hub::MAX_CONNS_PER_LEASE {
+        held.push(r.data(&m, task.lease).await);
+    }
+    // The fifth is refused as busy (after the client's bounded retries).
+    let t = Instant::now();
+    let e = r
+        .connector(&m, r.id, &r.session, task.lease)
+        .connect()
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{e:#}").contains("busy"), "{e:#}");
+    assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+    assert_eq!(
+        m.hub.lease_connections(task.lease),
+        computemesh::hub::MAX_CONNS_PER_LEASE
+    );
+    // Admins are not affected.
+    let t = Instant::now();
+    let mut admin = c.data_connector().connect().await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2));
+    put_bytes(&mut admin, b"still works", false).await.unwrap();
+    // A busy refusal is retried: once a slot frees up, the next one gets in.
+    let conn = r.connector(&m, r.id, &r.session, task.lease);
+    let late = tokio::spawn(async move { conn.connect().await.map(|_| ()) });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    held.pop();
+    late.await.unwrap().unwrap();
+}
+
+/// Finding 6: a worker's `missing` used to tell it whether any blob existed
+/// on the hub (and pinned it). Now a worker learns presence only for its
+/// own inputs and candidates, and must send the bytes of anything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_is_no_oracle_for_workers_and_pins_nothing_else() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    let mut a = c.data_connector().connect().await.unwrap();
+    let secret = put_bytes(&mut a, b"password=hunter2\n", false)
+        .await
+        .unwrap();
+    // Admins keep their deduplication.
+    assert!(a.missing(&[secret]).await.unwrap().is_empty());
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("in.txt"), b"an input").unwrap();
+    let inputs = upload(
+        &c,
+        &[transfer::parse_input_arg(src.path().join("in.txt").to_str().unwrap()).unwrap()],
+    )
+    .await;
+    let mut j = job("true", 1);
+    j.collect = vec!["out/*".into()];
+    j.inputs = Some(inputs.manifest);
+    let mut r = rogue(&m, "probe").await;
+    let _ = c.submit(j).await.unwrap();
+    let task = r.assignment().await;
+    let mut d = r.data(&m, task.lease).await;
+    let guess_wrong = Digest::of_bytes(b"password=123456\n");
+    let input_blob = Digest::of_bytes(b"an input");
+    let mut expect = vec![secret, guess_wrong];
+    expect.sort();
+    assert_eq!(
+        d.missing(&[secret, guess_wrong, input_blob]).await.unwrap(),
+        expect
+    );
+    assert_eq!(
+        m.hub.store.pin_owners(&secret).unwrap(),
+        Vec::<String>::new(),
+        "nothing pinned for the worker"
+    );
+    // Uploading a blob the hub has, but the worker may not know about,
+    // requires sending all of it (proof of possession).
+    let sent = d
+        .put(
+            secret,
+            17,
+            false,
+            |_| {
+                Ok(Box::new(std::io::Cursor::new(
+                    b"password=hunter2\n".to_vec(),
+                )))
+            },
+            &mut |_| {},
+        )
+        .await
+        .unwrap()
+        .sent;
+    assert_eq!(sent, 17);
+    // Without the bytes the "upload" is refused, not deduplicated.
+    let e = d
+        .put(
+            Digest::of_bytes(b"password=hunter3\n"),
+            17,
+            false,
+            |_| Ok(Box::new(std::io::Cursor::new(vec![b'x'; 17]))),
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("upload rejected"), "{e:#}");
+    // Its own candidates and inputs are known: no re-upload.
+    let mut d = r.data(&m, task.lease).await;
+    assert!(d.missing(&[secret, input_blob]).await.unwrap().is_empty());
+    assert_eq!(
+        put_bytes(&mut d, b"an input", false).await.unwrap(),
+        input_blob
+    );
+    drop(r);
+}
+
+/// Finding 7a: a lease cannot declare (and so reserve) more than its output
+/// budget, retries do not count twice, and a lease's abandoned partial
+/// uploads are aborted, with their reservation, when the lease ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_reservations_are_bounded_and_released_with_the_lease() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    let mut j = job("true", 1);
+    j.collect = vec!["out/*".into()];
+    j.max_output_bytes = Some(4 * 1024 * 1024);
+    let mut r = rogue(&m, "reserver").await;
+    let _ = c.submit(j).await.unwrap();
+    let task = r.assignment().await;
+    // A declaration far beyond the budget is refused before anything is
+    // reserved.
+    let mut d = r.data(&m, task.lease).await;
+    let e = d
+        .put(
+            Digest::of_bytes(b"huge"),
+            64 << 30,
+            false,
+            |_| Ok(Box::new(std::io::empty())),
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("output budget"), "{e:#}");
+    assert_eq!(m.hub.stats().unwrap().reserved_bytes, 0);
+    // A 3 MiB upload is dropped half way: reserved, resumable...
+    let data = big(5);
+    let conn = r.data(&m, task.lease).await;
+    let (put, go, _) = gated_put(conn, data.clone());
+    let hub = m.hub.clone();
+    wait_for("reserved", || hub.stats().unwrap().reserved_bytes > 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    put.abort();
+    drop(go);
+    // ...and re-declaring it (a retry) does not eat the budget twice.
+    let mut d = r.data(&m, task.lease).await;
+    let bytes = data.clone();
+    d.put(
+        Digest::of_bytes(&data),
+        data.len() as u64,
+        false,
+        move |off| {
+            Ok(Box::new(std::io::Cursor::new(
+                bytes[off as usize..].to_vec(),
+            )))
+        },
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+    // Another abandoned partial upload, then the lease ends.
+    let other = big(6);
+    let conn = r.data(&m, task.lease).await;
+    let (put, go, _) = gated_put(conn, other[..2 * 1024 * 1024].to_vec());
+    wait_for("reserved again", || hub.stats().unwrap().reserved_bytes > 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    put.abort();
+    drop(go);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(m.hub.stats().unwrap().reserved_bytes > 0);
+    let mut res = TaskResult::for_task(&task, "reserver".into());
+    res.success = false;
+    res.exit_code = Some(1);
+    write_msg(&mut r.wr, &Msg::TaskDone { result: res })
+        .await
+        .unwrap();
+    wait_for("the dead lease's reservation is released", || {
+        let s = hub.stats().unwrap();
+        s.reserved_bytes == 0 && s.active_uploads == 0
+    })
+    .await;
+}
+
+/// Finding 5: `cmesh fetch` wrote straight to the final file name, so a
+/// killed fetch left an unverified partial file there, and the next fetch
+/// refused to overwrite it. Now bytes go to a temp name renamed only after
+/// verification, and a later fetch cleans up the stale temp file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_fetch_leaves_no_partial_file_and_the_next_fetch_succeeds() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let (_w, _d) = artifact_worker(&m, "w", 1);
+    let mut c = client(&m).await;
+    let mut j = job("mkdir -p out && echo frame > out/frame.txt", 1);
+    j.collect = vec!["out/*".into()];
+    let (id, _) = c.submit(j).await.unwrap();
+    wait_durable(&mut c, id).await;
+
+    let out = tempfile::tempdir().unwrap();
+    // A fetch "killed" mid-file: nothing runs its cleanup.
+    let root = transfer::SafeDir::create(out.path()).unwrap();
+    let dir = root.subdir("1").unwrap();
+    let mut f = dir
+        .open_file(&RelPath::parse("out/frame.txt").unwrap(), false)
+        .unwrap();
+    use std::io::Write;
+    f.file().write_all(b"fra").unwrap();
+    std::mem::forget(f);
+    let target = out.path().join("1/out/frame.txt");
+    assert!(!target.exists(), "no unverified file under the final name");
+    let parts = |p: &Path| -> usize {
+        std::fs::read_dir(p)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".cmesh-part-")
+            })
+            .count()
+    };
+    assert_eq!(parts(&out.path().join("1/out")), 1);
+    // The next fetch (no --force needed) succeeds and removes the leftover.
+    transfer::fetch_job(&mut c, id, out.path(), None, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"frame\n");
+    assert_eq!(parts(&out.path().join("1/out")), 0);
+}
+
+/// Finding 7d: two output names that differ only by Unicode normalisation
+/// are distinct manifest entries, but macOS filesystems map them to one
+/// file. `fetch --force` used to write both into it silently; it now
+/// refuses. (On filesystems that keep them apart both files are written.)
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_never_merges_names_the_filesystem_conflates() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    let mut j = job("true", 1);
+    j.collect = vec!["out/*".into()];
+    let mut r = rogue(&m, "unicode").await;
+    let (id, _) = c.submit(j).await.unwrap();
+    let task = r.assignment().await;
+    let nfc = "out/caf\u{e9}.txt";
+    let nfd = "out/cafe\u{301}.txt";
+    let mut d = r.data(&m, task.lease).await;
+    let md = upload_outputs(&mut d, &[(nfc, b"composed"), (nfd, b"decomposed")]).await;
+    let mut res = TaskResult::for_task(&task, "unicode".into());
+    res.success = true;
+    res.exit_code = Some(0);
+    res.outputs = Some(md);
+    write_msg(&mut r.wr, &Msg::TaskDone { result: res })
+        .await
+        .unwrap();
+    assert_eq!(wait_durable(&mut c, id).await.succeeded, 1);
+
+    let probe = tempfile::tempdir().unwrap();
+    std::fs::write(probe.path().join("caf\u{e9}"), b"x").unwrap();
+    let conflates = probe.path().join("cafe\u{301}").exists();
+    for force in [false, true] {
+        let out = tempfile::tempdir().unwrap();
+        let r = transfer::fetch_job(&mut c, id, out.path(), None, force).await;
+        if conflates {
+            let e = r.unwrap_err();
+            assert!(format!("{e:#}").contains("refusing to merge"), "{e:#}");
+            // Whatever was written is one complete, verified file.
+            let names: Vec<_> = std::fs::read_dir(out.path().join("1/out"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names.len(), 1, "{names:?}");
+        } else {
+            r.unwrap();
+            assert_eq!(
+                std::fs::read(out.path().join("1").join(nfc)).unwrap(),
+                b"composed"
+            );
+            assert_eq!(
+                std::fs::read(out.path().join("1").join(nfd)).unwrap(),
+                b"decomposed"
+            );
+        }
+    }
+    drop(r);
+}

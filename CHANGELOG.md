@@ -32,8 +32,9 @@ No database migration.
 - Coordinator: an artifact hub (content-addressed store) in
   `<state-dir>/artifacts` (`--artifacts-max-bytes`,
   `--artifacts-max-blob-bytes`); separate TLS data connections (`HelloData`)
-  with raw 1 MiB chunks, resumable uploads and downloads, at most 64 at
-  once, idle/read/write deadlines. See docs/TRANSFER_PROTOCOL.md.
+  with raw 1 MiB chunks, resumable uploads and downloads, connection
+  limits (64 for workers, 8 for admins, 4 per lease, 16 per worker),
+  idle/read/write deadlines. See docs/TRANSFER_PROTOCOL.md.
 - Workers: `--state-dir` (default `~/.computemesh/worker`) holding a
   verified local cache (`--cache-max-bytes`, LRU) and per-lease workspaces
   `workspaces/job-<J>/task-<S>/lease-<L>/`; inputs are copied (never
@@ -68,11 +69,57 @@ No database migration.
   only that task's inputs and upload only as candidates of that lease. A
   worker can still fabricate outputs for its own leases. See
   docs/security-model.md.
+- `missing` and `put` are no existence oracle for workers: a worker is only
+  told that blobs of its own task's inputs or its lease's own uploads are
+  present (and only those are pinned for it); for any other digest it must
+  upload the bytes, which the hub verifies before deduplicating.
+- Data-connection limits per principal: at most 4 per lease and 16 per
+  worker, 64 for all workers, and a separate pool of 8 for admins, so one
+  lease can no longer hold every slot and lock out `cmesh submit --input`
+  and `cmesh fetch`. Clients retry `coordinator busy` with bounded
+  exponential backoff (5 retries from 200 ms).
+
+### Fixed (review of the 1.1 artifact store and transfer protocol)
+
+- Concurrent uploads of the same new blob (several tasks writing the same
+  output, two users submitting the same input) shared one upload, and all
+  but one sender failed with `upload … was closed` or `write … exceeds
+  declared size`. Every sender now streams into its own upload; the first
+  to finish publishes, the others are verified in full, deduplicated and
+  answered `stored`.
+- A worker's output upload is retried once on a fresh connection before
+  the attempt fails.
+- An upload that finished after its lease ended (result accepted, worker
+  evicted, job cancelled) re-pinned `candidate:<lease>` and stayed pinned
+  until a coordinator restart. The hub now re-checks the lease after every
+  candidate pin and undoes pins of an ended lease; a lease's partial
+  uploads are aborted (and their quota reservation freed) when it ends.
+- Upload declarations per lease count each distinct blob once (retries
+  and resumes are free) and are capped at the task's output limit plus a
+  manifest allowance, which also bounds the quota one lease can reserve.
+- The hub's in-memory cache of input sets grew with every job; it is now a
+  32-entry LRU.
+- `cmesh fetch` wrote straight to final file names, so a killed fetch left
+  unverified partial files that a re-run refused to overwrite. Files are
+  now written under a temporary name in the same directory and renamed
+  only after verification; leftovers of a killed fetch are removed by the
+  next one.
+- Names that differ only by Unicode normalisation (NFC/NFD) are distinct
+  manifest entries but one file on macOS; `cmesh fetch --force` silently
+  merged them. It now refuses with an explanation (normalisation is still
+  not folded in manifests; documented in docs/ARTIFACT_STORE.md).
+- The hub accepted output manifests with up to 1,000,000 entries while
+  workers collect at most 100,000; both now use one limit
+  (`MAX_OUTPUT_FILES`).
 
 ### Changed
 
 - `cmesh worker` now creates `~/.computemesh/worker` (cache and
   workspaces) and announces artifact support.
+- The default output limit per task (`--max-output-bytes`) is 16 GiB, not
+  64 GiB: collected outputs pass through the worker's cache, whose default
+  (`--cache-max-bytes`) is 50 GiB, so the old default could never be
+  reached on a default worker.
 
 ## [1.0.1] - Unreleased
 

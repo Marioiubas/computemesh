@@ -56,6 +56,12 @@ pub struct WorkerConfig {
     pub keep_workspaces: bool,
 }
 
+/// Default size of a worker's artifact cache (`--cache-max-bytes 50G`).
+/// Collected outputs pass through the cache, so it must hold at least one
+/// task's default output limit.
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+const _: () = assert!(DEFAULT_CACHE_MAX_BYTES >= crate::artifacts::DEFAULT_MAX_OUTPUT_BYTES);
+
 impl WorkerConfig {
     pub fn new(
         coordinator: impl Into<String>,
@@ -72,7 +78,7 @@ impl WorkerConfig {
             idle_timeout: Duration::from_secs(20),
             reconnect: true,
             state_dir: None,
-            cache_max_bytes: 50 * 1024 * 1024 * 1024,
+            cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
             keep_workspaces: false,
         }
     }
@@ -137,6 +143,13 @@ impl Local {
     /// leases that are dead now.
     fn open(cfg: &WorkerConfig, dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        if cfg.cache_max_bytes < crate::artifacts::DEFAULT_MAX_OUTPUT_BYTES {
+            warn!(
+                cache_max_bytes = cfg.cache_max_bytes,
+                "the artifact cache is smaller than the default per-task output limit; \
+                 tasks with large outputs will fail to collect them"
+            );
+        }
         let store = BlobStore::open_dir(
             dir.join("artifacts"),
             StoreConfig {
@@ -768,6 +781,32 @@ async fn collect_and_upload(
         Ok((m, md))
     })
     .await??;
+    // One retry on a fresh connection: a dropped connection or a transient
+    // refusal (coordinator restart, busy) should not fail a task that
+    // already did its work. Uploads are idempotent: what arrived is skipped.
+    match upload_outputs(connector, store, &m, md).await {
+        Ok(()) => Ok(md),
+        Err(e) => {
+            warn!("uploading outputs failed, retrying once: {e:#}");
+            tokio::time::sleep(OUTPUT_RETRY_DELAY).await;
+            upload_outputs(connector, store, &m, md)
+                .await
+                .map(|()| md)
+                .map_err(|e2| e2.context(format!("after an earlier failure: {e:#}")))
+        }
+    }
+}
+
+/// Pause before the retry of a failed output upload.
+const OUTPUT_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// Uploads every blob of `m` the hub lacks, then the manifest `md`.
+async fn upload_outputs(
+    connector: &Connector,
+    store: &BlobStore,
+    m: &Manifest,
+    md: Digest,
+) -> Result<()> {
     let mut conn = connector.connect().await?;
     let mut all = m.blob_digests();
     all.push(md);
@@ -778,7 +817,7 @@ async fn collect_and_upload(
     if missing.contains(&md) {
         transfer::upload_from_store(&mut conn, store, md, true).await?;
     }
-    Ok(md)
+    Ok(())
 }
 
 /// Owns a task's workspace and its pins in the local cache. Dropping it
