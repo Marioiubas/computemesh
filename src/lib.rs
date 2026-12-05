@@ -20,5 +20,6 @@ pub mod coordinator;
 pub mod protocol;
 pub mod scheduler;
 pub mod storage;
+pub mod transport;
 mod util;
 pub mod worker;
