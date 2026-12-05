@@ -27,12 +27,36 @@ use crate::storage::{Op, OpenOptions, Storage};
 use crate::transport::{self, ServerIdentity, ServerStream, TlsAcceptor};
 use crate::util::AbortOnDrop;
 
-/// Connections allowed to sit in the unauthenticated handshake at once.
-const MAX_PENDING_HANDSHAKES: usize = 64;
+/// Connections allowed to sit in the unauthenticated handshake at once, in
+/// total and per source IP (so one host cannot lock everyone else out).
+const MAX_PENDING_HANDSHAKES: usize = 256;
+const MAX_PENDING_PER_IP: usize = 16;
+/// How long a new connection waits for a free handshake slot.
+const HANDSHAKE_QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// Everything before authentication (TLS handshake + hello) must finish in
+/// this time.
+const PRE_AUTH_DEADLINE: Duration = Duration::from_secs(5);
 /// Task rows per job report (fewer when output tails are included) so a
 /// report always fits in one frame.
 const REPORT_LIMIT: usize = 10_000;
 const REPORT_LIMIT_WITH_OUTPUT: usize = 500;
+/// Byte budget for one job report, well under the 16 MiB frame limit even
+/// after JSON escaping.
+const REPORT_BYTES: usize = 8 * 1024 * 1024;
+/// Jobs listed in a status reply: all unfinished ones up to the first cap,
+/// then recent finished ones up to the second.
+const STATUS_UNFINISHED: usize = 1000;
+const STATUS_FINISHED: usize = 100;
+/// Workers are not trusted to trim what they send: results are cut to these
+/// sizes on arrival.
+const MAX_TAIL: usize = crate::worker::OUTPUT_TAIL;
+const MAX_ERROR: usize = 1024;
+const MAX_WORKER_NAME: usize = 256;
+/// Output kept per job. Past it, new results keep only a short tail, so a
+/// million-task job cannot hold gigabytes of logs in memory and on disk.
+const JOB_OUTPUT_BUDGET: u64 = 64 * 1024 * 1024;
+const OVER_BUDGET_TAIL: usize = 256;
+
 /// How often finished jobs are garbage-collected.
 const GC_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -136,6 +160,8 @@ struct State {
     sched: Scheduler,
     conns: HashMap<WorkerId, Conn>,
     finished: FinishMarks,
+    /// Output bytes stored per job (since this coordinator started).
+    output_bytes: HashMap<crate::protocol::JobId, u64>,
 }
 
 struct Shared {
@@ -145,6 +171,7 @@ struct Shared {
     persister: Persister,
     acceptor: TlsAcceptor,
     handshakes: Arc<Semaphore>,
+    pending_per_ip: Mutex<HashMap<std::net::IpAddr, usize>>,
     next_id: AtomicU64,
 }
 
@@ -197,9 +224,11 @@ impl Coordinator {
                     sched,
                     conns: HashMap::new(),
                     finished,
+                    output_bytes: HashMap::new(),
                 }),
                 persister,
                 handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+                pending_per_ip: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 cfg,
             }),
@@ -299,6 +328,7 @@ async fn housekeeping(shared: Arc<Shared>) {
                 let mut ops = Vec::with_capacity(removed.len());
                 for id in removed {
                     st.finished.forget(id);
+                    st.output_bytes.remove(&id);
                     ops.push(Op::DeleteJob { id });
                 }
                 shared.persister.send(ops);
@@ -328,6 +358,43 @@ fn dispatch(st: &mut State) {
     }
 }
 
+/// One pending handshake from an IP; released on drop.
+struct PerIpSlot<'a> {
+    shared: &'a Shared,
+    ip: std::net::IpAddr,
+}
+
+impl<'a> PerIpSlot<'a> {
+    fn acquire(shared: &'a Shared, ip: std::net::IpAddr) -> Option<Self> {
+        let mut m = shared
+            .pending_per_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(ip).or_default();
+        if *n >= MAX_PENDING_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(Self { shared, ip })
+    }
+}
+
+impl Drop for PerIpSlot<'_> {
+    fn drop(&mut self) {
+        let mut m = self
+            .shared
+            .pending_per_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
 enum Role {
     Worker(NodeInfo),
     Admin,
@@ -336,22 +403,37 @@ enum Role {
 async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> Result<()> {
     tcp.set_nodelay(true)?;
 
-    // Bound the cost of unauthenticated peers: few at a time, a TLS
-    // handshake timeout, then one small hello frame.
-    let Ok(permit) = shared.handshakes.clone().try_acquire_owned() else {
-        debug!(%addr, "too many pending handshakes, dropping connection");
+    // Bound the cost of unauthenticated peers: a per-IP and a global cap on
+    // concurrent handshakes, a short deadline for TLS + hello, and one small
+    // hello frame. Connections queue briefly for a slot rather than being
+    // dropped, so a burst of honest workers reconnecting still gets in.
+    let Some(_ip_slot) = PerIpSlot::acquire(&shared, addr.ip()) else {
+        debug!(%addr, "too many pending handshakes from this address");
         return Ok(());
     };
-    let tls = transport::accept(&shared.acceptor, tcp).await?;
-    let (mut rd, mut wr) = tokio::io::split(tls);
-    let hello = tokio::time::timeout(
-        Duration::from_secs(10),
-        read_msg_max(&mut rd, MAX_HELLO_FRAME),
+    let permit = match tokio::time::timeout(
+        HANDSHAKE_QUEUE_WAIT,
+        shared.handshakes.clone().acquire_owned(),
     )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            debug!(%addr, "handshake queue full, dropping connection");
+            return Ok(());
+        }
+    };
+    let pre_auth = tokio::time::timeout(PRE_AUTH_DEADLINE, async {
+        let tls = transport::accept(&shared.acceptor, tcp).await?;
+        let (mut rd, wr) = tokio::io::split(tls);
+        let hello = read_msg_max(&mut rd, MAX_HELLO_FRAME).await?;
+        anyhow::Ok((rd, wr, hello))
+    })
     .await;
     drop(permit);
-    let hello = match hello {
-        Ok(Ok(Some(m))) => m,
+    drop(_ip_slot);
+    let (mut rd, mut wr, hello) = match pre_auth {
+        Ok(Ok((rd, wr, Some(m)))) => (rd, wr, m),
         _ => return Ok(()),
     };
 
@@ -397,6 +479,11 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
         Role::Admin => {
             send_msg(&mut wr, &Msg::Welcome { id: 0 }).await?;
             while let Some(req) = read_msg(&mut rd).await? {
+                if let Msg::Submit { job } = req {
+                    let resp = submit(&shared, job).await;
+                    send_msg(&mut wr, &resp).await?;
+                    continue;
+                }
                 let (resp, ack) = handle_client(&shared, req);
                 let resp = match ack {
                     None => resp,
@@ -499,10 +586,21 @@ async fn serve_worker(
         }
         match msg {
             Msg::Heartbeat { .. } => {}
-            Msg::TaskDone { result } => {
+            Msg::TaskDone { mut result } => {
                 let (job, slot, index, ok) =
                     (result.job, result.slot, result.index, result.success);
+                let used = st.output_bytes.get(&job).copied().unwrap_or(0);
+                let tail = if used >= JOB_OUTPUT_BUDGET {
+                    OVER_BUDGET_TAIL
+                } else {
+                    MAX_TAIL
+                };
+                bound_result(&mut result, tail);
+                let size = (result.stdout_tail.len() + result.stderr_tail.len()) as u64;
                 let outcome = st.sched.complete(id, result);
+                if outcome.is_accepted() {
+                    *st.output_bytes.entry(job).or_default() += size;
+                }
                 debug!(worker = id, job, index, ok, ?outcome, "result");
                 if !matches!(outcome, Completion::Stale) {
                     let mut ops = Vec::new();
@@ -559,33 +657,63 @@ async fn serve_worker(
     Ok(())
 }
 
+/// Persists a submission and only then makes it runnable, so a client that is
+/// told "accepted" can rely on the job surviving a crash, and a client that is
+/// told "failed" can rely on nothing having run.
+async fn submit(shared: &Shared, spec: crate::protocol::JobSpec) -> Msg {
+    let created = crate::scheduler::now_unix_ms();
+    let (id, tasks, ack) = {
+        let mut st = shared.lock();
+        let (id, tasks) = match st.sched.reserve_job(&spec) {
+            Ok(x) => x,
+            Err(message) => return Msg::Error { message },
+        };
+        let ops = match Op::insert_job_spec(id, &spec, created) {
+            Ok(op) => vec![
+                op,
+                Op::SetMeta {
+                    key: persist::NEXT_JOB_KEY.into(),
+                    value: st.sched.next_job_id().to_string(),
+                },
+            ],
+            Err(e) => {
+                return Msg::Error {
+                    message: format!("cannot encode job: {e:#}"),
+                }
+            }
+        };
+        (id, tasks, shared.persister.send_acked(ops))
+    };
+    match ack.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Msg::Error {
+                message: format!("job not saved, nothing was run: {e}"),
+            }
+        }
+        Err(_) => {
+            return Msg::Error {
+                message: "job not saved, nothing was run: storage stopped".into(),
+            }
+        }
+    }
+    let mut st = shared.lock();
+    let name = spec.name.clone();
+    if let Err(e) = st.sched.restore_job(id, spec, created, false, Vec::new()) {
+        error!(job = id, "saved job could not be created: {e}");
+        return Msg::Error {
+            message: format!("internal error creating job {id}: {e}"),
+        };
+    }
+    info!(job = id, %name, tasks, "job submitted");
+    dispatch(&mut st);
+    Msg::Submitted { id, tasks }
+}
+
 fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
     let mut st = shared.lock();
     match req {
-        Msg::Submit { job } => {
-            let name = job.name.clone();
-            match st.sched.submit(job) {
-                Ok((id, tasks)) => {
-                    info!(job = id, %name, tasks, "job submitted");
-                    let j = st.sched.job(id).expect("just submitted");
-                    let mut ops = match Op::insert_job_spec(id, &j.spec, j.created_unix_ms) {
-                        Ok(op) => vec![op],
-                        Err(e) => {
-                            error!("cannot encode job spec: {e:#}");
-                            Vec::new()
-                        }
-                    };
-                    ops.push(Op::SetMeta {
-                        key: "next_job".into(),
-                        value: st.sched.next_job_id().to_string(),
-                    });
-                    let ack = shared.persister.send_acked(ops);
-                    dispatch(&mut st);
-                    (Msg::Submitted { id, tasks }, Some(ack))
-                }
-                Err(message) => (Msg::Error { message }, None),
-            }
-        }
+        Msg::Submit { .. } => unreachable!("handled by submit()"),
         Msg::Status => {
             let mut workers: Vec<WorkerView> = st
                 .sched
@@ -606,8 +734,35 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
                 })
                 .collect();
             workers.sort_by_key(|w| w.id);
-            let jobs = st.sched.jobs().map(|j| j.view()).collect();
-            (Msg::StatusReport { workers, jobs }, None)
+            let total = st.sched.jobs().count();
+            let mut jobs: Vec<_> = st
+                .sched
+                .jobs()
+                .filter(|j| !j.is_finished())
+                .take(STATUS_UNFINISHED)
+                .map(|j| j.view())
+                .collect();
+            let mut done: Vec<_> = st
+                .sched
+                .jobs()
+                .filter(|j| j.is_finished())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .take(STATUS_FINISHED)
+                .map(|j| j.view())
+                .collect();
+            jobs.append(&mut done);
+            jobs.sort_by_key(|j| j.id);
+            let jobs_omitted = total - jobs.len();
+            (
+                Msg::StatusReport {
+                    workers,
+                    jobs,
+                    jobs_omitted,
+                },
+                None,
+            )
         }
         Msg::JobQuery {
             id,
@@ -627,11 +782,23 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
                 0
             };
             let resp = match st.sched.task_views(id, failed_only, output, limit) {
-                Some((job, tasks, truncated)) => Msg::JobReport {
-                    job,
-                    tasks,
-                    truncated,
-                },
+                Some((job, mut tasks, mut truncated)) => {
+                    // Cap by bytes as well as rows: escaped output can grow
+                    // several-fold in JSON.
+                    let mut bytes = 0;
+                    if let Some(cut) = tasks.iter().position(|t| {
+                        bytes += serde_json::to_vec(t).map(|v| v.len()).unwrap_or(0);
+                        bytes > REPORT_BYTES
+                    }) {
+                        tasks.truncate(cut);
+                        truncated = true;
+                    }
+                    Msg::JobReport {
+                        job,
+                        tasks,
+                        truncated,
+                    }
+                }
                 None => Msg::Error {
                     message: format!("no job {id}"),
                 },
@@ -669,5 +836,74 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
             },
             None,
         ),
+    }
+}
+
+/// Keeps the last `max` bytes of `s` (on a UTF-8 boundary).
+fn keep_tail(s: &mut String, max: usize) {
+    if s.len() <= max {
+        return;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s.drain(..start);
+}
+
+/// Cuts a worker-supplied result down to sizes the coordinator is willing to
+/// keep, whatever the worker sent.
+fn bound_result(r: &mut crate::protocol::TaskResult, tail: usize) {
+    keep_tail(&mut r.stdout_tail, tail);
+    keep_tail(&mut r.stderr_tail, tail);
+    if let Some(e) = &mut r.error {
+        keep_tail(e, MAX_ERROR);
+    }
+    if r.worker.len() > MAX_WORKER_NAME {
+        let mut end = MAX_WORKER_NAME;
+        while !r.worker.is_char_boundary(end) {
+            end -= 1;
+        }
+        r.worker.truncate(end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_tail_respects_utf8() {
+        let mut s = "aé".repeat(10);
+        keep_tail(&mut s, 5);
+        assert!(s.len() <= 5 && s.ends_with('é'));
+        let mut short = "hi".to_string();
+        keep_tail(&mut short, 10);
+        assert_eq!(short, "hi");
+    }
+
+    #[test]
+    fn oversized_results_are_bounded() {
+        let task = crate::protocol::TaskSpec {
+            job: 1,
+            slot: 0,
+            index: 0,
+            attempt: 1,
+            lease: 1,
+            command: "x".into(),
+            cpus: 1,
+            timeout_secs: None,
+            cwd: None,
+            env: vec![],
+        };
+        let mut r = crate::protocol::TaskResult::for_task(&task, "w".repeat(10_000));
+        r.stdout_tail = "x".repeat(15 * 1024 * 1024);
+        r.stderr_tail = "\u{1b}[A".repeat(100_000);
+        r.error = Some("e".repeat(100_000));
+        bound_result(&mut r, MAX_TAIL);
+        assert!(r.stdout_tail.len() <= MAX_TAIL);
+        assert!(r.stderr_tail.len() <= MAX_TAIL);
+        assert!(r.error.unwrap().len() <= MAX_ERROR);
+        assert!(r.worker.len() <= MAX_WORKER_NAME);
     }
 }

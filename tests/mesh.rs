@@ -161,7 +161,7 @@ async fn survives_worker_crash_mid_job() {
         tasks.iter().any(|t| t.last.as_ref().unwrap().attempt > 1),
         "at least one task should have been re-run after the crash"
     );
-    let (workers, _) = c.status().await.unwrap();
+    let (workers, _, _) = c.status().await.unwrap();
     assert_eq!(workers.len(), 1);
     assert_eq!(workers[0].info.name, "survivor");
 }
@@ -409,4 +409,73 @@ async fn memory_reservations_limit_concurrency() {
         ["start", "end", "start", "end", "start", "end"],
         "tasks overlapped"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rogue_worker_cannot_store_huge_output() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    // A worker holding a valid token, but sending a 15 MiB "tail".
+    let tls = transport::connect(&m.addr.to_string(), &m.fp)
+        .await
+        .unwrap();
+    let (mut rd, mut wr) = tokio::io::split(tls);
+    write_msg(
+        &mut wr,
+        &Msg::HelloWorker {
+            version: PROTOCOL_VERSION,
+            token: m.creds.worker_token.clone(),
+            info: node("rogue", 1, &[]),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_msg(&mut rd).await.unwrap(),
+        Some(Msg::Welcome { .. })
+    ));
+    let (id, _) = c.submit(job("echo hi", 1)).await.unwrap();
+    let task = loop {
+        match read_msg(&mut rd).await.unwrap() {
+            Some(Msg::Assign { task }) => break task,
+            Some(_) => continue,
+            None => panic!("coordinator hung up"),
+        }
+    };
+    let mut r = computemesh::protocol::TaskResult::for_task(&task, "rogue".into());
+    r.success = true;
+    r.exit_code = Some(0);
+    r.stdout_tail = "x".repeat(15 * 1024 * 1024); // just under the frame limit
+    write_msg(&mut wr, &Msg::TaskDone { result: r })
+        .await
+        .unwrap();
+
+    let (v, tasks) = wait_done(&mut c, id, Duration::from_secs(10)).await;
+    assert_eq!(v.succeeded, 1);
+    let stored = &tasks[0].last.as_ref().unwrap().stdout_tail;
+    assert!(
+        stored.len() <= computemesh::worker::OUTPUT_TAIL,
+        "{}",
+        stored.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_sockets_cannot_lock_clients_out_for_long() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    // Far more idle connections than any handshake limit.
+    let mut idle = Vec::new();
+    for _ in 0..300 {
+        if let Ok(s) = tokio::net::TcpStream::connect(m.addr).await {
+            idle.push(s);
+        }
+    }
+    // The pre-auth deadline frees every slot within a few seconds, even
+    // though the attacker keeps the sockets open.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let t0 = Instant::now();
+    let c = Client::connect(&m.addr.to_string(), &m.fp, &m.creds.admin_token).await;
+    assert!(c.is_ok(), "client locked out: {:#}", c.err().unwrap());
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    drop(idle);
 }

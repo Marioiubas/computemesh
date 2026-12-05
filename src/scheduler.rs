@@ -490,6 +490,18 @@ impl Scheduler {
         requeued
     }
 
+    /// Validates `spec` and reserves a job id for it without creating the
+    /// job. The coordinator persists the submission under that id and only
+    /// then creates it with [`Self::restore_job`], so nothing runs before the
+    /// submission is durable. A reserved id that is never used is simply
+    /// skipped.
+    pub fn reserve_job(&mut self, spec: &JobSpec) -> Result<(JobId, usize), String> {
+        let n = validate(spec)?.len();
+        let id = self.next_job;
+        self.next_job += 1;
+        Ok((id, n))
+    }
+
     pub fn submit(&mut self, spec: JobSpec) -> Result<(JobId, usize), String> {
         let indices = validate(&spec)?;
         let id = self.next_job;
@@ -1324,6 +1336,21 @@ mod tests {
         let (_, t, more) = s.task_views(1, false, true, 100).unwrap();
         assert_eq!((t.len(), more), (10, false));
         assert_eq!(t[0].last.as_ref().unwrap().stdout_tail.len(), 100);
+    }
+
+    #[test]
+    fn reserved_jobs_only_run_once_created() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 4, 0, &[]));
+        let (id, n) = s.reserve_job(&job(3)).unwrap();
+        assert_eq!((id, n), (1, 3));
+        assert!(s.schedule().is_empty(), "reserved job must not run yet");
+        assert!(s.reserve_job(&job(0)).is_err(), "validation still applies");
+        let (id2, _) = s.reserve_job(&job(1)).unwrap();
+        assert_eq!(id2, 2, "failed validation does not consume an id");
+        s.restore_job(id, job(3), now_unix_ms(), false, vec![])
+            .unwrap();
+        assert_eq!(s.schedule().len(), 3);
     }
 
     #[test]

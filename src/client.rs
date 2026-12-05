@@ -47,9 +47,14 @@ impl Client {
         }
     }
 
-    pub async fn status(&mut self) -> Result<(Vec<WorkerView>, Vec<JobView>)> {
+    /// Workers, jobs (unfinished first, capped) and how many jobs were left out.
+    pub async fn status(&mut self) -> Result<(Vec<WorkerView>, Vec<JobView>, usize)> {
         match self.request(Msg::Status).await? {
-            Msg::StatusReport { workers, jobs } => Ok((workers, jobs)),
+            Msg::StatusReport {
+                workers,
+                jobs,
+                jobs_omitted,
+            } => Ok((workers, jobs, jobs_omitted)),
             other => bail!("unexpected reply: {other:?}"),
         }
     }

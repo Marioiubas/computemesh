@@ -37,6 +37,9 @@ const MAX_GROUP: usize = 1024;
 /// used, without having to persist every lease it issues.
 pub const LEASE_EPOCH_SHIFT: u32 = 40;
 
+/// `meta` key holding the next job id to hand out.
+pub const NEXT_JOB_KEY: &str = "next_job";
+
 pub type Ack = oneshot::Receiver<Result<(), String>>;
 
 struct Batch {
@@ -183,11 +186,15 @@ impl FinishMarks {
 pub fn restore(storage: &Storage, epoch: u64) -> Result<(Scheduler, FinishMarks)> {
     let jobs = storage.load_all()?;
     let max_id = jobs.iter().map(|j| j.id).max().unwrap_or(0);
-    let next_job = storage
-        .next_ids()?
-        .map(|(j, _)| j)
-        .unwrap_or(1)
-        .max(max_id + 1);
+    // The counter is persisted on every submit, so ids stay unique even after
+    // garbage collection has deleted the jobs that used them.
+    let stored_next = match storage.get_meta(NEXT_JOB_KEY)? {
+        Some(v) => v
+            .parse::<u64>()
+            .with_context(|| format!("meta {NEXT_JOB_KEY} = {v:?} is not a number"))?,
+        None => 1,
+    };
+    let next_job = stored_next.max(max_id + 1);
     let next_lease = (epoch << LEASE_EPOCH_SHIFT).max(1);
     let mut sched = Scheduler::with_seeds(next_job, next_lease);
     let mut marks = FinishMarks::default();
@@ -315,6 +322,34 @@ mod tests {
         s.add_worker(7, node());
         let a = s.schedule();
         assert!(a.iter().all(|x| x.task.lease >= 2 << LEASE_EPOCH_SHIFT));
+    }
+
+    #[test]
+    fn job_ids_are_not_reused_after_gc_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let mut st = Storage::open(&path).unwrap();
+            // Jobs 1..=3 were submitted, then all deleted by GC.
+            for id in 1..=3 {
+                st.apply(&[
+                    Op::insert_job_spec(id, &spec(1), 1).unwrap(),
+                    Op::SetMeta {
+                        key: NEXT_JOB_KEY.into(),
+                        value: (id + 1).to_string(),
+                    },
+                ])
+                .unwrap();
+            }
+            for id in 1..=3 {
+                st.delete_job(id).unwrap();
+            }
+        }
+        let st = Storage::open(&path).unwrap();
+        let (mut s, _) = restore(&st, 2).unwrap();
+        assert_eq!(s.jobs().count(), 0);
+        let (id, _) = s.submit(spec(1)).unwrap();
+        assert_eq!(id, 4, "a deleted job's id must never be handed out again");
     }
 
     #[test]

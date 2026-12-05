@@ -283,7 +283,12 @@ pub enum Msg {
     Status,
     StatusReport {
         workers: Vec<WorkerView>,
+        /// Unfinished jobs first, then the most recent finished ones; capped
+        /// so the reply always fits in one frame.
         jobs: Vec<JobView>,
+        /// Jobs left out because of the cap.
+        #[serde(default)]
+        jobs_omitted: usize,
     },
     /// Job summary, plus (optionally) a page of its tasks. Task lists are
     /// capped server-side so a report always fits in one frame.

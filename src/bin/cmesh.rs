@@ -322,7 +322,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Status { conn } => {
             let mut client = connect(&conn).await?;
-            let (workers, jobs) = client.status().await?;
+            let (workers, jobs, jobs_omitted) = client.status().await?;
             let total: u32 = workers.iter().map(|w| w.info.slots).sum();
             let busy: u32 = workers.iter().map(|w| w.busy_slots).sum();
             let mem: u64 = workers.iter().map(|w| w.info.mem_mb).sum();
@@ -353,7 +353,14 @@ async fn run(cli: Cli) -> Result<i32> {
                     );
                 }
             }
-            println!("\nJOBS  {}", jobs.len());
+            if jobs_omitted > 0 {
+                println!(
+                    "\nJOBS  {} shown ({jobs_omitted} older finished jobs omitted; use `cmesh job <id>`)",
+                    jobs.len()
+                );
+            } else {
+                println!("\nJOBS  {}", jobs.len());
+            }
             if jobs.is_empty() {
                 println!("  (none)");
             } else {
