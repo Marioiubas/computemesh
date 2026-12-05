@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// v2: `TaskSpec`/`TaskResult` carry an execution `lease` that the worker must
+/// echo back; results from a v1 worker would never be accepted.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame we accept (16 MiB).
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -23,6 +26,10 @@ pub const MAX_TASKS_PER_JOB: u64 = 1_000_000;
 
 pub type JobId = u64;
 pub type WorkerId = u64;
+/// Fencing token identifying one assignment of one task. Unique for the
+/// lifetime of a coordinator (and across restarts when the scheduler is
+/// seeded from storage). `0` is never handed out.
+pub type Lease = u64;
 
 /// Hardware a worker advertises when it joins.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -55,9 +62,17 @@ pub struct JobSpec {
     /// Slots each task occupies on a worker.
     #[serde(default = "one_u32")]
     pub cpus: u32,
-    /// Minimum worker memory in MiB.
+    /// Minimum *total* worker memory in MiB. A machine-eligibility check
+    /// only; nothing is reserved by it.
     #[serde(default)]
     pub min_mem_mb: u64,
+    /// Memory in MiB reserved on the worker for each running task of this
+    /// job. This is scheduler bookkeeping (it stops the coordinator from
+    /// overcommitting a machine), not an OS-enforced limit: a task that uses
+    /// more is not stopped. Workers reporting unknown memory (`mem_mb == 0`)
+    /// only receive tasks with `mem_mb == 0`.
+    #[serde(default)]
+    pub mem_mb: u64,
     /// Tags a worker must have to receive tasks of this job.
     #[serde(default)]
     pub require_tags: Vec<String>,
@@ -119,6 +134,10 @@ pub struct TaskSpec {
     /// User-facing index (the `{i}` value).
     pub index: i64,
     pub attempt: u32,
+    /// Execution lease of this assignment. The worker must copy it into the
+    /// [`TaskResult`]; a result carrying any other lease is rejected as stale.
+    #[serde(default)]
+    pub lease: Lease,
     pub command: String,
     pub cpus: u32,
     pub timeout_secs: Option<u64>,
@@ -132,6 +151,9 @@ pub struct TaskResult {
     pub slot: usize,
     pub index: i64,
     pub attempt: u32,
+    /// Lease of the assignment this result belongs to (from [`TaskSpec`]).
+    #[serde(default)]
+    pub lease: Lease,
     pub worker: String,
     pub success: bool,
     pub exit_code: Option<i32>,
@@ -148,6 +170,8 @@ pub enum TaskStatus {
     Running,
     Succeeded,
     Failed,
+    /// The job was cancelled before this task finished. Terminal.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +195,8 @@ pub struct JobView {
     pub running: usize,
     pub succeeded: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub cancelled: usize,
     pub elapsed_ms: u64,
     pub finished: bool,
 }
@@ -214,6 +240,14 @@ pub enum Msg {
     },
     TaskDone {
         result: TaskResult,
+    },
+    /// Coordinator -> worker: kill the process running this assignment (its
+    /// job was cancelled). Matched on `lease`, so an abort that arrives late
+    /// can never kill a newer run of the same task.
+    Abort {
+        job: JobId,
+        slot: usize,
+        lease: Lease,
     },
 
     // ---- client <-> coordinator -----------------------------------------
@@ -322,6 +356,7 @@ mod tests {
             step,
             cpus: 1,
             min_mem_mb: 0,
+            mem_mb: 0,
             require_tags: vec![],
             max_attempts: 3,
             timeout_secs: None,
@@ -339,6 +374,24 @@ mod tests {
         assert_eq!(spec(0, 10, 4).task_count(), 3);
         assert_eq!(spec(5, 1, 1).task_count(), 0);
         assert_eq!(spec(i64::MIN, i64::MAX, 1).task_count(), u64::MAX);
+    }
+
+    #[test]
+    fn new_fields_default_and_abort_roundtrips() {
+        let j: JobSpec =
+            serde_json::from_str(r#"{"name":"n","command":"c","start":1,"end":2}"#).unwrap();
+        assert_eq!((j.mem_mb, j.min_mem_mb, j.cpus), (0, 0, 1));
+        let m = serde_json::to_string(&Msg::Abort {
+            job: 1,
+            slot: 2,
+            lease: 3,
+        })
+        .unwrap();
+        assert!(m.contains(r#""type":"abort""#));
+        match serde_json::from_str::<Msg>(&m).unwrap() {
+            Msg::Abort { job, slot, lease } => assert_eq!((job, slot, lease), (1, 2, 3)),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

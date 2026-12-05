@@ -52,6 +52,7 @@ fn job(command: &str, n: i64) -> JobSpec {
         step: 1,
         cpus: 1,
         min_mem_mb: 0,
+        mem_mb: 0,
         require_tags: vec![],
         max_attempts: 3,
         timeout_secs: None,
