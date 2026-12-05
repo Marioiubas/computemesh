@@ -289,6 +289,14 @@ enum ArtifactsCmd {
 
 #[tokio::main]
 async fn main() {
+    // Behave like a normal Unix CLI when the reader of stdout goes away
+    // (`cmesh status | head`): exit quietly instead of panicking in println!.
+    #[cfg(unix)]
+    // SAFETY: restoring the default disposition of SIGPIPE at startup, before
+    // any other thread could depend on it being ignored.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("CMESH_LOG")
