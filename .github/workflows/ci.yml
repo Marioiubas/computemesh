@@ -25,6 +25,19 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  # Builds and tests with the oldest supported Rust (`rust-version` in
+  # Cargo.toml), against the committed Cargo.lock.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --all-targets --locked
+      - run: cargo test --locked
+
   windows-build:
     runs-on: windows-latest
     steps:

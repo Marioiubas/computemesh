@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use computemesh::client::Client;
 use computemesh::coordinator::{Coordinator, CoordinatorConfig, Credentials};
 use computemesh::protocol::{
-    read_msg, write_msg, JobId, JobSpec, JobView, Msg, NodeInfo, TaskStatus, TaskView,
+    features, read_msg, write_msg, JobId, JobSpec, JobView, Msg, NodeInfo, TaskStatus, TaskView,
     PROTOCOL_VERSION,
 };
 use computemesh::transport;
@@ -478,4 +478,194 @@ async fn idle_sockets_cannot_lock_clients_out_for_long() {
     assert!(c.is_ok(), "client locked out: {:#}", c.err().unwrap());
     assert!(t0.elapsed() < Duration::from_secs(3));
     drop(idle);
+}
+
+// ---- 1.0.1 ---------------------------------------------------------------
+
+/// Polls job `id` until `done(view)` holds.
+async fn wait_until(c: &mut Client, id: JobId, limit: Duration, done: impl Fn(&JobView) -> bool) {
+    let deadline = Instant::now() + limit;
+    loop {
+        let v = c.job(id).await.unwrap();
+        if done(&v) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "condition never held: {v:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coordinator_announces_its_features() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let c = client(&m).await;
+    for f in features::ALL {
+        assert!(c.supports(f), "{f}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_becomes_durable_after_commit_and_across_restart() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let w = spawn_worker(&first, node("w", 2, &[]));
+    let mut c = client(&first).await;
+    let (id, _) = c.submit(job("echo {i}", 3)).await.unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| v.durable).await;
+    let v = c.job(id).await.unwrap();
+    assert!(v.finished && c.is_complete(&v));
+    // Unfinished jobs are never durable.
+    let (slow, _) = c.submit(job("sleep 5", 1)).await.unwrap();
+    let v = c.job(slow).await.unwrap();
+    assert!(!v.finished && !v.durable);
+
+    // A job restored from disk as finished is durable at once.
+    let (dir, addr) = (first.dir.clone(), first.addr);
+    first.handle.abort();
+    w.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = start(dir, &addr.to_string(), Duration::from_secs(5)).await;
+    let mut c = client(&second).await;
+    let v = c.job(id).await.unwrap();
+    assert!(v.finished && v.durable, "{v:?}");
+    drop(first);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_is_not_durable_when_storage_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join(computemesh::coordinator::STATE_DB);
+    {
+        // Make every finish mark fail to commit, as a full or broken disk
+        // would, while everything else still commits.
+        drop(computemesh::storage::Storage::open(&db).unwrap());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_finish BEFORE UPDATE OF finished_ms ON jobs
+             BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+        )
+        .unwrap();
+    }
+    let mut m = start(
+        tmp.path().to_path_buf(),
+        "127.0.0.1:0",
+        Duration::from_secs(5),
+    )
+    .await;
+    m._tmp = Some(tmp);
+    let _w = spawn_worker(&m, node("w", 2, &[]));
+    let mut c = client(&m).await;
+    let (id, _) = c.submit(job("echo {i}", 2)).await.unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| v.finished).await;
+    // Finished in memory, but the outcome is not on disk: never durable, so
+    // `cmesh wait` keeps waiting instead of reporting an outcome that a crash
+    // could still replace.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let v = c.job(id).await.unwrap();
+    assert!(v.finished && !v.durable, "{v:?}");
+    assert!(!c.is_complete(&v));
+    let (_, jobs, _) = c.status().await.unwrap();
+    assert!(jobs.iter().any(|j| j.id == id && j.finished && !j.durable));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn submit_with_request_id_is_idempotent_across_restart() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let (dir, addr) = (first.dir.clone(), first.addr);
+    let mut c = client(&first).await;
+    let key = || Some("deploy-42".to_string());
+    let (a, n) = c.submit_with_id(job("echo {i}", 4), key()).await.unwrap();
+    // A retry (even with a different spec) returns the committed job.
+    let (b, n2) = c.submit_with_id(job("echo x", 9), key()).await.unwrap();
+    assert_eq!((a, n), (b, n2));
+    // Another key, or no key, creates a new job.
+    let (other, _) = c
+        .submit_with_id(job("echo {i}", 1), Some("deploy-43".into()))
+        .await
+        .unwrap();
+    assert_ne!(other, a);
+    let (plain, _) = c.submit(job("echo {i}", 1)).await.unwrap();
+    assert!(plain > other);
+    // Malformed keys are refused by the coordinator.
+    for bad in [String::new(), "x".repeat(129)] {
+        let e = c
+            .submit_with_id(job("true", 1), Some(bad))
+            .await
+            .unwrap_err();
+        assert!(e
+            .downcast_ref::<computemesh::client::ServerError>()
+            .is_some());
+    }
+
+    first.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = start(dir, &addr.to_string(), Duration::from_secs(5)).await;
+    let mut c = client(&second).await;
+    let again = c.submit_with_id(job("echo {i}", 4), key()).await.unwrap();
+    assert_eq!(again, (a, 4), "the key must survive a restart");
+    let (_, jobs, _) = c.status().await.unwrap();
+    assert_eq!(jobs.len(), 3, "no duplicate job: {jobs:?}");
+    drop(first);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_submits_with_one_request_id_create_one_job() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let mut c = client(&m).await;
+        handles.push(tokio::spawn(async move {
+            c.submit_with_id(job("echo {i}", 2), Some("same-key".into()))
+                .await
+                .unwrap()
+        }));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for h in handles {
+        ids.insert(h.await.unwrap());
+    }
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let mut c = client(&m).await;
+    let (_, jobs, _) = c.status().await.unwrap();
+    assert_eq!(jobs.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_env_cannot_inject_cmesh_variables() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    let mut j = job("echo $CMESH_ADMIN_TOKEN", 1);
+    j.env = vec![("CMESH_ADMIN_TOKEN".into(), "x".into())];
+    let e = c.submit(j).await.unwrap_err();
+    assert!(format!("{e:#}").contains("reserved"), "{e:#}");
+    let (_, jobs, _) = c.status().await.unwrap();
+    assert!(jobs.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_explains_why_jobs_are_stuck() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    let (id, _) = c.submit(job("echo {i}", 1)).await.unwrap();
+    let (_, jobs, _) = c.status().await.unwrap();
+    assert_eq!(jobs[0].blocked_reasons, vec!["no workers connected"]);
+    assert!(!jobs[0].no_eligible_worker, "1.0 meaning is kept");
+
+    let _w = spawn_worker(&m, node("w", 2, &[]));
+    let mut gpu = job("echo {i}", 1);
+    gpu.require_tags = vec!["gpu".into()];
+    let (gid, _) = c.submit(gpu).await.unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| v.finished).await;
+    let (_, jobs, _) = c.status().await.unwrap();
+    let g = jobs.iter().find(|j| j.id == gid).unwrap();
+    assert_eq!(
+        g.blocked_reasons,
+        vec!["requires tag gpu: no connected worker has it"]
+    );
+    assert!(g.no_eligible_worker);
+    let done = jobs.iter().find(|j| j.id == id).unwrap();
+    assert!(done.blocked_reasons.is_empty());
+    // `cmesh job` and `--wait` progress get the same reasons.
+    assert_eq!(c.job(gid).await.unwrap().blocked_reasons, g.blocked_reasons);
 }

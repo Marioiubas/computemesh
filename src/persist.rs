@@ -157,26 +157,56 @@ pub fn task_op(job: &Job, slot: usize) -> Op {
     }
 }
 
-/// Tracks which jobs already have a durable finish mark, so the mark is
-/// written exactly once.
+/// Tracks each job's finish mark through two states:
+///
+/// 1. **sent**: the `MarkFinished` op was queued (so it is written exactly
+///    once), and
+/// 2. **durable**: the batch holding it has committed. Ops are committed in
+///    the order they were queued, so every result of the job queued before
+///    the mark is committed too (unless its own batch failed, which is
+///    logged).
+///
+/// Only durable jobs are reported with `JobView.durable = true`.
 #[derive(Default)]
-pub struct FinishMarks(HashSet<JobId>);
+pub struct FinishMarks {
+    sent: HashSet<JobId>,
+    durable: HashSet<JobId>,
+}
 
 impl FinishMarks {
-    /// Appends a `MarkFinished` op if `job` just finished.
-    pub fn check(&mut self, job: &Job, ops: &mut Vec<Op>) {
-        if job.is_finished() && self.0.insert(job.id) {
+    /// Appends a `MarkFinished` op if `job` just finished. Returns true if
+    /// it did: the caller must then queue `ops` with
+    /// [`Persister::send_acked`] and call [`Self::mark_durable`] once the
+    /// commit succeeds.
+    pub fn check(&mut self, job: &Job, ops: &mut Vec<Op>) -> bool {
+        if job.is_finished() && self.sent.insert(job.id) {
             ops.push(Op::MarkFinished {
                 id: job.id,
                 finished_ms: job
                     .finished_unix_ms
                     .unwrap_or_else(crate::scheduler::now_unix_ms),
             });
+            return true;
+        }
+        false
+    }
+
+    /// The finish mark of `id` has committed. Ignored if no mark was sent
+    /// (e.g. the job was garbage-collected while the commit was in flight).
+    pub fn mark_durable(&mut self, id: JobId) {
+        if self.sent.contains(&id) {
+            self.durable.insert(id);
         }
     }
 
+    /// Is the finish mark of `id` committed?
+    pub fn is_durable(&self, id: JobId) -> bool {
+        self.durable.contains(&id)
+    }
+
     pub fn forget(&mut self, id: JobId) {
-        self.0.remove(&id);
+        self.sent.remove(&id);
+        self.durable.remove(&id);
     }
 }
 
@@ -217,7 +247,9 @@ pub fn restore(storage: &Storage, epoch: u64) -> Result<(Scheduler, FinishMarks)
                 .map_err(anyhow::Error::msg)?;
             if let Some(ms) = stored.finished_ms {
                 sched.set_finished_unix_ms(stored.id, ms);
-                marks.0.insert(stored.id);
+                // Read back from disk, so already committed.
+                marks.sent.insert(stored.id);
+                marks.durable.insert(stored.id);
             }
             Ok(())
         })();
@@ -373,6 +405,56 @@ mod tests {
         let v = s.job(1).unwrap().view();
         assert_eq!((v.cancelled, v.finished), (5, true));
         assert_eq!(s.job(1).unwrap().finished_unix_ms, Some(20));
+    }
+
+    #[test]
+    fn finish_marks_become_durable_only_after_commit() {
+        let mut s = Scheduler::new();
+        let (id, _) = s.submit(spec(1)).unwrap();
+        let mut marks = FinishMarks::default();
+        let mut ops = Vec::new();
+        assert!(!marks.check(s.job(id).unwrap(), &mut ops), "not finished");
+        assert!(ops.is_empty());
+
+        s.cancel(id).unwrap(); // finishes the job
+        assert!(marks.check(s.job(id).unwrap(), &mut ops));
+        assert!(matches!(ops[..], [Op::MarkFinished { id: i, .. }] if i == id));
+        assert!(!marks.is_durable(id), "queued is not durable");
+        assert!(!marks.check(s.job(id).unwrap(), &mut ops), "written once");
+        assert_eq!(ops.len(), 1);
+
+        marks.mark_durable(id);
+        assert!(marks.is_durable(id));
+        marks.forget(id);
+        assert!(!marks.is_durable(id));
+        // A commit that resolves after GC forgot the job is ignored.
+        marks.mark_durable(id);
+        assert!(!marks.is_durable(id));
+        marks.mark_durable(12345);
+        assert!(!marks.is_durable(12345));
+    }
+
+    #[test]
+    fn restored_finished_jobs_are_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let mut st = Storage::open(&path).unwrap();
+            st.apply(&[
+                Op::insert_job_spec(1, &spec(1), 10).unwrap(),
+                Op::MarkCancelled { id: 1 },
+                Op::MarkFinished {
+                    id: 1,
+                    finished_ms: 20,
+                },
+                Op::insert_job_spec(2, &spec(1), 10).unwrap(),
+            ])
+            .unwrap();
+        }
+        let st = Storage::open(&path).unwrap();
+        let (_, marks) = restore(&st, 2).unwrap();
+        assert!(marks.is_durable(1));
+        assert!(!marks.is_durable(2));
     }
 
     #[test]

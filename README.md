@@ -44,7 +44,7 @@ idempotent (write `frame_{i}.png`, don't append to a shared file). See
 ## Quick start
 
 ```bash
-cargo install --path .          # or: cargo build --release
+cargo install --path .          # or: cargo build --release (Rust 1.88+)
 ```
 
 **1. Start a coordinator** on any one machine:
@@ -99,7 +99,14 @@ cmesh submit -r 1:8 --require gpu --mem 12000 -- python train.py --fold {i}
 at most two of them at once. `--min-mem 64000` instead only *filters*
 machines by total memory and reserves nothing. Neither is enforced by the
 OS. `$CMESH_ATTEMPT`, `$CMESH_TASK_INDEX`, `$CMESH_JOB` and `$CMESH_CPUS`
-are set for every task.
+are set for every task; every other `CMESH_*` variable (including the
+tokens) is removed from task environments, and `--env` cannot set one.
+
+If a job cannot be placed, `cmesh status` says why, e.g. `waiting: no
+workers connected` or `waiting: requires tag gpu: no connected worker has
+it`. `cmesh submit` sends an idempotency key and retries once on a dropped
+connection without creating a duplicate; pass `--request-id <ID>` to make
+your own retries safe too.
 
 **4. Watch it.**
 
@@ -133,10 +140,10 @@ shortened with `…`). The examples in [`examples/`](examples/) go further: a
 |---|---|---|
 | `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync` |
 | `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name` |
-| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait` |
-| `cmesh status` | Workers and jobs | |
+| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id` |
+| `cmesh status` | Workers and jobs, and why stuck jobs wait | |
 | `cmesh job <id>` | One job's tasks | `--failed`, `-o/--output`, `--limit` |
-| `cmesh wait <id>` | Block until a job finishes | |
+| `cmesh wait <id>` | Block until a job finishes and its outcome is committed | |
 | `cmesh cancel <id>` | Cancel a job | |
 
 Client commands take `-c/--coordinator` (`CMESH_COORDINATOR`, default
@@ -189,7 +196,8 @@ Read more:
 | Network partition | Coordinator evicts after 15 s, worker kills its tasks after 20 s; a task can briefly run twice |
 | Stale result (evicted worker, old attempt, before a restart) | Ignored: its lease no longer matches |
 | `cmesh cancel` | Pending tasks dropped, running tasks killed; nothing is retried |
-| Coordinator crash / restart | Acknowledged jobs survive; running tasks rerun; workers reconnect by themselves |
+| Coordinator crash / restart | Acknowledged jobs survive; running tasks rerun; workers reconnect by themselves. A result accepted shortly before the crash may not be committed yet: its task reruns. `cmesh wait` returns only once the outcome is committed (`durable`) |
+| Submit interrupted by a crash or network error | `cmesh submit` retries once with the same idempotency key: no duplicate job |
 | Disk error on the coordinator | `submit` fails with "job not saved, nothing was run"; already-running work continues from memory |
 
 Details and the reasoning: [docs/failure-semantics.md](docs/failure-semantics.md).
@@ -228,7 +236,7 @@ staging is on the [roadmap](ROADMAP.md)).
 ## Development
 
 ```bash
-cargo test                          # 66 unit + 13 end-to-end tests + 1 doctest
+cargo test                          # 82 unit + 20 end-to-end tests + 1 doctest
 cargo clippy --all-targets -- -D warnings
 cargo bench                         # see docs/benchmarks.md
 CMESH_LOG=debug cmesh coordinator   # verbose scheduling logs

@@ -63,6 +63,22 @@ are `"invalid token"`, `"expected hello"`, or
 `Welcome.id` is the worker id for this connection (a new id on every
 connection, never reused within one coordinator run) and `0` for clients.
 
+### Feature negotiation (1.0.1+)
+
+`Welcome` has an optional `features: [string]` field (default `[]`) listing
+what the coordinator supports beyond 1.0.0. A 1.0.0 coordinator omits it, and
+a 1.0.0 peer ignores it. A client must treat a missing feature as "behave
+like 1.0.0":
+
+| Feature | Meaning | Fallback without it |
+|---|---|---|
+| `durable_completion` | `JobView.durable` is maintained | Treat `finished` as complete (as 1.0 did) |
+| `idempotent_submit` | `submit.request_id` is honoured | The key is ignored; do not retry a submit automatically |
+| `blocked_reasons` | `JobView.blocked_reasons` is filled in | Only the generic `no_eligible_worker` flag |
+
+Features only ever describe optional fields of existing messages. A message
+*type* a peer might not know is never sent on the strength of a feature.
+
 ## Messages
 
 Direction: **W** worker, **C** coordinator, **A** admin client (`cmesh`).
@@ -71,13 +87,13 @@ Direction: **W** worker, **C** coordinator, **A** admin client (`cmesh`).
 |---|---|---|---|
 | `hello_worker` | W → C | `version: u32`, `token: string`, `info: NodeInfo` | Join as a worker |
 | `hello_client` | A → C | `version: u32`, `token: string` | Connect as an admin client |
-| `welcome` | C → W/A | `id: u64` | Handshake accepted |
+| `welcome` | C → W/A | `id: u64`, `features: [string]` (default `[]`, 1.0.1+) | Handshake accepted |
 | `rejected` | C → W/A | `reason: string` | Handshake refused; connection closes |
 | `assign` | C → W | `task: TaskSpec` | Run this task |
 | `heartbeat` | W → C, C → W | `running: u32` | Liveness. Workers send it every 3 s with their running count; the coordinator's writer sends `running: 0` as a ping every `heartbeat_timeout / 3` (clamped to 50 ms..5 s) |
 | `task_done` | W → C | `result: TaskResult` | Outcome of one assignment |
 | `abort` | C → W | `job: u64`, `slot: usize`, `lease: u64` | Kill the process of this assignment (job cancelled). Matched on all three fields, so a late abort can never kill a newer run of the same task. The worker answers with a `task_done` whose `error` is `"cancelled"` |
-| `submit` | A → C | `job: JobSpec` | Create a job |
+| `submit` | A → C | `job: JobSpec`, `request_id: string?` (optional, 1.0.1+, 1–128 bytes) | Create a job. With `request_id`: if a job with that key was already committed, reply with its `submitted` instead of creating another; concurrent submits with one key create one job. The key is stored with the job and deleted with it by retention. Omitted from the JSON when absent |
 | `submitted` | C → A | `id: u64`, `tasks: usize` | Job created **and committed to storage** |
 | `status` | A → C | none | Ask for workers and jobs |
 | `status_report` | C → A | `workers: [WorkerView]`, `jobs: [JobView]`, `jobs_omitted: usize` (default 0) | Unfinished jobs first, then the most recent finished ones |
@@ -85,7 +101,7 @@ Direction: **W** worker, **C** coordinator, **A** admin client (`cmesh`).
 | `job_report` | C → A | `job: JobView`, `tasks: [TaskView]`, `truncated: bool` | `truncated` is true when more tasks matched than were returned |
 | `cancel_job` | A → C | `id: u64` | Cancel a job, including running tasks |
 | `ok` | C → A | none | Cancel committed |
-| `error` | C → A | `message: string` | Request failed (bad spec, unknown job, `"job not saved, nothing was run: …"`, `"accepted but not persisted: …"` for cancel) |
+| `error` | C → A | `message: string` | Request failed (bad spec, unknown job, reserved `CMESH_*` key in `env`, bad `request_id`, `"job not saved, nothing was run: …"`, `"accepted but not persisted: …"` for cancel) |
 
 Admin connections are strictly request/response: one request, one reply.
 Worker connections are asynchronous in both directions.
@@ -118,7 +134,7 @@ Worker connections are asynchronous in both directions.
 | `max_attempts` | u32 | 3 | Failed attempts before the task fails |
 | `timeout_secs` | u64? | null | Kill after this many seconds |
 | `cwd` | string? | null | Working directory on the worker |
-| `env` | [[string, string]] | [] | Extra environment variables as `[key, value]` pairs |
+| `env` | [[string, string]] | [] | Extra environment variables as `[key, value]` pairs. Keys starting with `CMESH_` (any ASCII case) are rejected at submit since 1.0.1, and dropped by 1.0.1+ workers |
 
 `TaskSpec` (in `assign`): `job`, `slot` (0-based position in the job),
 `index` (the `{i}` value), `attempt` (1-based: failed attempts + losses +
@@ -136,7 +152,26 @@ aborted, or never started), `duration_ms`,
 `running`, `completed`, `failed`, `connected_secs`.
 
 `JobView`: `id`, `name`, `total`, `pending`, `running`, `succeeded`,
-`failed`, `cancelled`, `elapsed_ms`, `finished`.
+`failed`, `cancelled`, `elapsed_ms`, `finished`, `no_eligible_worker`
+(workers are connected but none could ever run the job), and since 1.0.1
+(both default when absent):
+
+* `durable: bool`: the job is finished **and** its finish mark has been
+  committed to the coordinator's database, after every result of the job
+  that was written. Outcomes seen before this can still be replaced by a
+  rerun if the coordinator crashes (see
+  [failure-semantics.md](failure-semantics.md)). Jobs restored from disk as
+  finished are durable. A client waiting for a job should wait for
+  `finished && durable` when the coordinator announced
+  `durable_completion`, else for `finished`.
+* `blocked_reasons: [string]`: why an unfinished job with queued tasks
+  cannot be placed on any *connected* worker, one reason each, e.g. `no
+  workers connected`, `requires tag gpu: no connected worker has it`,
+  `needs 8 cpus per task: largest worker has 4 slots`, `needs 12000 MiB per
+  task: largest worker offers 8000`, `needs a worker with at least 64000
+  MiB of memory: largest worker offers 8000`, or `no single connected
+  worker has all of: …` when each requirement is met by some worker but not
+  all by one. Empty otherwise. The text is for humans and may change.
 
 `TaskView`: `slot`, `index`, `status`, `attempts` (failed attempts so far),
 `worker` (name), `last` (`TaskResult` or null; tails are empty unless
@@ -175,7 +210,9 @@ exact match and rejects anything else with a readable reason, so mixing
 incompatible versions fails loudly at connect time rather than misbehaving
 later. Version history: 1 = ComputeMesh 0.1 (plaintext TCP, single token);
 2 = ComputeMesh 1.0 (TLS, separate tokens, leases, abort, memory
-reservations, cancelled status).
+reservations, cancelled status). 1.0.1 stays on version 2 and only adds
+optional fields: `welcome.features`, `submit.request_id`, `JobView.durable`
+and `JobView.blocked_reasons`.
 
 **Promise for 1.x:**
 
@@ -194,4 +231,7 @@ reservations, cancelled status).
 
 The on-disk SQLite schema is versioned separately (`PRAGMA user_version`)
 with forward-only migrations; a 1.x coordinator refuses a database written
-by a newer schema instead of misreading it.
+by a newer schema instead of misreading it. Schema 1 = 1.0.0; schema 2 =
+1.0.1 (adds the `submissions` table of idempotency keys). A 1.0.0 database
+is migrated in place on first start; after that, 1.0.0 refuses to open it,
+so downgrading means restoring a backup of the state directory.

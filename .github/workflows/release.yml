@@ -1,0 +1,105 @@
+# Builds release binaries for a version tag and attaches them, with SHA-256
+# checksums, to a DRAFT GitHub Release. Nothing is published: a maintainer
+# reviews the draft and publishes it by hand.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest # cross-compiled from Apple silicon
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must match the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          name="cmesh-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "staging/${name}" dist
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "staging/${name}/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/cmesh.exe" "staging/${name}/"
+            (cd staging && 7z a -tzip "../dist/${name}.zip" "${name}" > /dev/null)
+          else
+            cp "target/${{ matrix.target }}/release/cmesh" "staging/${name}/"
+            tar -C staging -czf "dist/${name}.tar.gz" "${name}"
+          fi
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cmesh-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  draft-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: cmesh-*
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          for f in cmesh-*; do sha256sum "$f" > "$f.sha256"; done
+          sha256sum cmesh-*.tar.gz cmesh-*.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create draft release (never published by this workflow)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            echo "::error::a release for ${GITHUB_REF_NAME} already exists; delete the draft to rebuild it"
+            exit 1
+          fi
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --draft \
+            --verify-tag \
+            --title "ComputeMesh ${GITHUB_REF_NAME#v}" \
+            --notes "Draft created by the release workflow. Binaries and SHA256SUMS are attached; see CHANGELOG.md. Review, then publish manually."
