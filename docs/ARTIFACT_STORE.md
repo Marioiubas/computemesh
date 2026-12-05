@@ -3,8 +3,10 @@
 The artifact store is the storage foundation of ComputeMesh 1.1 "portable
 workloads": it lets a job carry its input files to whichever worker runs it,
 and bring output files back, without a shared filesystem. It lives in
-`src/artifacts/` and is not yet wired into the protocol or task execution;
-the integration guide is at the top of `src/artifacts/mod.rs`. The decision
+`src/artifacts/`; the integration guide is at the top of
+`src/artifacts/mod.rs`. How it is used over the network is in
+[TRANSFER_PROTOCOL.md](TRANSFER_PROTOCOL.md) and
+[WORKSPACE_SEMANTICS.md](WORKSPACE_SEMANTICS.md). The decision
 record is [decisions/0001-content-addressed-artifacts.md](decisions/0001-content-addressed-artifacts.md).
 
 ## Model

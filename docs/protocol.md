@@ -1,7 +1,9 @@
 # Wire protocol
 
 Source of truth: `src/protocol.rs`. This page describes protocol version
-**2** (`PROTOCOL_VERSION = 2`), used by ComputeMesh 1.0.
+**2** (`PROTOCOL_VERSION = 2`), used by every ComputeMesh 1.x. The data
+connections that carry job inputs and outputs (1.1) are described in
+[TRANSFER_PROTOCOL.md](TRANSFER_PROTOCOL.md).
 
 ## Transport
 
@@ -75,9 +77,17 @@ like 1.0.0":
 | `durable_completion` | `JobView.durable` is maintained | Treat `finished` as complete (as 1.0 did) |
 | `idempotent_submit` | `submit.request_id` is honoured | The key is ignored; do not retry a submit automatically |
 | `blocked_reasons` | `JobView.blocked_reasons` is filled in | Only the generic `no_eligible_worker` flag |
+| `artifacts` (1.1) | Artifact store: `HelloData` data connections, `ArtifactStatus`/`ArtifactGc`, `JobSpec.inputs`/`collect`/`max_output_bytes`, `TaskResult.outputs`, `JobQuery.offset`, `Welcome.session` for workers | Refuse `--input`, `--collect`, `fetch`, `artifacts`: a 1.0 coordinator would drop the fields (and close the connection on the new message types) |
 
-Features only ever describe optional fields of existing messages. A message
-*type* a peer might not know is never sent on the strength of a feature.
+Workers announce their own capabilities in `NodeInfo.features` (1.1+,
+default `[]`); today only `artifacts`, which makes them eligible for jobs
+with inputs or outputs.
+
+Before 1.1, features only described optional fields of existing messages.
+1.1's `artifacts` also gates new message *types*: they are only ever sent to
+a coordinator that announced it, in a connection that coordinator accepted.
+A coordinator never sends a new message type to a peer that did not ask for
+it (replies to new requests only).
 
 ## Messages
 
@@ -87,7 +97,8 @@ Direction: **W** worker, **C** coordinator, **A** admin client (`cmesh`).
 |---|---|---|---|
 | `hello_worker` | W → C | `version: u32`, `token: string`, `info: NodeInfo` | Join as a worker |
 | `hello_client` | A → C | `version: u32`, `token: string` | Connect as an admin client |
-| `welcome` | C → W/A | `id: u64`, `features: [string]` (default `[]`, 1.0.1+) | Handshake accepted |
+| `hello_data` | A/W → C | `version`, `token`, `purpose` (1.1, see [TRANSFER_PROTOCOL.md](TRANSFER_PROTOCOL.md)) | Open a data connection |
+| `welcome` | C → W/A | `id: u64`, `features: [string]` (default `[]`, 1.0.1+), `session: string?` (1.1, worker connections only, omitted otherwise) | Handshake accepted |
 | `rejected` | C → W/A | `reason: string` | Handshake refused; connection closes |
 | `assign` | C → W | `task: TaskSpec` | Run this task |
 | `heartbeat` | W → C, C → W | `running: u32` | Liveness. Workers send it every 3 s with their running count; the coordinator's writer sends `running: 0` as a ping every `heartbeat_timeout / 3` (clamped to 50 ms..5 s) |
@@ -97,11 +108,20 @@ Direction: **W** worker, **C** coordinator, **A** admin client (`cmesh`).
 | `submitted` | C → A | `id: u64`, `tasks: usize` | Job created **and committed to storage** |
 | `status` | A → C | none | Ask for workers and jobs |
 | `status_report` | C → A | `workers: [WorkerView]`, `jobs: [JobView]`, `jobs_omitted: usize` (default 0) | Unfinished jobs first, then the most recent finished ones |
-| `job_query` | A → C | `id: u64`, `tasks: bool`, `failed_only: bool`, `output: bool`, `limit: usize?` | One job's summary, optionally a page of its tasks (all but `id` default to false/null) |
+| `job_query` | A → C | `id: u64`, `tasks: bool`, `failed_only: bool`, `output: bool`, `limit: usize?`, `offset: usize` (1.1, default 0, omitted when 0) | One job's summary, optionally a page of its tasks (all but `id` default to false/null/0) |
 | `job_report` | C → A | `job: JobView`, `tasks: [TaskView]`, `truncated: bool` | `truncated` is true when more tasks matched than were returned |
 | `cancel_job` | A → C | `id: u64` | Cancel a job, including running tasks |
 | `ok` | C → A | none | Cancel committed |
-| `error` | C → A | `message: string` | Request failed (bad spec, unknown job, reserved `CMESH_*` key in `env`, bad `request_id`, `"job not saved, nothing was run: …"`, `"accepted but not persisted: …"` for cancel) |
+| `error` | C → A | `message: string` | Request failed (bad spec, unknown job, reserved `CMESH_*` key in `env`, bad `request_id`, `"job not saved, nothing was run: …"`, `"accepted but not persisted: …"` for cancel, missing inputs, bad collect pattern) |
+| `artifact_status` | A → C | none (1.1) | Hub store statistics |
+| `artifact_status_report` | C → A | `stats: ArtifactStats` | `blob_count`, `total_bytes`, `max_total_bytes`, `reserved_bytes`, `active_uploads`, `uploaded_bytes`, `uploaded_blobs`, `downloaded_bytes`, `data_connections` (counters since start) |
+| `artifact_gc` | A → C | `min_idle_secs: u64` (1.1) | Delete every unpinned hub blob idle at least that long |
+| `artifact_gc_report` | C → A | `deleted`, `freed_bytes`, `remaining_bytes` | |
+
+Data-connection requests and replies (`missing`, `missing_reply`,
+`put_blob`, `put_manifest`, `upload_offset`, `stored`, `get_blob`,
+`get_manifest`, `sending`) are listed in
+[TRANSFER_PROTOCOL.md](TRANSFER_PROTOCOL.md#operations).
 
 Admin connections are strictly request/response: one request, one reply.
 Worker connections are asynchronous in both directions.
@@ -118,6 +138,7 @@ Worker connections are asynchronous in both directions.
 | `slots` | u32 | Concurrent task slots offered (at least 1) |
 | `mem_mb` | u64 | Memory offered in MiB, 0 = unknown |
 | `tags` | [string] | Capability labels |
+| `features` | [string] | 1.1: protocol capabilities, e.g. `artifacts` (default `[]`, omitted when empty) |
 
 `JobSpec` (fields marked *default* may be omitted):
 
@@ -135,18 +156,32 @@ Worker connections are asynchronous in both directions.
 | `timeout_secs` | u64? | null | Kill after this many seconds |
 | `cwd` | string? | null | Working directory on the worker |
 | `env` | [[string, string]] | [] | Extra environment variables as `[key, value]` pairs. Keys starting with `CMESH_` (any ASCII case) are rejected at submit since 1.0.1, and dropped by 1.0.1+ workers |
+| `inputs` | digest? | null | 1.1: input manifest in the hub; rejected at submit unless the manifest and every blob are there (then pinned `job:<id>`). Incompatible with `cwd` |
+| `collect` | [string] | [] | 1.1: output glob patterns, validated at submit (at most 64) |
+| `max_output_bytes` | u64? | null | 1.1: output limit per task (default 64 GiB) |
+
+The three 1.1 fields are omitted from the JSON when unset, so a job without
+artifacts serialises exactly as in 1.0. A job with `inputs` or `collect` is
+only placed on workers whose `NodeInfo.features` contains `artifacts`
+(otherwise `blocked_reasons` says `needs artifact support: no connected
+worker runs ComputeMesh 1.1+ with artifacts enabled`).
 
 `TaskSpec` (in `assign`): `job`, `slot` (0-based position in the job),
 `index` (the `{i}` value), `attempt` (1-based: failed attempts + losses +
 1), `lease` (u64, default 0), `command` (already rendered), `cpus`,
-`timeout_secs`, `cwd`, `env`.
+`timeout_secs`, `cwd`, `env`, and in 1.1 (omitted when unset) `inputs`,
+`collect`, `max_output_bytes` copied from the job.
 
 `TaskResult` (in `task_done`): `job`, `slot`, `index`, `attempt`, `lease`
 (must be copied from the `TaskSpec`), `worker` (name), `success`,
 `exit_code` (null if the task timed out, was killed by a signal, was
 aborted, or never started), `duration_ms`,
 `stdout_tail`, `stderr_tail` (last 8 KiB each, lossy UTF-8), `error`
-(e.g. `"timed out after 60s"`, `"failed to start: …"`, `"cancelled"`).
+(e.g. `"timed out after 60s"`, `"failed to start: …"`, `"cancelled"`,
+`"collecting outputs: …"`, `"outputs rejected: …"`), and in 1.1 `outputs`
+(digest of the output manifest; omitted when null). The coordinator keeps
+`outputs` only in an accepted, successful result whose manifest and blobs
+it verified; see [failure-semantics.md](failure-semantics.md#outputs).
 
 `WorkerView`: `id`, `info`, `addr`, `busy_slots`, `reserved_mem_mb`,
 `running`, `completed`, `failed`, `connected_secs`.
@@ -212,7 +247,23 @@ later. Version history: 1 = ComputeMesh 0.1 (plaintext TCP, single token);
 2 = ComputeMesh 1.0 (TLS, separate tokens, leases, abort, memory
 reservations, cancelled status). 1.0.1 stays on version 2 and only adds
 optional fields: `welcome.features`, `submit.request_id`, `JobView.durable`
-and `JobView.blocked_reasons`.
+and `JobView.blocked_reasons`. 1.1 stays on version 2: optional fields
+(`NodeInfo.features`, `Welcome.session`, the artifact fields of `JobSpec`,
+`TaskSpec` and `TaskResult`, `JobQuery.offset`) plus new message types that
+are only sent after `artifacts` was announced.
+
+**Compatibility of 1.1 with 1.0.x**, for jobs without artifacts:
+
+* *1.0.x worker or CLI → 1.1 coordinator:* unchanged. The coordinator
+  never places artifact jobs on a worker without `artifacts` in
+  `NodeInfo.features` (absent from 1.0 workers), sends `session` only as
+  an ignored optional field, and never sends new message types unasked.
+* *1.1 worker or CLI → 1.0.x coordinator:* unchanged. A 1.1 worker's extra
+  `NodeInfo.features` is ignored, it receives no `session` and the missing
+  `artifacts` feature stops it from opening data connections; a 1.1 CLI
+  sends no artifact field or message unless the feature is present, and
+  refuses `--input`/`--collect`/`fetch`/`artifacts` otherwise. Jobs
+  without artifacts serialise byte-for-byte as in 1.0.
 
 **Promise for 1.x:**
 
@@ -232,6 +283,11 @@ and `JobView.blocked_reasons`.
 The on-disk SQLite schema is versioned separately (`PRAGMA user_version`)
 with forward-only migrations; a 1.x coordinator refuses a database written
 by a newer schema instead of misreading it. Schema 1 = 1.0.0; schema 2 =
-1.0.1 (adds the `submissions` table of idempotency keys). A 1.0.0 database
+1.0.1 (adds the `submissions` table of idempotency keys). 1.1 needs no
+migration: job specs and task results are stored as JSON and gain only
+optional fields, and artifact pins live in the store's own
+`<state_dir>/artifacts/index.db`. (A 1.0.1 coordinator can open a 1.1
+database, but would ignore artifact fields of jobs submitted under 1.1;
+don't downgrade with artifact jobs in flight.) A 1.0.0 database
 is migrated in place on first start; after that, 1.0.0 refuses to open it,
 so downgrading means restoring a backup of the state directory.

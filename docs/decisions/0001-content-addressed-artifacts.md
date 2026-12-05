@@ -1,7 +1,8 @@
 # ADR 0001: Content-addressed artifact store for portable workloads
 
-* **Status:** Accepted (storage layer implemented in `src/artifacts/`; not
-  yet wired into the protocol, worker or CLI)
+* **Status:** Accepted, implemented: storage in `src/artifacts/`, wired
+  into the protocol, worker and CLI in 1.1 (see
+  [ADR 0002](0002-artifact-cli.md))
 * **Date:** 2026-12-05
 * **Context:** ComputeMesh 1.1 "portable workloads"; see
   [AUDIT_V1_REVIEW.md](../AUDIT_V1_REVIEW.md) ("What we adopt") and

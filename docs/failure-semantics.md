@@ -210,6 +210,53 @@ fingerprint and new tokens; every worker must be restarted with them. Back
 up the state directory if that matters to you (see
 [security-model.md](security-model.md#files-and-permissions)).
 
+## Outputs
+
+*(1.1, jobs with `--collect`.)* Outputs follow the same rule as results:
+**only the run that holds the task's current lease, and whose result the
+coordinator accepts, ever publishes outputs.** A worker uploads its outputs
+as *candidates* of its lease (pinned `candidate:<lease>` in the
+coordinator's artifact store, downloadable by nobody), then reports their
+manifest in `task_done`. The coordinator publishes them (pins them
+`job:<id>`, which makes them fetchable) only if:
+
+1. the manifest and every blob it lists are in the store, and their total
+   is within `--max-output-bytes`; and
+2. the scheduler accepts the result (right worker, current lease, task
+   still running); and
+3. the result is a success.
+
+Otherwise the lease's candidates are released and later deleted by blob GC.
+Task by task:
+
+| What happens | Outputs |
+|---|---|
+| Task succeeds, outputs check out | Published after the result is committed, before the job is reported `durable`. `cmesh fetch` gets them. |
+| Task succeeds, but the reported manifest or a blob is missing, invalid (e.g. a `../` path), or over the limit | The attempt is turned into a **failure** (`outputs rejected: …`) and retried like any other; never a success without outputs. |
+| Task succeeds, worker reports no outputs | Same: failed attempt, retried. |
+| Task fails (non-zero exit, timeout) | Nothing is collected; nothing is published. |
+| Collection or upload fails on the worker (limit, symlink, network) | Failed attempt (`collecting outputs: …`), retried. |
+| Worker crashes or disconnects, before or **during** upload | Task requeued; the lease's candidates are released at once. A partial upload is discarded after 10 minutes (or at restart). The rerun publishes its own outputs only. |
+| Worker evicted by heartbeat timeout **after** uploading | Same: its lease is dead, candidates released; any later request on its data connections is refused, and a late `task_done` is stale. |
+| Half-open partition: the old and new run both finish | Only the run whose lease is current is accepted; the other's result is stale and its candidates are released. |
+| Duplicate or forged `task_done` for a lease the sender does not hold | Stale; it changes nothing, and does not release the candidates of the worker that does hold the lease. |
+| `cmesh cancel` while running | Task becomes `Cancelled`; its result is stored but outputs are never published; candidates released. |
+| Coordinator crashes after committing an accepted result but before publishing | At start the coordinator publishes the candidates of every lease with a committed successful result, and releases all other candidates. |
+| Coordinator crashes before committing the result | The task reruns (at-least-once); the old run's candidates are released at start. |
+| Coordinator restart between submit and completion | Inputs stay pinned by the job; workers fetch them after reconnecting. |
+| Job deleted by retention | Its `job:<id>` pins go; blob GC deletes unreferenced blobs that have been idle for an hour. Fetch outputs before `--finished-ttl-hours`. |
+
+Because execution is at-least-once, a task's **side effects** in its
+workspace may happen twice on two machines; only one set of outputs is
+ever published. A worker can still report fabricated outputs for a lease it
+legitimately holds (see [security-model.md](security-model.md)).
+
+Inputs: a submit is refused unless the input manifest and every blob are in
+the coordinator's store (`… upload the inputs first`); once accepted, the
+job pins them, so they cannot be collected while the job exists. A worker
+that cannot fetch or verify an input fails the attempt (`failed to start:
+fetching inputs: …`), which is retried.
+
 ## Process trees
 
 A task's command usually starts other programs (`sh -c "blender …"`,
@@ -259,5 +306,8 @@ have the task wait for or stop what it started.
   `waiting: needs 12000 MiB per task: largest worker offers 8000`.
   Reasons describe *connected* workers only, and are computed when you ask.
 * **Finished jobs expire** after `--finished-ttl-hours` (168) or beyond
-  `--max-finished-jobs` (1,000), whichever comes first. Read results before
-  then.
+  `--max-finished-jobs` (1,000), whichever comes first. Read results (and
+  `cmesh fetch` outputs) before then.
+* **Workspaces are deleted** after each task (1.1). Anything a task writes
+  that its `--collect` patterns do not match is gone afterwards; use
+  `cmesh worker --keep-workspaces` to debug.

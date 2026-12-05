@@ -51,7 +51,7 @@ toolchain to build; it may become an option in 1.x.
 | Used by | `cmesh worker` (`-t` / `CMESH_WORKER_TOKEN`) | `cmesh submit/status/job/wait/cancel` (`-t` / `CMESH_ADMIN_TOKEN`) |
 | Permits | Joining the mesh, receiving tasks, reporting results for tasks assigned to that connection | Submitting jobs (= running any command on every worker), reading status and task output, cancelling jobs |
 | Does not permit | Submitting, reading status or other workers' output, cancelling | Joining as a worker |
-| If leaked | An attacker can join, **receive the commands and environment of jobs**, and fail or fake the results of the tasks it is given. It cannot run commands on your machines. | An attacker can run any command on every worker. Treat it like an SSH private key. |
+| If leaked | An attacker can join, **receive the commands, environment and input files of jobs it is assigned**, and fail or fake the results (and outputs) of those tasks. It cannot run commands on your machines or read other tasks' inputs. | An attacker can run any command on every worker. Treat it like an SSH private key. |
 
 Tokens are compared in constant time. A wrong token, or a worker token used
 as an admin token (or the reverse), is rejected with `invalid token`.
@@ -88,6 +88,56 @@ them. Other secrets in the worker's environment (cloud credentials, SSH
 agent sockets, …) are still inherited: start workers with only the
 environment their tasks should have.
 
+## Artifacts and data connections
+
+*(1.1.)* Job inputs and outputs travel over separate TLS data connections
+to the coordinator (same pinned certificate), described in
+[TRANSFER_PROTOCOL.md](TRANSFER_PROTOCOL.md). Authorization:
+
+| | Admin token | Worker token |
+|---|---|---|
+| Open a data connection | yes | only naming a worker id **and** the session secret the coordinator sent that worker's control connection, plus a lease currently `Running` on that worker |
+| Upload | any blob or manifest, within the store quota (`--artifacts-max-bytes`) and blob limit | only for a task that collects outputs, within its output limit (+64 MiB for the manifest); everything is pinned `candidate:<lease>` and is not downloadable by anyone |
+| Download | any blob referenced by a job (its inputs or published outputs, i.e. pinned `job:<id>`); not stray uploads | only the task's input manifest and the blobs it lists |
+| Publish outputs | n/a | only through an accepted `task_done` for its own lease, after the coordinator verified the manifest and blobs |
+
+* The lease is re-checked on **every** request, so a data connection can
+  do nothing once its task's result is in, its worker is evicted or
+  disconnected, or the job is cancelled.
+* The session secret matters because all workers share one token and
+  worker ids and leases are sequential: without it, any worker could name
+  another worker's lease. A worker therefore cannot download another job's
+  inputs, upload candidates for another lease, or (by reporting a stale
+  result) release another worker's candidates.
+* Unauthenticated peers get nothing: `HelloData` goes through the same
+  pre-authentication limits as every hello (per-IP and global caps, 5 s,
+  64 KiB). Authenticated data connections are capped at 64 at once, with
+  60 s idle and read deadlines and the 30 s write deadline.
+* Every blob is verified against its SHA-256 by whoever stores it (hub,
+  worker cache, `cmesh fetch`), so a corrupted or forged blob is never
+  stored under another blob's name, and a worker runs exactly the bytes
+  that were submitted.
+* Paths can't escape: manifests reject `..`, absolute paths and other
+  unportable names; `--collect` patterns are validated at submit; staging
+  only creates entries in a fresh empty workspace without following
+  symlinks; `cmesh fetch` refuses symlinks under its output directory and
+  never overwrites without `--force`.
+
+What a worker **can** still do: **fabricate outputs for leases it holds.**
+A worker that holds a lease can upload any bytes as that task's outputs and
+report success; they will be published as the job's outputs, exactly as a
+worker could always report a false exit code. Verify outputs if that
+matters, or don't let machines you don't trust join. A worker also sees
+every input of every task it is assigned (as it sees every command).
+
+What an admin can do: upload anything up to the quota, and download every
+job's inputs and outputs. There is still one admin role.
+
+The worker's artifact cache (`~/.computemesh/worker/artifacts`) and
+workspaces belong to the worker's user; tasks run as that user and can read
+the cache and other tasks' workspaces. Workspaces are organisational, not a
+sandbox (see [WORKSPACE_SEMANTICS.md](WORKSPACE_SEMANTICS.md)).
+
 ## Rotation and revocation
 
 * **Tokens:** restart the coordinator with `cmesh coordinator
@@ -114,6 +164,7 @@ The state directory (default `~/.computemesh`, `--state-dir` /
 | `credentials.json` | 0600, set at creation | Both tokens in plain text (secret) |
 | `coordinator-cert.pem` | 0644 | Public certificate |
 | `state.db` (+ `-wal`, `-shm`) | default umask | Jobs, commands, environment variables, task output tails |
+| `artifacts/` | default umask; blobs 0444 | 1.1: every job's input and output files, in plain text (not encrypted at rest) |
 
 The coordinator warns at start if the key file is readable by others.
 Anyone who can read the state directory can impersonate the coordinator and
@@ -159,14 +210,15 @@ after 7 days or beyond 1,000 by default).
 
 ## Non-goals
 
-ComputeMesh 1.0 deliberately does **not** provide:
+ComputeMesh 1.x deliberately does **not** provide:
 
 * **Sandboxing.** Tasks run as ordinary processes with the full rights of
   the user running `cmesh worker`: they can read that user's files, use the
   network, and install things. Run workers under a dedicated low-privilege
   account (or in a VM/container you set up) if that matters. Never run a
   worker as root/Administrator unless every admin should be root on that
-  machine.
+  machine. The per-task workspaces of 1.1 do not change this: they are
+  fresh directories, not a sandbox.
 * **Multi-tenant isolation.** All admins share one namespace: anyone with
   the admin token can see, and cancel, every job and its output.
 * **Resource enforcement.** `--mem` and `--cpus` are scheduling
@@ -183,8 +235,8 @@ ComputeMesh 1.0 deliberately does **not** provide:
   task, `systemd-run`, a launch agent) to start processes for it, and after
   a normal exit background processes are left running by design.
 * **Protection from a malicious worker.** A worker can return false results
-  for tasks it is assigned. If results matter, verify them, or don't let
-  machines you don't trust join.
+  for tasks it is assigned, including fabricated output files (1.1). If
+  results matter, verify them, or don't let machines you don't trust join.
 
 ## Reporting vulnerabilities
 

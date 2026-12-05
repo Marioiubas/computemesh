@@ -911,6 +911,15 @@ impl Scheduler {
             .then_some(key)
     }
 
+    /// The worker currently holding `lease` (running or cancelled-but-alive),
+    /// if any.
+    pub fn lease_holder(&self, lease: Lease) -> Option<WorkerId> {
+        self.workers
+            .values()
+            .find(|w| w.inflight.values().any(|f| f.lease == lease))
+            .map(|w| w.id)
+    }
+
     /// Unfinished jobs that no connected worker could ever run.
     pub fn unschedulable_jobs(&self) -> Vec<JobId> {
         if self.workers.is_empty() {
@@ -1399,6 +1408,8 @@ mod tests {
         // A cancelled task's lease is dead even while it still holds the slot.
         s.cancel(id);
         assert_eq!(s.running_lease(y.worker, y.task.lease), None);
+        assert_eq!(s.lease_holder(y.task.lease), Some(y.worker));
+        assert_eq!(s.lease_holder(x.task.lease), None);
         // And an evicted worker's lease is dead.
         let (id2, _) = s.submit(job(1)).unwrap();
         let z = s.schedule().remove(0);

@@ -965,10 +965,17 @@ async fn serve_worker(
                             lease,
                             outputs,
                         } => pubs.push((job, lease, outputs)),
-                        Publication::Release { lease } => {
+                        // A stale result must not release candidates of a
+                        // lease some worker still holds (a worker reporting
+                        // another's lease would otherwise unpin its uploads).
+                        Publication::Release { lease }
+                            if outcome != Completion::Stale
+                                || st.sched.lease_holder(lease).is_none() =>
+                        {
                             let hub = shared.hub.clone();
                             tokio::task::spawn_blocking(move || hub.release_lease(lease));
                         }
+                        Publication::Release { .. } => {}
                     }
                 }
                 if outcome.is_accepted() {

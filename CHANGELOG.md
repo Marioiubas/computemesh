@@ -6,6 +6,74 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html): within
 1.x the CLI, the wire protocol (see [docs/protocol.md](docs/protocol.md)) and
 the failure semantics only change in backward-compatible ways.
 
+## [1.1.0] - Unreleased
+
+**Portable workloads.** Jobs can carry their input files to whichever
+worker runs them and bring output files back, without a shared filesystem.
+Protocol version stays 2: every addition is an optional field or a new
+message sent only after the coordinator announced the new `artifacts`
+feature, so 1.0.x workers and CLIs keep working with a 1.1 coordinator, and
+1.1 workers and CLIs with a 1.0.x coordinator, for jobs without artifacts.
+No database migration.
+
+### Added
+
+- `cmesh submit --input PATH[:DEST]` (files and directories, repeatable),
+  `--collect PATTERN` (repeatable) and `--max-output-bytes`. Inputs are
+  hashed locally and only files the coordinator lacks are uploaded, with
+  progress and a "skipped N bytes already on the coordinator" report.
+  Re-submitting unchanged inputs uploads nothing. **Deduplication is per
+  whole file**: changing one byte of a file re-sends the whole file.
+- `cmesh fetch JOB [--out DIR] [--task INDEX] [--force]`: downloads each
+  task's outputs to `DIR/<task index>/<path>` (default
+  `./cmesh-job-<id>`), verifying every digest, never writing outside `DIR`,
+  never overwriting without `--force`.
+- `cmesh artifacts status` and `cmesh artifacts gc`.
+- Coordinator: an artifact hub (content-addressed store) in
+  `<state-dir>/artifacts` (`--artifacts-max-bytes`,
+  `--artifacts-max-blob-bytes`); separate TLS data connections (`HelloData`)
+  with raw 1 MiB chunks, resumable uploads and downloads, at most 64 at
+  once, idle/read/write deadlines. See docs/TRANSFER_PROTOCOL.md.
+- Workers: `--state-dir` (default `~/.computemesh/worker`) holding a
+  verified local cache (`--cache-max-bytes`, LRU) and per-lease workspaces
+  `workspaces/job-<J>/task-<S>/lease-<L>/`; inputs are copied (never
+  hard-linked) into a fresh workspace, outputs collected with limits and
+  uploaded; workspaces are deleted afterwards (`--keep-workspaces` to keep
+  them). Transfers count toward `--timeout`, and cancel stops them. See
+  docs/WORKSPACE_SEMANTICS.md.
+- **Lease-fenced output publication:** outputs are uploaded as candidates
+  of the lease and published (made fetchable) only if the coordinator
+  accepts the result under the existing lease fencing and has the manifest
+  and every blob. A stale, evicted, cancelled or rejected run never
+  publishes; a success with missing or invalid outputs becomes a retryable
+  failure. Restarts reconcile pins. See ADR 0002.
+- Scheduler: jobs with inputs or outputs only go to workers announcing
+  `artifacts`; otherwise they wait with the blocked reason `needs artifact
+  support: no connected worker runs ComputeMesh 1.1+ with artifacts
+  enabled`.
+- Protocol: `Welcome.features` gains `artifacts`; optional
+  `NodeInfo.features`, `Welcome.session`, `JobSpec.inputs/collect/
+  max_output_bytes`, `TaskSpec.inputs/collect/max_output_bytes`,
+  `TaskResult.outputs`, `JobQuery.offset`; new messages `hello_data`,
+  `missing`, `put_blob`, `put_manifest`, `get_blob`, `get_manifest` (and
+  replies), `artifact_status`, `artifact_gc`.
+
+### Security
+
+- Data connections reuse the pre-authentication limits. Admin data
+  connections may upload (within quota) and download only blobs referenced
+  by a job. Worker data connections must name a lease currently running on
+  that worker **and** present the per-connection session secret from its
+  `Welcome`, so one worker cannot act for another's lease; they may download
+  only that task's inputs and upload only as candidates of that lease. A
+  worker can still fabricate outputs for its own leases. See
+  docs/security-model.md.
+
+### Changed
+
+- `cmesh worker` now creates `~/.computemesh/worker` (cache and
+  workspaces) and announces artifact support.
+
 ## [1.0.1] - Unreleased
 
 Fixes for the confirmed findings of the review of 1.0.0. Protocol version

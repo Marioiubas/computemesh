@@ -841,8 +841,10 @@ async fn outputs_over_the_limit_fail_the_attempt() {
     assert!(err.contains("collecting outputs"), "{err}");
     let status = c.artifact_status().await.unwrap();
     assert!(status.max_total_bytes > 0);
+    // Admin-triggered GC deletes only unreferenced blobs and reports them.
+    let before = m.hub.stats().unwrap().blob_count;
     let (deleted, _, _) = c.artifact_gc(0).await.unwrap();
-    let _ = deleted;
+    assert_eq!(m.hub.stats().unwrap().blob_count, before - deleted as u64);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -868,9 +870,71 @@ async fn cancel_stops_an_artifact_task_and_releases_its_candidates() {
         .owners_with_prefix("candidate:")
         .unwrap()
         .is_empty());
-    assert!(c.job_tasks(id, false, false, None).await.unwrap().1[0]
-        .last
-        .as_ref()
-        .is_none_or(|r| r.outputs.is_none()));
-    let _ = TaskStatus::Cancelled;
+    let (_, tasks, _) = c.job_tasks(id, false, false, None).await.unwrap();
+    assert_eq!(tasks[0].status, TaskStatus::Cancelled);
+    assert!(tasks[0].last.as_ref().is_none_or(|r| r.outputs.is_none()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_cannot_release_or_publish_another_workers_lease() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    let mut a = rogue(&m, "a").await;
+    let mut b = rogue(&m, "b").await;
+    let mut j = job("true", 2);
+    j.collect = vec!["out/*".into()];
+    j.max_attempts = 1;
+    let (id, _) = c.submit(j).await.unwrap();
+    let ta = a.assignment().await;
+    let tb = b.assignment().await;
+    let mut data = b.data(&m, tb.lease).await;
+    let md = upload_outputs(&mut data, &[("out/b.txt", b"from b")]).await;
+    assert_eq!(
+        m.hub.store.pins(&candidate_owner(tb.lease)).unwrap().len(),
+        2
+    );
+
+    // a reports success for b's task, with b's outputs, under b's lease.
+    let mut forged = TaskResult::for_task(&tb, "a".into());
+    forged.success = true;
+    forged.exit_code = Some(0);
+    forged.outputs = Some(md);
+    write_msg(&mut a.wr, &Msg::TaskDone { result: forged })
+        .await
+        .unwrap();
+    // Then a failure of its own task, processed after the forged one.
+    let mut own = TaskResult::for_task(&ta, "a".into());
+    own.error = Some("gave up".into());
+    write_msg(&mut a.wr, &Msg::TaskDone { result: own })
+        .await
+        .unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| v.running == 1).await;
+    assert_eq!(
+        m.hub.store.pins(&candidate_owner(tb.lease)).unwrap().len(),
+        2,
+        "b's candidates must survive a's forged result"
+    );
+    assert!(m.hub.store.pins(&job_owner(id)).unwrap().is_empty());
+    // b's own result publishes them.
+    let mut real = TaskResult::for_task(&tb, "b".into());
+    real.success = true;
+    real.exit_code = Some(0);
+    real.outputs = Some(md);
+    write_msg(&mut b.wr, &Msg::TaskDone { result: real })
+        .await
+        .unwrap();
+    // Publication pins job:<id> first, then releases the candidates.
+    let hub = m.hub.clone();
+    wait_for(
+        "b's outputs are published and its candidates released",
+        || {
+            hub.store.pins(&job_owner(id)).unwrap().len() == 2
+                && hub
+                    .store
+                    .pins(&candidate_owner(tb.lease))
+                    .unwrap()
+                    .is_empty()
+        },
+    )
+    .await;
 }

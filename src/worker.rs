@@ -84,6 +84,51 @@ struct Local {
     store: BlobStore,
     workspaces: PathBuf,
     keep: bool,
+    /// One download per digest at a time: concurrent tasks needing the same
+    /// input wait for the first download instead of repeating it.
+    downloads: Arc<std::sync::Mutex<HashMap<Digest, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl Local {
+    /// Downloads `d` unless the cache already has it (checked again once
+    /// any concurrent download of `d` by another task has finished).
+    async fn fetch_once(
+        &self,
+        conn: &mut Option<transfer::DataConn>,
+        connector: &Connector,
+        d: Digest,
+        manifest: bool,
+        owner: &str,
+    ) -> Result<()> {
+        let gate = self
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(d)
+            .or_default()
+            .clone();
+        let r = async {
+            let _turn = gate.lock().await;
+            let (s, o) = (self.store.clone(), owner.to_string());
+            // Pin, then check: present now means present until unpinned.
+            if tokio::task::spawn_blocking(move || s.pin(&d, &o)).await?? {
+                return Ok(());
+            }
+            let c = match conn {
+                Some(c) => c,
+                None => conn.insert(connector.connect().await?),
+            };
+            transfer::download_into_store(c, connector, &self.store, d, manifest, owner)
+                .await
+                .map(|_| ())
+        }
+        .await;
+        let mut map = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&gate) <= 2 {
+            map.remove(&d);
+        }
+        r
+    }
 }
 
 impl Local {
@@ -114,6 +159,7 @@ impl Local {
             store,
             workspaces,
             keep: cfg.keep_workspaces,
+            downloads: Arc::default(),
         })
     }
 }
@@ -608,7 +654,7 @@ async fn run_workspace_task(
     let connector = data.connector(task.lease);
 
     if let Some(md) = task.inputs {
-        let fetched = within(deadline, fetch_inputs(&connector, &store, md, &owner)).await;
+        let fetched = within(deadline, fetch_inputs(&connector, &ctx.local, md, &owner)).await;
         let m = match fetched {
             Some(Ok(m)) => m,
             Some(Err(e)) => {
@@ -671,18 +717,15 @@ async fn within<T>(
 /// to `owner` (pin first, then fetch, so cache GC cannot race).
 async fn fetch_inputs(
     connector: &Connector,
-    store: &BlobStore,
+    local: &Local,
     md: Digest,
     owner: &str,
 ) -> Result<Manifest> {
     let mut conn: Option<transfer::DataConn> = None;
-    let (s, o) = (store.clone(), owner.to_string());
-    let have = tokio::task::spawn_blocking(move || s.pin(&md, &o)).await??;
-    if !have {
-        let c = conn.insert(connector.connect().await?);
-        transfer::download_into_store(c, connector, store, md, true, owner).await?;
-    }
-    let (s, o) = (store.clone(), owner.to_string());
+    local
+        .fetch_once(&mut conn, connector, md, true, owner)
+        .await?;
+    let (s, o) = (local.store.clone(), owner.to_string());
     let (m, missing) = tokio::task::spawn_blocking(move || -> Result<(Manifest, Vec<Digest>)> {
         let m = s.get_manifest(&md)?;
         s.pin_manifest(&m, Some(&md), &o)?;
@@ -691,11 +734,9 @@ async fn fetch_inputs(
     })
     .await??;
     for d in missing {
-        let c = match conn.as_mut() {
-            Some(c) => c,
-            None => conn.insert(connector.connect().await?),
-        };
-        transfer::download_into_store(c, connector, store, d, false, owner).await?;
+        local
+            .fetch_once(&mut conn, connector, d, false, owner)
+            .await?;
     }
     Ok(m)
 }

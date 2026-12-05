@@ -34,10 +34,11 @@ Order is rough priority, not a schedule.
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` gives Windows the same guarantee Unix
   gets from process groups. This is the one item that fixes a documented
   limitation rather than adding a feature.
-* **File staging.** Ship input files to workers and collect outputs back
-  through the coordinator, so meshes without shared storage can run tasks
-  that need files. Needs streaming transfers outside the 16 MiB frame cap
-  and content hashing for idempotent re-runs.
+* **File staging.** Done in 1.1 (`--input`, `--collect`, `cmesh fetch`;
+  see docs/TRANSFER_PROTOCOL.md). Follow-ups: content-defined chunking so an
+  edited large file is not re-sent whole, a stat cache so re-submits do not
+  re-hash every input, and peer-to-peer distribution to take the
+  coordinator's link out of the data path.
 * **GPU detection and VRAM reservations.** Detect NVIDIA (NVML) and Apple
   GPUs, add the `gpu` tag automatically and let tasks reserve VRAM the way
   `--mem` reserves memory.

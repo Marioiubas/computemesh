@@ -2,6 +2,9 @@
 
 ComputeMesh has one **coordinator** and any number of **workers**. Clients
 (the `cmesh` CLI) talk to the coordinator only. Everything is one binary.
+Since 1.1 the coordinator also hosts the **artifact hub** that carries job
+inputs and outputs between clients and workers (see
+[Artifacts](#artifacts-11) below).
 
 ```text
                          ┌──────────────────────── coordinator process ───────────────────────┐
@@ -35,6 +38,9 @@ ComputeMesh has one **coordinator** and any number of **workers**. Clients
 | `src/protocol.rs` | Wire format: length-prefixed JSON frames, every message type, size limits, `PROTOCOL_VERSION`. See [protocol.md](protocol.md). |
 | `src/worker.rs` | Connects, advertises hardware, runs each task with `sh -c` (`cmd /C` on Windows) in its own process group, keeps output tails, enforces timeouts, kills on abort or disconnect. |
 | `src/client.rs`, `src/bin/cmesh.rs` | Request/response client and the CLI. |
+| `src/artifacts/` | Content-addressed blob store, manifests, staging and collection (ADR 0001, [ARTIFACT_STORE.md](ARTIFACT_STORE.md)). One per node. |
+| `src/hub.rs` | 1.1: the coordinator's artifact hub: data-connection server, authorization rules, output checks, lease-fenced publication, pin reconciliation at start. |
+| `src/transfer.rs` | 1.1: client side of data connections: input upload (`submit --input`), output download (`fetch`), worker fetch into and upload from its local cache. |
 
 ## Data flow of one task
 
@@ -55,6 +61,44 @@ ComputeMesh has one **coordinator** and any number of **workers**. Clients
    finishes the task; failure requeues it at the back of its job's queue
    until `max_attempts`. The new task row (status, counters, last result) is
    queued for storage, and `schedule` runs again to use the freed capacity.
+
+## Artifacts (1.1)
+
+```text
+ cmesh submit --input ─┐ data conn (admin)       ┌───────── coordinator ─────────┐
+ cmesh fetch ◀─────────┼────────────────────────▶│ hub.rs ── BlobStore           │
+                       │                         │  <state_dir>/artifacts        │
+ worker ── data conn (worker, one lease) ───────▶│  pins: job:<id>,              │
+   local BlobStore cache                         │        candidate:<lease>      │
+   workspaces/job-J/task-S/lease-L               └───────────────────────────────┘
+```
+
+* **Submit.** The CLI hashes the inputs into a manifest without copying
+  them, asks the hub which blobs it lacks, uploads those and the manifest
+  over a separate data connection, then submits the job with `inputs =
+  <manifest digest>`. The coordinator rejects the job unless the manifest
+  and every blob are in the hub, and pins them `job:<id>` before the job
+  can run.
+* **Placement.** A job with `inputs` or `collect` is only eligible on
+  workers announcing `artifacts`; otherwise it waits with a blocked reason.
+* **Run.** The worker opens a data connection for the lease, fetches what
+  its cache lacks, stages a fresh workspace, runs the command there,
+  collects the outputs, uploads them as `candidate:<lease>` and reports the
+  output manifest in `TaskDone`. See
+  [WORKSPACE_SEMANTICS.md](WORKSPACE_SEMANTICS.md).
+* **Publish.** The coordinator checks the outputs against the hub (off the
+  state lock), lets the scheduler apply its lease fencing, and only for an
+  accepted success pins the outputs `job:<id>` once the result is
+  committed. Every other outcome releases the lease's candidates. See
+  [ADR 0002](decisions/0002-artifact-cli.md).
+* **Fetch / GC.** `cmesh fetch` downloads blobs pinned by a job. Job GC
+  unpins `job:<id>`, and blob GC (after job GC, hourly, or `cmesh
+  artifacts gc`) deletes unpinned blobs idle for an hour.
+
+Blocking store calls (SQLite, file I/O, hashing) run on tokio's blocking
+pool, never under the scheduler lock. The coordinator's disk and network
+carry every byte; there is no worker-to-worker transfer (see
+[TRANSFER_PROTOCOL.md](TRANSFER_PROTOCOL.md#topology)).
 
 ## Why the scheduler is a pure state machine
 
@@ -173,6 +217,13 @@ status, attempts, losses and the last result (exit code, duration, error,
 stdout/stderr tails); the restart epoch and the next job id; submission
 idempotency keys (schema v2, deleted with their job).
 
+Since 1.1 the last result also carries the task's output manifest digest
+(inside the same JSON, no new column). Artifact pins (`job:<id>`,
+`candidate:<lease>`) live in the hub store's own SQLite index
+(`<state-dir>/artifacts/index.db`, `synchronous=FULL`); since the two
+databases cannot share a transaction, outputs are published after the
+result commits and reconciled at start (ADR 0002).
+
 What is **not** persisted: worker registrations and their counters,
 in-flight assignments (persisted as pending), individual leases, and
 anything about connections. Finished jobs are deleted after
@@ -219,6 +270,12 @@ verifies the coordinator, SSH-style) plus bearer tokens inside TLS (the
 coordinator verifies the client). Trade-off: revocation is all-or-nothing
 per role (`--rotate-credentials`), and a token can be copied. Per-worker
 credentials are a possible 1.x addition.
+
+**Peer-to-peer artifact transfer.** Workers could fetch inputs from each
+other (BitTorrent-style) and take the coordinator's link out of the data
+path. That needs workers to accept connections, authorize each other, and
+trust each other's caches; for a handful of machines on one LAN the hub
+topology is simpler and its bottleneck is acceptable. Not planned for 1.x.
 
 **ring vs aws-lc-rs.** rustls' default *aws-lc-rs* provider supports
 post-quantum hybrid key exchange but needs cmake and a C toolchain to

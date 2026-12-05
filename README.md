@@ -12,6 +12,16 @@ and tells you what failed and why.
 cmesh submit -r 1:300 --wait -- blender -b scene.blend -o //out/ -f {i}
 ```
 
+Since 1.1 jobs can carry their own files: inputs are uploaded once,
+cached on every worker, copied into a fresh workspace per task, and the
+outputs come back with `cmesh fetch`:
+
+```bash
+cmesh submit --input ./scene.blend --input ./textures --collect 'renders/*.png' \
+  -r 1:300 --wait -- blender -b scene.blend -o ./renders/frame_ -f {i}
+cmesh fetch 1          # -> ./cmesh-job-1/<frame>/renders/frame_<frame>.png
+```
+
 Good fits: Blender/ffmpeg frame rendering, Monte Carlo simulations,
 parameter sweeps and backtests, hyper-parameter search, batch inference,
 large test matrices: workloads made of many **independent** tasks.
@@ -134,13 +144,91 @@ shortened with `…`). The examples in [`examples/`](examples/) go further: a
 [Monte Carlo estimate of pi](examples/monte-carlo-pi/) and a
 [parameter sweep](examples/parameter-sweep/).
 
+## Portable workloads
+
+With `--input`, the files travel with the job: no shared filesystem and no
+manual copying. The CLI hashes the inputs and uploads to the coordinator
+only the files it does not already have; each worker downloads what its
+cache lacks, verifies it, copies it into a fresh per-task workspace and runs
+the command there; files matching `--collect` are uploaded back and fetched
+with `cmesh fetch`. Re-submitting unchanged inputs uploads nothing.
+
+A real run (coordinator and two workers on one machine; `blender` here is a
+small stand-in script shipped as an input, so the example runs anywhere;
+progress lines trimmed, digests shortened):
+
+```console
+$ cmesh submit --input ./blender --input ./scene.blend --input ./textures \
+    --collect 'renders/*.png' -r 1:6 --wait -- ./blender -b scene.blend -o ./renders/frame_ -f {i}
+hashing inputs… 4 files, 3.1 MiB
+uploading 3.1 MiB / 3.1 MiB
+inputs sha256:6c11e0bf…: uploaded 3.1 MiB, skipped 0 B already on the coordinator (deduplicated per whole file)
+submitted job 1 (6 tasks)
+[##############################] 6/6 done, 0 running, 0 failed, 1.6s
+job 1 "./blender -b scene.blend -o ./renders/fr": 6 succeeded, 0 failed, 0 running, 0 pending of 6 (finished in 1.6s)
+
+$ cmesh fetch 1 --out out-1
+fetched 6 files (612 B) from 6 task(s) into out-1
+$ cat out-1/3/renders/frame_3.png
+frame 3 of BLENDER-SCENE v1
+3291555531 700000 textures/metal.png
+3747993330 2500000 textures/wood.png
+
+$ cmesh submit --input ./blender --input ./scene.blend --input ./textures \
+    --collect 'renders/*.png' -r 1:6 --wait -- ./blender -b scene.blend -o ./renders/frame_ -f {i}
+hashing inputs… 4 files, 3.1 MiB
+inputs sha256:6c11e0bf…: uploaded 0 B, skipped 3.1 MiB already on the coordinator (deduplicated per whole file)
+submitted job 2 (6 tasks)
+…
+$ cmesh artifacts status
+ARTIFACT STORE  17 blobs, 3.1 MiB of 256.0 GiB used
+  since start: uploaded 3.1 MiB in 17 new blob(s), downloaded 6.1 MiB; 0 data connection(s) open
+```
+
+The 6.1 MiB downloaded are one copy of the inputs per worker; the second
+job downloaded nothing (both workers had them cached).
+
+* `--input PATH[:DEST]` (repeatable): a file or directory, placed at `DEST`
+  in the workspace (default: its name). `--collect PATTERN` (repeatable):
+  globs relative to the workspace (`*`, `?`, `[a-z]`, `**`); quote them.
+  `--max-output-bytes` caps what one task may return. `--input` and
+  `--cwd` are mutually exclusive.
+* `cmesh fetch JOB [--out DIR] [--task INDEX] [--force]` writes each task's
+  outputs to `DIR/<task index>/<path>`, verifying every file, never writing
+  outside `DIR`, never overwriting without `--force`.
+* `cmesh artifacts status` / `cmesh artifacts gc` inspect and clean the
+  coordinator's store (`<state-dir>/artifacts`, `--artifacts-max-bytes`).
+  Workers keep a cache in `--state-dir` (default `~/.computemesh/worker`,
+  limited by `--cache-max-bytes`).
+* **Deduplication is per whole file.** An unchanged file is never sent
+  again, but changing one byte of a 2 GB `.blend` re-sends all 2 GB. For
+  projects dominated by one big file the savings are small; see
+  [ARTIFACT_STORE.md](docs/ARTIFACT_STORE.md#what-deduplication-buys-and-what-it-does-not).
+* Every byte goes through the coordinator (no worker-to-worker transfer),
+  so its disk and network are the bottleneck; put it on the best-connected
+  machine.
+* Outputs are lease-fenced: only the run the coordinator accepts publishes
+  its files; a stale or evicted run's uploads are discarded.
+* A workspace is a fresh directory, not a sandbox: tasks still run with the
+  worker user's full rights.
+
+All of this needs a 1.1 coordinator and 1.1 workers; the CLI refuses these
+options against an older coordinator, and artifact jobs wait (with the
+reason shown) until a 1.1 worker is connected. Plain jobs work across 1.0
+and 1.1 in any combination. Details:
+[transfer protocol](docs/TRANSFER_PROTOCOL.md),
+[workspaces](docs/WORKSPACE_SEMANTICS.md),
+[ADR 0002](docs/decisions/0002-artifact-cli.md).
+
 ### Command reference
 
 | Command | Purpose | Key options |
 |---|---|---|
-| `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync` |
-| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name` |
-| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id` |
+| `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G) |
+| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces` |
+| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` |
+| `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
+| `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |
 | `cmesh status` | Workers and jobs, and why stuck jobs wait | |
 | `cmesh job <id>` | One job's tasks | `--failed`, `-o/--output`, `--limit` |
 | `cmesh wait <id>` | Block until a job finishes and its outcome is committed | |
@@ -206,11 +294,12 @@ Details and the reasoning: [docs/failure-semantics.md](docs/failure-semantics.md
 
 Anyone with the **admin token** can run any command on every worker, as the
 user the worker runs as: treat it like an SSH key. The **worker token** only
-lets a machine join (it then sees the commands it is given). All traffic is
-TLS 1.3 and clients refuse a coordinator whose certificate doesn't match the
-pinned fingerprint. There is no sandboxing and no multi-tenant isolation;
-run workers under an account whose rights you are happy to hand to every
-admin. Revoke leaked tokens with `cmesh coordinator --rotate-credentials`.
+lets a machine join (it then sees the commands and input files of the
+tasks it is given, and can report false results or outputs for them). All
+traffic is TLS 1.3 and clients refuse a coordinator whose certificate
+doesn't match the pinned fingerprint. There is no sandboxing and no
+multi-tenant isolation; run workers under an account whose rights you are
+happy to hand to every admin. Revoke leaked tokens with `cmesh coordinator --rotate-credentials`.
 Full details, including the lack of post-quantum key exchange:
 [docs/security-model.md](docs/security-model.md). To report a vulnerability,
 see [SECURITY.md](SECURITY.md).
@@ -228,15 +317,16 @@ only.
 ## Non-goals
 
 ComputeMesh distributes **independent tasks**. It does not pool RAM or VRAM
-across machines into one big computer, does not make a single-threaded
-program faster, and does not move files: inputs and outputs live on shared
-storage (NFS, SMB, a synced folder) or are fetched by the task itself (file
-staging is on the [roadmap](ROADMAP.md)).
+across machines into one big computer and does not make a single-threaded
+program faster. It moves job inputs and outputs (1.1, see
+[Portable workloads](#portable-workloads)) but is not a distributed
+filesystem: there is no shared mutable storage between tasks, and
+deduplication is per whole file, not per changed block.
 
 ## Development
 
 ```bash
-cargo test                          # 82 unit + 20 end-to-end tests + 1 doctest
+cargo test                          # 154 unit + 32 end-to-end tests + 3 doctests
 cargo clippy --all-targets -- -D warnings
 cargo bench                         # see docs/benchmarks.md
 CMESH_LOG=debug cmesh coordinator   # verbose scheduling logs
@@ -248,7 +338,12 @@ heartbeat timeout, flaky-task retries, tag routing, killing a whole process
 tree on timeout, memory reservations, wrong tokens, a wrong fingerprint,
 cancelling running processes, a rogue worker sending oversized output,
 idle sockets trying to lock clients out, and a coordinator restart that keeps
-its identity, credentials and unfinished work. See
+its identity, credentials and unfinished work. `tests/artifacts.rs` covers
+1.1: inputs staged and outputs fetched (including a multi-chunk file),
+zero-byte resubmits, artifact jobs never reaching 1.0-style workers, stale
+and killed leases that cannot publish, coordinator restarts, corrupt
+uploads, quotas, path traversal, worker-token authorization and `fetch`
+refusing to write outside its directory. See
 [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md) and
 [ROADMAP.md](ROADMAP.md).
 
