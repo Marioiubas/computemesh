@@ -1,0 +1,177 @@
+# Failure semantics
+
+**Short version: execution is at-least-once. A task can run more than once,
+and two runs of the same task can briefly overlap on different machines.
+Write tasks so that running them twice is harmless.**
+
+Good: `render -f {i} -o out/frame_{i}.png` (rerun overwrites the same file),
+`python sim.py --seed {i} > results/{i}.json`, upserting by key.
+Bad: `echo result >> shared.log`, incrementing a counter, sending an email,
+`mv` of an input that a second run will no longer find.
+
+The recorded outcome of a task, on the other hand, is exactly-once: the
+coordinator accepts one result per task, from the run that currently owns
+it (see [Leases](#leases-and-fencing)).
+
+## Timing parameters
+
+| Parameter | Default | Set with |
+|---|---|---|
+| Worker heartbeat interval | 3 s | (library only) |
+| Coordinator evicts a silent worker after | 15 s | `cmesh coordinator --heartbeat-timeout` |
+| Coordinator ping to each worker every | `heartbeat_timeout / 3`, clamped to 50 ms..5 s | derived |
+| Worker drops a silent coordinator after | 20 s | (library only) |
+| Worker reconnect backoff | 0.5 s doubling to 10 s | |
+| Frame write deadline | 30 s | |
+| Failed attempts before a task fails | 3 | `cmesh submit --attempts` |
+| Worker losses before a task fails | 5 (`MAX_LOSSES`) | |
+
+## Leases and fencing
+
+Every time a task is assigned it gets a new **lease**, a number that is
+never reused, not even across coordinator restarts (`epoch << 40 |
+counter`, with a persisted restart epoch). The worker must send it back
+with the result. A result is applied only if
+
+1. it arrives on the connection of the worker that currently holds the task,
+   and
+2. its lease is the task's current lease.
+
+Otherwise it is dropped as stale. So a result from an evicted worker, from
+an earlier attempt, from before a coordinator restart, or a duplicate, can
+never overwrite the outcome of the run that owns the task. Cancellation
+aborts are fenced the same way: an `Abort` names a lease, so it can only
+kill the run it was meant for.
+
+## What happens when…
+
+### A task exits non-zero
+
+Counts as one failed attempt. The task goes to the **back** of its job's
+queue and is retried, possibly on another machine, until it has failed
+`--attempts` times (default 3); then it is `Failed`. `$CMESH_ATTEMPT` tells
+the task which attempt it is (1-based, counting failures and losses). The
+last 8 KiB of stdout and stderr of the latest attempt is kept: `cmesh job
+<id> --failed --output`.
+
+A command that cannot be started at all (for example a `--cwd` that doesn't
+exist) is also a failed attempt, with `error: "failed to start: …"`.
+
+### A task exceeds `--timeout`
+
+The worker kills the task's whole process group (Unix) with SIGKILL and
+reports a failed attempt with `error: "timed out after Ns"`. It is retried
+like any other failure. **Windows:** only the `cmd` shell is killed;
+processes it started keep running (process-tree cleanup via Job Objects is
+planned for 1.x, see [ROADMAP](../ROADMAP.md)).
+
+### A worker crashes or its connection drops
+
+The coordinator sees the connection close, removes the worker, frees its
+reservations and puts every task it was running back at the **front** of
+its job's queue (they have already waited once). This does not use up an
+attempt, but counts as a loss; after 5 losses the task is marked `Failed`
+(this stops a command that crashes every machine it runs on from taking the
+cluster down one by one). If the worker process survived (only the network
+dropped), it kills its running tasks as soon as it notices and reconnects
+as a new worker.
+
+Any result the old worker sends later is stale and ignored.
+
+### A worker freezes (no crash, no traffic)
+
+For example the machine is suspended, the process is stopped, or it is
+swapping to death. After `--heartbeat-timeout` (15 s) without any message
+the coordinator evicts it exactly as if it had disconnected: tasks are
+requeued, a later result is stale. If the worker wakes up it finds its
+connection closed, kills its tasks and reconnects.
+
+### Half-open connection (network partition)
+
+Neither side gets an error, but nothing arrives. The coordinator evicts the
+worker after 15 s and requeues its tasks. The worker notices after 20 s
+without hearing the coordinator's pings, kills its running tasks and
+reconnects. **In the window between the two, the same task can be running
+on two machines.** This is the main reason delivery is at-least-once.
+
+A peer that is connected but stops *reading* is caught by the 30 s write
+deadline and dropped.
+
+### The coordinator crashes before acknowledging a submit
+
+The client sees an error or a closed connection, not `submitted job N`. The
+job may or may not have been committed: if the crash happened before the
+commit, it is gone; if it happened between commit and reply, it exists and
+will run after restart. Check with `cmesh status` before resubmitting, or
+accept that a resubmit can create a duplicate job.
+
+### The coordinator crashes after acknowledging a submit
+
+The job is in SQLite and survives a process crash or kill. After power loss
+or an OS crash it survives only with `cmesh coordinator --durable-fsync`
+(the default, `synchronous=NORMAL`, can lose the last transactions on power
+loss, never corrupts the database).
+
+On restart the coordinator increments its epoch, reloads every job, and
+turns tasks that were running into pending tasks (this is not counted as a
+loss). Workers lose their connection, **kill their running tasks**, and
+reconnect with backoff; the work is then redone. Results that completed
+before the crash are kept, except possibly the last few completions before
+the crash: completions are committed in the background, so a result that
+was accepted but not yet written makes its task run again.
+
+Cancellation is acknowledged only after it is committed, so a cancelled job
+stays cancelled after a restart.
+
+### `cmesh cancel <job>`
+
+The job is marked cancelled (committed before the CLI gets `ok`). Pending
+tasks become `Cancelled` immediately. Running tasks become `Cancelled` and
+their workers receive an `Abort`; the worker kills the task's process
+group and reports it, which frees the slots and memory it held. Nothing in a
+cancelled job is ever retried or requeued, including when a worker running
+one of its tasks is lost. A task that finishes successfully in the instant
+between cancel and abort keeps status `Cancelled` (its output is still
+stored). On Windows the abort kills only the shell.
+
+### Storage failure (disk full, I/O error, database locked)
+
+The coordinator keeps running from memory. Each failed batch is logged.
+
+* A `submit` or `cancel` whose commit failed is answered with
+  `error: accepted but not persisted: …`. The job (or cancel) is live in
+  memory and will run, but it will not survive a restart.
+* A failed task-state write is logged; that task's progress is lost if the
+  coordinator restarts.
+* One bad batch does not discard others: a failed group commit is retried
+  batch by batch.
+
+Fix the disk and restart the coordinator to get back to a state that is
+fully on disk.
+
+### Coordinator disk lost
+
+Jobs, credentials and the TLS identity are gone. A new coordinator has a new
+fingerprint and new tokens; every worker must be restarted with them. Back
+up the state directory if that matters to you (see
+[security-model.md](security-model.md#files-and-permissions)).
+
+## Limits worth knowing
+
+* **Output is a tail.** Only the last 8 KiB of stdout and of stderr is kept,
+  per task, for the latest attempt. Write real results to files.
+* **Output costs coordinator memory and disk.** Up to about 16 KiB per
+  finished task is held in memory and in SQLite until the job is garbage
+  collected. A million-task job whose tasks all print a lot can use
+  gigabytes on the coordinator; keep task output short.
+* **Background processes.** On Unix the process group is killed on timeout,
+  abort and disconnect, but not after a task exits normally. A task that
+  leaves a daemon running and holding its stdout open keeps the task
+  "running" until the timeout.
+* **Unplaceable jobs wait silently.** A job whose `--require`, `--min-mem`,
+  `--mem` or `--cpus` no connected worker can satisfy stays pending until
+  such a worker joins. Neither `submit` nor `status` warns about it in 1.0;
+  if a job shows 0 running with idle slots, check its requirements.
+* **Finished jobs expire** after `--finished-ttl-hours` (168) or beyond
+  `--max-finished-jobs` (1,000), whichever comes first. Read results before
+  then.

@@ -37,6 +37,16 @@ tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Benchmarks use a plain `main` and std::time::Instant (no criterion), so they
+# add no dependencies. Run with `cargo bench`; see docs/benchmarks.md.
+[[bench]]
+name = "scheduler"
+harness = false
+
+[[bench]]
+name = "e2e"
+harness = false
+
 [profile.release]
 lto = "thin"
 strip = true

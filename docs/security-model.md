@@ -1,0 +1,151 @@
+# Security model
+
+ComputeMesh is remote command execution by design: whoever can submit a job
+can run any shell command on every worker. The security model exists to
+make sure only the people and machines you intend can do that, and that
+nobody on the network can watch or tamper with the traffic.
+
+## Trust model
+
+* **Trusted machines.** Every worker, and the coordinator, is a machine you
+  control. A worker sees every command, environment variable and argument it
+  is sent, and can report any outcome it likes for the tasks it runs.
+* **Trusted admins.** Everyone holding the admin token can run arbitrary
+  commands on every worker, as the user each worker runs as. There is one
+  admin role; there are no per-user permissions.
+* **Untrusted network.** The network between machines (home LAN, office
+  Wi-Fi, the internet) is assumed hostile: it can read, drop, replay and
+  modify packets and can impersonate hosts. TLS protects against all of
+  these except dropping, which shows up as a disconnect.
+
+## Transport: TLS 1.3 with a pinned certificate
+
+On first start the coordinator generates a self-signed certificate and
+private key and stores them in its state directory. Its identity is the
+SHA-256 fingerprint of the certificate, printed at every start:
+
+```text
+  fingerprint:  sha256:d3a661fa…8f7a
+```
+
+Workers and the CLI must be given this fingerprint (`-f` or
+`CMESH_FINGERPRINT`); there is no default and no trust-on-first-use. A
+connection is refused unless the server's certificate hashes to the pin, and
+the TLS handshake proves the server holds the matching private key. Names,
+dates and issuers in the certificate are deliberately ignored: the pin is
+the whole trust decision, as with an SSH host key. Only TLS 1.3 is used.
+
+Key exchange uses the rustls *ring* provider, which offers classical
+algorithms (X25519, P-256, P-384) and **no post-quantum hybrid key
+exchange**. Recorded traffic could in principle be decrypted by a future
+quantum computer ("harvest now, decrypt later"). We accept this for a LAN
+batch tool because the alternative provider (aws-lc-rs) needs cmake and a C
+toolchain to build; it may become an option in 1.x.
+
+## Credentials: worker token vs admin token
+
+`cmesh coordinator` prints two 128-bit random tokens:
+
+| | Worker token (`w_…`) | Admin token (`a_…`) |
+|---|---|---|
+| Used by | `cmesh worker` (`-t` / `CMESH_WORKER_TOKEN`) | `cmesh submit/status/job/wait/cancel` (`-t` / `CMESH_ADMIN_TOKEN`) |
+| Permits | Joining the mesh, receiving tasks, reporting results for tasks assigned to that connection | Submitting jobs (= running any command on every worker), reading status and task output, cancelling jobs |
+| Does not permit | Submitting, reading status or other workers' output, cancelling | Joining as a worker |
+| If leaked | An attacker can join, **receive the commands and environment of jobs**, and fail or fake the results of the tasks it is given. It cannot run commands on your machines. | An attacker can run any command on every worker. Treat it like an SSH private key. |
+
+Tokens are compared in constant time. A wrong token, or a worker token used
+as an admin token (or the reverse), is rejected with `invalid token`.
+
+Practical advice:
+
+* Pass tokens through the environment variables rather than `-t`:
+  command-line arguments are visible to other local users in `ps`.
+* Give the worker token to machines and the admin token only to people.
+* The coordinator prints both tokens on every start, so don't run it where
+  its stdout is logged somewhere less protected than the state directory.
+
+## Rotation and revocation
+
+* **Tokens:** restart the coordinator with `cmesh coordinator
+  --rotate-credentials`. Both tokens are replaced; every worker and client
+  must be given the new ones. Revocation is all-or-nothing per role: there
+  is no way to revoke one worker while keeping the others.
+* **Certificate:** stop the coordinator, delete
+  `coordinator-cert.pem` and `coordinator-key.pem` from the state
+  directory, start it again. It generates a new identity and prints the new
+  fingerprint; every worker and client needs it. Do this if the key file may
+  have been copied.
+* Restarting the coordinator disconnects everyone, so rotation also ends
+  existing sessions.
+
+## Files and permissions
+
+The state directory (default `~/.computemesh`, `--state-dir` /
+`CMESH_STATE_DIR`) contains:
+
+| File | Mode (Unix) | Content |
+|---|---|---|
+| directory itself | 0700 | |
+| `coordinator-key.pem` | 0600, set at creation | TLS private key (secret) |
+| `credentials.json` | 0600, set at creation | Both tokens in plain text (secret) |
+| `coordinator-cert.pem` | 0644 | Public certificate |
+| `state.db` (+ `-wal`, `-shm`) | default umask | Jobs, commands, environment variables, task output tails |
+
+The coordinator warns at start if the key file is readable by others.
+Anyone who can read the state directory can impersonate the coordinator and
+use the admin token, so back it up with the same care as an SSH key.
+Commands and environment variables are stored in `state.db` in plain text:
+don't put secrets in `--env` unless the coordinator's disk is as trusted as
+the secret. On Windows no permissions are set; protect the directory with
+NTFS ACLs yourself.
+
+## Denial-of-service limits
+
+Unauthenticated peers are cheap to deal with:
+
+* at most 64 connections in the handshake phase at once (more are closed
+  immediately);
+* 10 s to finish the TLS handshake, then 10 s to send a hello frame of at
+  most 64 KiB.
+
+After authentication:
+
+* frames are capped at 16 MiB;
+* jobs are capped at 1,000,000 tasks, and job reports at 10,000 tasks (500
+  with output);
+* every frame write has a 30 s deadline, so a peer that stops reading cannot
+  block the coordinator;
+* coordinator→worker messages are bounded by the worker's slots, worker→
+  coordinator messages by its running tasks plus heartbeats.
+
+Not limited, because authenticated parties are trusted: number of worker
+connections, number of jobs an admin submits, and total output stored (up to
+about 16 KiB per finished task; see
+[failure-semantics.md](failure-semantics.md#limits-worth-knowing)).
+
+## Non-goals
+
+ComputeMesh 1.0 deliberately does **not** provide:
+
+* **Sandboxing.** Tasks run as ordinary processes with the full rights of
+  the user running `cmesh worker`: they can read that user's files, use the
+  network, and install things. Run workers under a dedicated low-privilege
+  account (or in a VM/container you set up) if that matters. Never run a
+  worker as root/Administrator unless every admin should be root on that
+  machine.
+* **Multi-tenant isolation.** All admins share one namespace: anyone with
+  the admin token can see, and cancel, every job and its output.
+* **Resource enforcement.** `--mem` and `--cpus` are scheduling
+  reservations, not cgroups or OS limits.
+* **Per-worker identity.** Workers share one token; a worker cannot be
+  revoked individually and is not authenticated by certificate.
+* **Post-quantum key exchange** (see above).
+* **Process-tree cleanup on Windows.** Only the `cmd` shell is killed on
+  timeout or cancel; Job Objects are on the [roadmap](../ROADMAP.md).
+* **Protection from a malicious worker.** A worker can return false results
+  for tasks it is assigned. If results matter, verify them, or don't let
+  machines you don't trust join.
+
+## Reporting vulnerabilities
+
+See [SECURITY.md](../SECURITY.md).
