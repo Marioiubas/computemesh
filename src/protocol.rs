@@ -221,6 +221,10 @@ pub struct JobView {
     pub cancelled: usize,
     pub elapsed_ms: u64,
     pub finished: bool,
+    /// Workers are connected but none of them meets this job's requirements
+    /// (cpus, memory, tags), so it cannot make progress until one joins.
+    #[serde(default)]
+    pub no_eligible_worker: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

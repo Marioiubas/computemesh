@@ -182,6 +182,7 @@ impl Job {
             cancelled: self.count(TaskStatus::Cancelled),
             elapsed_ms: end.saturating_duration_since(self.created).as_millis() as u64,
             finished: self.is_finished(),
+            no_eligible_worker: false,
         }
     }
 

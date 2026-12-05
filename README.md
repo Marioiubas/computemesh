@@ -54,14 +54,14 @@ $ cmesh coordinator
 ComputeMesh coordinator listening on 0.0.0.0:7878 (TLS, epoch 1, state in /home/me/.computemesh)
 
   fingerprint:  sha256:d3a661fa9739a509af5527529d0be131723f6f286a8c5367075c2f60bfb98f7a
-  worker token: w_b4c409351ea68492a9e94d980196e56f
-  admin token:  a_08146aa80b45a73da3c8d50bb94c1b12
+  worker token: w_<worker-token>
+  admin token:  a_<admin-token>
 
 Join a machine:
-  cmesh worker -c <this-host>:7878 -f sha256:d3a661fa… -t w_b4c409351ea68492a9e94d980196e56f
+  cmesh worker -c <this-host>:7878 -f sha256:d3a661fa… -t w_<worker-token>
 
 Use the mesh:
-  export CMESH_COORDINATOR=<this-host>:7878 CMESH_FINGERPRINT=sha256:d3a661fa… CMESH_ADMIN_TOKEN=a_08146aa80b45a73da3c8d50bb94c1b12
+  export CMESH_COORDINATOR=<this-host>:7878 CMESH_FINGERPRINT=sha256:d3a661fa… CMESH_ADMIN_TOKEN=a_<admin-token>
   cmesh submit -r 1:100 --wait -- echo {i}
 ```
 
@@ -75,20 +75,20 @@ too). The worker token lets a machine join; it cannot submit jobs.
 ```bash
 export CMESH_COORDINATOR=192.168.1.10:7878
 export CMESH_FINGERPRINT=sha256:d3a661fa9739a509af5527529d0be131723f6f286a8c5367075c2f60bfb98f7a
-export CMESH_WORKER_TOKEN=w_b4c409351ea68492a9e94d980196e56f
+export CMESH_WORKER_TOKEN=w_<worker-token>
 
 cmesh worker                                    # all cores, all memory
 cmesh worker --slots 6 --memory 32000 --tag gpu # 6 slots, offer 32 GB, tagged
 ```
 
 or, without environment variables:
-`cmesh worker -c 192.168.1.10:7878 -f sha256:d3a6… -t w_b4c4…`.
+`cmesh worker -c 192.168.1.10:7878 -f sha256:d3a6… -t w_<worker-token>`.
 
 **3. Submit work** with the admin token. `{i}` is replaced by the task index
 and `{job}` by the job id:
 
 ```bash
-export CMESH_COORDINATOR=192.168.1.10:7878 CMESH_FINGERPRINT=sha256:d3a6… CMESH_ADMIN_TOKEN=a_0814…
+export CMESH_COORDINATOR=192.168.1.10:7878 CMESH_FINGERPRINT=sha256:d3a6… CMESH_ADMIN_TOKEN=a_<admin-token>
 
 cmesh submit -r 1:300 --wait -- blender -b scene.blend -o //out/ -f {i}
 cmesh submit -r 0:999 --cpus 2 --timeout 600 -- python sim.py --seed {i}
@@ -189,7 +189,7 @@ Read more:
 | Stale result (evicted worker, old attempt, before a restart) | Ignored: its lease no longer matches |
 | `cmesh cancel` | Pending tasks dropped, running tasks killed; nothing is retried |
 | Coordinator crash / restart | Acknowledged jobs survive; running tasks rerun; workers reconnect by themselves |
-| Disk error on the coordinator | Keeps running from memory; `submit` reports "accepted but not persisted" |
+| Disk error on the coordinator | `submit` fails with "job not saved, nothing was run"; already-running work continues from memory |
 
 Details and the reasoning: [docs/failure-semantics.md](docs/failure-semantics.md).
 
@@ -225,7 +225,7 @@ staging is on the [roadmap](ROADMAP.md)).
 ## Development
 
 ```bash
-cargo test                          # 62 unit + 11 end-to-end tests + 1 doctest
+cargo test                          # 66 unit + 13 end-to-end tests + 1 doctest
 cargo clippy --all-targets -- -D warnings
 cargo bench                         # see docs/benchmarks.md
 CMESH_LOG=debug cmesh coordinator   # verbose scheduling logs
@@ -235,8 +235,9 @@ The end-to-end tests in `tests/mesh.rs` start real coordinators and workers
 over TLS and cover a worker crashing mid-job, a frozen worker evicted by
 heartbeat timeout, flaky-task retries, tag routing, killing a whole process
 tree on timeout, memory reservations, wrong tokens, a wrong fingerprint,
-cancelling running processes, and a coordinator restart that keeps its
-identity, credentials and unfinished work. See
+cancelling running processes, a rogue worker sending oversized output,
+idle sockets trying to lock clients out, and a coordinator restart that keeps
+its identity, credentials and unfinished work. See
 [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md) and
 [ROADMAP.md](ROADMAP.md).
 

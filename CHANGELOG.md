@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html): within
 1.x the CLI, the wire protocol (see [docs/protocol.md](docs/protocol.md)) and
 the failure semantics only change in backward-compatible ways.
 
-## [1.0.0] - Unreleased
+## [1.0.0] - 2026-12-05
 
 The first stable release. Every change below addresses a finding of
 [docs/AUDIT.md](docs/AUDIT.md) or is required by the 1.0 definition there.
@@ -78,6 +78,22 @@ The first stable release. Every change below addresses a finding of
   not the processes it started (Job Objects planned for 1.x).
 - Execution is at-least-once; tasks must be idempotent.
 - The *ring* TLS provider has no post-quantum key exchange.
+
+### Fixed (found by the pre-release adversarial review)
+
+- Job ids could be reused after finished jobs were garbage-collected and the
+  coordinator restarted, so `{job}`-based output paths could collide. The
+  persisted id counter is now read on restore (regression-tested).
+- A submission could start running before it was committed, so a client told
+  "failed" might still see its job run. Jobs are now committed first and only
+  then made runnable.
+- A worker could make the coordinator store arbitrarily large outputs, and
+  ordinary escape-heavy output could push job reports past the frame limit.
+  Results are now bounded on arrival, each job has an output budget, job
+  reports are capped by bytes, and status replies are capped.
+- 64 idle TCP connections could lock every client out for about 20 s. The
+  handshake now has per-IP and global limits, a short queue wait and a 5 s
+  pre-authentication deadline.
 
 ## [0.1.0] - 2026-12-05
 

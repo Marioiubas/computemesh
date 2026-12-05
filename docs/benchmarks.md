@@ -142,3 +142,18 @@ rustc --version
 
 The memory section needs `ps` (macOS, Linux) and prints "skipped" elsewhere.
 The end-to-end bench is Unix-only (tasks run `true` through `sh -c`).
+
+## Re-run after the pre-release review fixes
+
+The numbers above were measured before the last fixes (submissions committed
+before they run, result size limits, handshake limits). Re-run on the same
+machine for the release commit, single run each:
+
+| Measurement | Result |
+|---|---|
+| 1,000 completions with ~1M pending | median 0.364 ms [0.287 .. 0.601] (v0.1: 15.3 s) |
+| End-to-end, 1 worker × 8 slots, 1,000 `true` tasks | 1,611 tasks/s, 1-task latency 2.68 ms |
+| End-to-end, 4 workers × 8 slots | 1,752 tasks/s, 1-task latency 2.51 ms |
+
+Same order of magnitude as above; the small drop in end-to-end throughput is
+within the run-to-run spread plus the extra commit-before-run step.

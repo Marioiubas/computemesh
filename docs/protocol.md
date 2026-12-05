@@ -29,11 +29,14 @@ in `snake_case`, e.g. `{"type":"heartbeat","running":3}`.
 |---|---|---|
 | `MAX_HELLO_FRAME` | 64 KiB | The first frame of a connection, before authentication |
 | `MAX_FRAME` | 16 MiB | Every later frame, both directions; a larger frame closes the connection, and a sender refuses to write one |
-| TLS handshake timeout | 10 s | Both sides |
-| Hello timeout | 10 s | Coordinator waits this long for the hello frame after TLS |
+| TLS handshake timeout | 10 s | Client side |
+| Pre-auth deadline | 5 s | Coordinator side: TLS handshake + hello frame together |
 | Welcome timeout | 10 s | Worker waits this long for `Welcome`/`Rejected` |
 | `WRITE_TIMEOUT` | 30 s | Any single frame write; a peer that stops reading is dropped |
-| Pending handshakes | 64 | Concurrent unauthenticated connections; more are closed immediately |
+| Pending handshakes | 16 per IP, 256 total | Concurrent unauthenticated connections; a new one waits up to 2 s for a slot, then is closed |
+| Job report bytes | 8 MiB | `JobReport` is cut (with `truncated: true`) before it can exceed this |
+| Status jobs | 1,000 unfinished + 100 finished | `StatusReport.jobs`; the rest is counted in `jobs_omitted` |
+| Result sizes | 8 KiB per tail, 1 KiB error, 256 B worker name | Enforced by the coordinator on every `TaskDone` |
 | `MAX_TASKS_PER_JOB` | 1,000,000 | `Submit` with more tasks is answered with `Error` |
 | Job report page | 10,000 tasks (500 with output) | Server-side cap on `JobReport.tasks` |
 
@@ -77,12 +80,12 @@ Direction: **W** worker, **C** coordinator, **A** admin client (`cmesh`).
 | `submit` | A → C | `job: JobSpec` | Create a job |
 | `submitted` | C → A | `id: u64`, `tasks: usize` | Job created **and committed to storage** |
 | `status` | A → C | none | Ask for workers and jobs |
-| `status_report` | C → A | `workers: [WorkerView]`, `jobs: [JobView]` | |
+| `status_report` | C → A | `workers: [WorkerView]`, `jobs: [JobView]`, `jobs_omitted: usize` (default 0) | Unfinished jobs first, then the most recent finished ones |
 | `job_query` | A → C | `id: u64`, `tasks: bool`, `failed_only: bool`, `output: bool`, `limit: usize?` | One job's summary, optionally a page of its tasks (all but `id` default to false/null) |
 | `job_report` | C → A | `job: JobView`, `tasks: [TaskView]`, `truncated: bool` | `truncated` is true when more tasks matched than were returned |
 | `cancel_job` | A → C | `id: u64` | Cancel a job, including running tasks |
 | `ok` | C → A | none | Cancel committed |
-| `error` | C → A | `message: string` | Request failed (bad spec, unknown job, `"accepted but not persisted: …"`) |
+| `error` | C → A | `message: string` | Request failed (bad spec, unknown job, `"job not saved, nothing was run: …"`, `"accepted but not persisted: …"` for cancel) |
 
 Admin connections are strictly request/response: one request, one reply.
 Worker connections are asynchronous in both directions.

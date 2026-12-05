@@ -138,9 +138,16 @@ stored). On Windows the abort kills only the shell.
 
 The coordinator keeps running from memory. Each failed batch is logged.
 
-* A `submit` or `cancel` whose commit failed is answered with
-  `error: accepted but not persisted: …`. The job (or cancel) is live in
-  memory and will run, but it will not survive a restart.
+* A `submit` is committed **before** the job can run: the coordinator
+  reserves an id, writes the job, and only creates it in the scheduler once
+  the commit succeeded. If the commit fails the client gets
+  `error: job not saved, nothing was run: …` and no task of it ever runs.
+  If the coordinator crashes after the commit but before the reply, the job
+  exists and will run, but the client saw an error; resubmitting creates a
+  second job (there is no idempotency key in 1.0).
+* A `cancel` takes effect immediately and is then committed; if that commit
+  fails the client gets `error: accepted but not persisted: …` and the
+  cancel does not survive a restart.
 * A failed task-state write is logged; that task's progress is lost if the
   coordinator restarts.
 * One bad batch does not discard others: a failed group commit is retried
@@ -160,10 +167,13 @@ up the state directory if that matters to you (see
 
 * **Output is a tail.** Only the last 8 KiB of stdout and of stderr is kept,
   per task, for the latest attempt. Write real results to files.
-* **Output costs coordinator memory and disk.** Up to about 16 KiB per
-  finished task is held in memory and in SQLite until the job is garbage
-  collected. A million-task job whose tasks all print a lot can use
-  gigabytes on the coordinator; keep task output short.
+* **Output is bounded by the coordinator, not the worker.** Whatever a
+  worker sends, the coordinator keeps at most 8 KiB of stdout and of stderr
+  per result (and 1 KiB of error text). Each job also has a 64 MiB output
+  budget: once a job has stored that much, later results keep only their
+  last 256 bytes. Worst case for a million-task job is therefore roughly
+  0.5 GiB of output instead of 16 GiB. The budget counter restarts with the
+  coordinator, so it is approximate across restarts.
 * **Background processes.** On Unix the process group is killed on timeout,
   abort and disconnect, but not after a task exits normally. A task that
   leaves a daemon running and holding its stdout open keeps the task

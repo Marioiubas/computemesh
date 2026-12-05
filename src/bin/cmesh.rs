@@ -376,6 +376,9 @@ async fn run(cli: Cli) -> Result<i32> {
                         j.failed,
                         fmt_ms(j.elapsed_ms)
                     );
+                    if j.no_eligible_worker {
+                        println!("       ^ waiting: no connected worker meets this job's --cpus/--mem/--min-mem/--require");
+                    }
                 }
             }
             Ok(0)
@@ -404,7 +407,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     })
                     .unwrap_or(("-".into(), "-".into()));
                 println!(
-                    "  task {:<6} {:<10} attempts {:<2} exit {:<4} {:>8}  {}",
+                    "  task {:<6} {:<10} failures {:<2} exit {:<4} {:>8}  {}",
                     t.index,
                     format!("{:?}", t.status).to_lowercase(),
                     t.attempts,

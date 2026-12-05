@@ -754,6 +754,11 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
                 .collect();
             jobs.append(&mut done);
             jobs.sort_by_key(|j| j.id);
+            let stuck: std::collections::HashSet<_> =
+                st.sched.unschedulable_jobs().into_iter().collect();
+            for j in &mut jobs {
+                j.no_eligible_worker = stuck.contains(&j.id);
+            }
             let jobs_omitted = total - jobs.len();
             (
                 Msg::StatusReport {

@@ -103,25 +103,35 @@ NTFS ACLs yourself.
 
 Unauthenticated peers are cheap to deal with:
 
-* at most 64 connections in the handshake phase at once (more are closed
-  immediately);
-* 10 s to finish the TLS handshake, then 10 s to send a hello frame of at
-  most 64 KiB.
+* at most 16 connections per source IP and 256 in total may be in the
+  handshake phase at once; a new connection waits up to 2 s for a free slot
+  and is then closed;
+* 5 s to complete the TLS handshake **and** send the hello frame (at most
+  64 KiB), after which the slot is freed.
+
+So an attacker on one IP can delay other clients from that same IP by at
+most about 5 s per round of idle connections, and cannot lock out other
+hosts. Many source addresses (a botnet on your LAN) can still exhaust the
+global pool; ComputeMesh is meant for trusted networks.
 
 After authentication:
 
 * frames are capped at 16 MiB;
-* jobs are capped at 1,000,000 tasks, and job reports at 10,000 tasks (500
-  with output);
+* jobs are capped at 1,000,000 tasks; job reports at 10,000 tasks (500
+  with output) **and** 8 MiB; status replies list at most 1,000 unfinished
+  and 100 finished jobs;
+* worker-supplied results are cut to 8 KiB per output stream, 1 KiB of
+  error text and a 256-byte worker name, with a 64 MiB output budget per
+  job, so a worker holding the worker token cannot fill coordinator memory
+  or disk through results;
 * every frame write has a 30 s deadline, so a peer that stops reading cannot
   block the coordinator;
 * coordinator→worker messages are bounded by the worker's slots, worker→
   coordinator messages by its running tasks plus heartbeats.
 
 Not limited, because authenticated parties are trusted: number of worker
-connections, number of jobs an admin submits, and total output stored (up to
-about 16 KiB per finished task; see
-[failure-semantics.md](failure-semantics.md#limits-worth-knowing)).
+connections and number of jobs an admin submits (finished jobs are expired
+after 7 days or beyond 1,000 by default).
 
 ## Non-goals
 
