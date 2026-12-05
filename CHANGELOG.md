@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html): within
 1.x the CLI, the wire protocol (see [docs/protocol.md](docs/protocol.md)) and
 the failure semantics only change in backward-compatible ways.
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-05
 
 **Portable workloads.** Jobs can carry their input files to whichever
 worker runs them and bring output files back, without a shared filesystem.
@@ -121,7 +121,7 @@ No database migration.
   (`--cache-max-bytes`) is 50 GiB, so the old default could never be
   reached on a default worker.
 
-## [1.0.1] - Unreleased
+## [1.0.1] - not released separately (included in 1.1.0)
 
 Fixes for the confirmed findings of the review of 1.0.0. Protocol version
 stays 2 and every protocol change is an optional field, so 1.0.0 and 1.0.1
