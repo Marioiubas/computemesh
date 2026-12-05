@@ -207,8 +207,13 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
 fn shell(command: &str) -> Command {
     #[cfg(windows)]
     {
+        // Pass the command to cmd verbatim. Rust's default argument quoting
+        // targets the MSVC runtime (`\"`), which cmd.exe does not understand,
+        // so commands containing double quotes were mangled. With `/S /C
+        // "<command>"` cmd strips exactly the outer pair of quotes and runs
+        // the rest as written. `/D` skips AutoRun registry hooks.
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(command);
+        c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{command}\""));
         c
     }
     #[cfg(not(windows))]
@@ -550,6 +555,22 @@ mod tests {
         assert_eq!(r.exit_code, Some(3));
         assert_eq!(r.stdout_tail.trim(), "hi 7");
         assert_eq!(r.stderr_tail.trim(), "oops");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_double_quotes_reach_cmd_intact() {
+        // Regression: default MSVC-style escaping turned `"` into `\"`, which
+        // cmd.exe passes through literally.
+        let r = run_task(
+            task(r#"echo "a b" & if "x y"=="x y" (echo same)"#, None),
+            "w".into(),
+        )
+        .await;
+        assert_eq!(r.error, None, "{:?}", r.stderr_tail);
+        assert!(r.success, "stderr: {}", r.stderr_tail);
+        let out: Vec<&str> = r.stdout_tail.lines().map(str::trim).collect();
+        assert_eq!(out, ["\"a b\"", "same"]);
     }
 
     #[cfg(windows)]
