@@ -68,8 +68,30 @@ pub struct PutOutcome {
     pub sent: u64,
 }
 
+/// Retries of a data connection the coordinator refused as busy (too many
+/// connections), with exponential backoff from [`BUSY_BACKOFF`]: about 6 s
+/// in total before giving up.
+const BUSY_RETRIES: u32 = 5;
+const BUSY_BACKOFF: Duration = Duration::from_millis(200);
+
 impl DataConn {
+    /// Opens a data connection. A `coordinator busy` refusal is retried up
+    /// to [`BUSY_RETRIES`] times with exponential backoff; any other
+    /// failure is returned at once.
     pub async fn connect(c: &Connector) -> Result<Self> {
+        let mut attempt = 0;
+        loop {
+            match Self::connect_once(c).await {
+                Err(e) if attempt < BUSY_RETRIES && is_busy(&e) => {
+                    tokio::time::sleep(BUSY_BACKOFF * 2u32.pow(attempt)).await;
+                    attempt += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn connect_once(c: &Connector) -> Result<Self> {
         let stream = transport::connect(&c.addr, &c.fingerprint).await?;
         let (rd, wr) = tokio::io::split(stream);
         let mut conn = DataConn {
@@ -86,6 +108,9 @@ impl DataConn {
         match tokio::time::timeout(HELLO_TIMEOUT, read_msg(&mut conn.rd)).await {
             Ok(Ok(Some(Msg::Welcome { .. }))) => Ok(conn),
             Ok(Ok(Some(Msg::Rejected { reason }))) => {
+                if reason.starts_with(crate::hub::BUSY) {
+                    return Err(Busy(reason).into());
+                }
                 bail!("coordinator rejected data connection: {reason}")
             }
             Ok(Ok(Some(Msg::Error { message }))) => Err(ServerError(message).into()),
@@ -257,6 +282,22 @@ impl DataConn {
         }
         Ok(Manifest::from_canonical_json(&bytes)?)
     }
+}
+
+/// The coordinator refused a data connection because too many are open.
+#[derive(Debug)]
+pub struct Busy(pub String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "coordinator rejected data connection: {}", self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
+
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Busy>().is_some()
 }
 
 /// Reads until `buf` is full or EOF; returns the bytes read.
@@ -571,7 +612,22 @@ pub async fn fetch_outputs(
 ) -> Result<FetchReport> {
     let manifest = conn.get_manifest(digest).await?;
     let mut report = FetchReport::default();
+    // Files written by this fetch, by on-disk identity: two manifest paths
+    // the filesystem maps to one file (Unicode NFC/NFD on macOS) must not
+    // silently overwrite each other, even with --force.
+    let mut written = std::collections::HashSet::new();
     for e in manifest.entries() {
+        if root
+            .file_id(&e.path)
+            .is_some_and(|id| written.contains(&id))
+        {
+            bail!(
+                "{}: this filesystem treats the name as the same file as another output \
+                 of the task (Unicode normalisation or case folding); refusing to merge \
+                 them. Fetch to a filesystem that distinguishes them (e.g. Linux ext4)",
+                e.path
+            );
+        }
         let mut out = root.open_file(&e.path, force)?;
         let size = conn.get_begin(e.digest, false, 0).await?;
         if size != e.size {
@@ -590,6 +646,7 @@ pub async fn fetch_outputs(
             bail!("{}: download corrupted (digest mismatch)", e.path);
         }
         out.finish(e.executable)?;
+        written.extend(root.file_id(&e.path));
         report.files += 1;
         report.bytes += size;
     }
@@ -601,12 +658,13 @@ pub struct SafeDir {
     root: PathBuf,
 }
 
-/// A file being written by [`SafeDir::open_file`]; deleted unless
-/// [`PendingFile::finish`] is called.
+/// A file being written by [`SafeDir::open_file`], under a temp name next
+/// to its target; deleted unless [`PendingFile::finish`] is called.
 pub struct PendingFile {
     file: fs::File,
-    tmp: Option<PathBuf>,
+    tmp: PathBuf,
     target: PathBuf,
+    force: bool,
     done: bool,
 }
 
@@ -677,8 +735,37 @@ impl SafeDir {
         if !canon.starts_with(&self.root) {
             bail!("{} resolves outside {}", dir.display(), self.root.display());
         }
-        let target = canon.join(comps[comps.len() - 1]);
-        match fs::symlink_metadata(&target) {
+        let name = comps[comps.len() - 1];
+        let target = canon.join(name);
+        Self::check_target(&target, force)?;
+        // The bytes always go to a temp name next to the target and are
+        // renamed into place only after the caller verified them, so an
+        // interrupted fetch (even a killed process) never leaves an
+        // unverified file under the final name. Temp files a killed fetch
+        // left behind are removed first.
+        remove_stale_parts(&canon, name);
+        let tmp = canon.join(format!(
+            ".{name}{PART_MARK}{}",
+            crate::protocol::generate_token()
+        ));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        Ok(PendingFile {
+            file,
+            tmp,
+            target,
+            force,
+            done: false,
+        })
+    }
+
+    /// Refuses a target that is not a regular file, or that exists without
+    /// `force`.
+    fn check_target(target: &Path, force: bool) -> Result<()> {
+        match fs::symlink_metadata(target) {
             Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
                 bail!(
                     "{} exists and is not a regular file; not replacing it",
@@ -689,39 +776,48 @@ impl SafeDir {
                 "{} already exists (use --force to overwrite)",
                 target.display()
             ),
-            Ok(_) => {
-                // Write next to it, then rename over it (replaces the entry,
-                // never writes through it).
-                let tmp = canon.join(format!(
-                    ".{}.cmesh-part-{}",
-                    comps[comps.len() - 1],
-                    crate::protocol::generate_token()
-                ));
-                let file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)?;
-                Ok(PendingFile {
-                    file,
-                    tmp: Some(tmp),
-                    target,
-                    done: false,
-                })
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                    .with_context(|| format!("creating {}", target.display()))?;
-                Ok(PendingFile {
-                    file,
-                    tmp: None,
-                    target,
-                    done: false,
-                })
-            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Identity of the file `rel` names on disk, if it exists (Unix: device
+    /// and inode). Two manifest paths that the filesystem maps to the same
+    /// file (APFS and HFS+ ignore Unicode normalisation, so `café` in NFC
+    /// and NFD is one file) have the same identity.
+    fn file_id(&self, rel: &RelPath) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let md = fs::symlink_metadata(self.root.join(rel.as_str())).ok()?;
+            Some((md.dev(), md.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            // NTFS does not fold Unicode normalisation, and case collisions
+            // are already rejected in manifests.
+            let _ = rel;
+            None
+        }
+    }
+}
+
+/// Marks a fetch's temp files: `.<name>.cmesh-part-<random>`.
+const PART_MARK: &str = ".cmesh-part-";
+
+/// Removes `.<name>.cmesh-part-*` files in `dir` (left by a killed fetch).
+/// Never follows symlinks (removing a symlink removes only the link).
+fn remove_stale_parts(dir: &Path, name: &str) {
+    let prefix = format!(".{name}{PART_MARK}");
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let stale = e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix));
+        if stale && e.file_type().is_ok_and(|t| !t.is_dir()) {
+            let _ = fs::remove_file(e.path());
         }
     }
 }
@@ -731,7 +827,8 @@ impl PendingFile {
         &mut self.file
     }
 
-    /// Flushes, sets the mode and moves the file into place.
+    /// Flushes, sets the mode and renames the file into place. Call only
+    /// once its content is verified.
     pub fn finish(mut self, executable: bool) -> Result<()> {
         self.file.flush()?;
         #[cfg(unix)]
@@ -743,9 +840,9 @@ impl PendingFile {
         }
         #[cfg(not(unix))]
         let _ = executable;
-        if let Some(tmp) = &self.tmp {
-            fs::rename(tmp, &self.target)?;
-        }
+        // Re-checked: something may have appeared at the target meanwhile.
+        SafeDir::check_target(&self.target, self.force)?;
+        fs::rename(&self.tmp, &self.target)?;
         self.done = true;
         Ok(())
     }
@@ -754,7 +851,7 @@ impl PendingFile {
 impl Drop for PendingFile {
     fn drop(&mut self) {
         if !self.done {
-            let _ = fs::remove_file(self.tmp.as_ref().unwrap_or(&self.target));
+            let _ = fs::remove_file(&self.tmp);
         }
     }
 }

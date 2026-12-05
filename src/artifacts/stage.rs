@@ -224,6 +224,17 @@ fn try_clone(_src: &File, _target: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Most files one task's outputs may have. Shared by the worker's
+/// collection ([`CollectLimits::default`]) and the hub's check of reported
+/// output manifests, so both sides agree.
+pub const MAX_OUTPUT_FILES: usize = 100_000;
+
+/// Default output limit per task (bytes) when a job sets no
+/// `max_output_bytes`. Deliberately smaller than a worker's default cache
+/// (`--cache-max-bytes`, 50 GiB): collected outputs pass through that cache
+/// before they are uploaded.
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 /// Limits for [`collect`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectLimits {
@@ -238,8 +249,8 @@ pub struct CollectLimits {
 impl Default for CollectLimits {
     fn default() -> Self {
         CollectLimits {
-            max_files: 100_000,
-            max_total_bytes: 64 * 1024 * 1024 * 1024,
+            max_files: MAX_OUTPUT_FILES,
+            max_total_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_file_bytes: 16 * 1024 * 1024 * 1024,
         }
     }

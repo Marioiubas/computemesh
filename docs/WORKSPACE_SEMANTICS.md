@@ -54,13 +54,20 @@ earlier attempt wrote is visible to the next one.
    `[a-z]`, `[!…]` within one path component and `**` for any number of
    components (`renders/*.png`, `out/**/*.json`). Symlinks are never
    followed or collected (a matching symlink is an error); limits are
-   `--max-output-bytes` (default 64 GiB per task), 16 GiB per file and
-   100,000 files. A file that grows past a limit while being read fails
-   the collection.
+   `--max-output-bytes` (default 16 GiB per task), 16 GiB per file and
+   100,000 files (the hub rejects reported outputs over the same limits).
+   A file that grows past a limit while being read fails the collection.
+   Outputs are collected into the worker's cache before upload, so
+   `--cache-max-bytes` (default 50 GiB) must hold the outputs of the
+   tasks running at once plus their inputs; the default output limit is
+   chosen below the default cache size.
 6. **Upload.** The worker asks the hub which blobs it lacks, uploads those
    and then the manifest, all as candidates of lease `L`, and reports the
-   manifest digest in its result. Outputs identical to anything the hub
-   already has are not sent.
+   manifest digest in its result. Outputs identical to the task's own
+   inputs or to what the lease already uploaded are not sent again;
+   anything else is sent in full even if the hub already has it (a worker
+   is not told what other jobs stored; the hub deduplicates after
+   verifying). A failed upload is retried once on a new connection.
 7. **Clean up.** Once the result has been handed to the connection
    writer, the workspace is deleted (`--keep-workspaces` keeps it for
    debugging), the lease's pins in the local cache are released, and the

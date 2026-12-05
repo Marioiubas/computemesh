@@ -97,13 +97,22 @@ to the coordinator (same pinned certificate), described in
 | | Admin token | Worker token |
 |---|---|---|
 | Open a data connection | yes | only naming a worker id **and** the session secret the coordinator sent that worker's control connection, plus a lease currently `Running` on that worker |
-| Upload | any blob or manifest, within the store quota (`--artifacts-max-bytes`) and blob limit | only for a task that collects outputs, within its output limit (+64 MiB for the manifest); everything is pinned `candidate:<lease>` and is not downloadable by anyone |
+| Ask which blobs the hub has (`missing`) | yes, for any digest (deduplication) | only for a task that collects outputs; **only its own inputs and the lease's own candidates are ever reported present**, everything else is reported missing, and nothing else is pinned |
+| Upload | any blob or manifest, within the store quota (`--artifacts-max-bytes`) and blob limit | only for a task that collects outputs; the declared sizes of distinct blobs may total its output limit plus an allowance for the manifest (about 122 MiB); a blob the hub already has but the worker may not know about must still be **sent in full** and is verified before being deduplicated; everything is pinned `candidate:<lease>` and is not downloadable by anyone |
 | Download | any blob referenced by a job (its inputs or published outputs, i.e. pinned `job:<id>`); not stray uploads | only the task's input manifest and the blobs it lists |
 | Publish outputs | n/a | only through an accepted `task_done` for its own lease, after the coordinator verified the manifest and blobs |
 
 * The lease is re-checked on **every** request, so a data connection can
   do nothing once its task's result is in, its worker is evicted or
-  disconnected, or the job is cancelled.
+  disconnected, or the job is cancelled. An upload already streaming when
+  the lease ends may finish, but the hub re-checks the lease right after
+  pinning it and unpins it again, so it is collectable like any stray
+  blob; partial uploads of an ended lease are aborted and their quota
+  reservation released.
+* `missing` and `put` are not an existence oracle for workers: a worker
+  cannot learn whether the hub holds some other job's input or output
+  (for example by hashing guessed file contents) without uploading those
+  exact bytes, and cannot pin other blobs to keep them from GC.
 * The session secret matters because all workers share one token and
   worker ids and leases are sequential: without it, any worker could name
   another worker's lease. A worker therefore cannot download another job's
@@ -111,8 +120,11 @@ to the coordinator (same pinned certificate), described in
   result) release another worker's candidates.
 * Unauthenticated peers get nothing: `HelloData` goes through the same
   pre-authentication limits as every hello (per-IP and global caps, 5 s,
-  64 KiB). Authenticated data connections are capped at 64 at once, with
-  60 s idle and read deadlines and the 30 s write deadline.
+  64 KiB). Authenticated data connections are capped: at most 4 per lease
+  and 16 per worker, 64 for all workers together, and a separate pool of
+  8 for admins, so neither one lease nor all workers together can lock
+  `cmesh submit --input` and `cmesh fetch` out. Deadlines: 60 s idle and
+  read, 30 s write.
 * Every blob is verified against its SHA-256 by whoever stores it (hub,
   worker cache, `cmesh fetch`), so a corrupted or forged blob is never
   stored under another blob's name, and a worker runs exactly the bytes
@@ -120,8 +132,11 @@ to the coordinator (same pinned certificate), described in
 * Paths can't escape: manifests reject `..`, absolute paths and other
   unportable names; `--collect` patterns are validated at submit; staging
   only creates entries in a fresh empty workspace without following
-  symlinks; `cmesh fetch` refuses symlinks under its output directory and
-  never overwrites without `--force`.
+  symlinks; `cmesh fetch` refuses symlinks under its output directory,
+  never overwrites without `--force`, writes each file under a temporary
+  name renamed into place only after its digest is verified, and refuses
+  (even with `--force`) to write two manifest entries into one file when
+  the filesystem treats their names as equal (Unicode NFC/NFD on macOS).
 
 What a worker **can** still do: **fabricate outputs for leases it holds.**
 A worker that holds a lease can upload any bytes as that task's outputs and

@@ -45,7 +45,8 @@ open) and is the only home of **pins**.
 | Operation | Behaviour |
 |---|---|
 | `put_reader` / `put_stream` / `put_file` | Stream into `tmp/` with one 64 KiB buffer while hashing; enforce the size limit *while* streaming; fsync; verify against the expected digest if one was given; chmod 0444; `rename` into `blobs/`; fsync the directory; insert the index row. If the blob already exists the temp file is deleted (deduplication). |
-| `begin_upload` / `write_at` / `upload_offset` / `finish_upload` / `abort_upload` | Resumable upload of a blob of declared size and digest, for the transfer protocol. One upload per digest: `begin_upload` on a digest already being uploaded returns the same id, and `upload_offset` says where to resume. |
+| `begin_upload` / `write_at` / `upload_offset` / `finish_upload` / `abort_upload` | Resumable upload of a blob of declared size and digest, for a single sender (a worker downloading into its cache): `begin_upload` on a digest already being uploaded returns the same id, and `upload_offset` says where to resume. |
+| `claim_upload` / `release_upload` / `abort_unclaimed_uploads_of` | Resumable uploads for **independent concurrent senders** (the hub): each `claim_upload(digest, size, holder)` gets its own temp file and offset, so two senders of the same digest never interfere; the first to finish publishes and the others deduplicate after full verification. A released (unclaimed) upload is resumed by the next `claim_upload` of the same holder, digest and size; `abort_unclaimed_uploads_of(holder)` drops a holder's leftovers (the hub calls it when a lease ends). |
 | `open` / `open_from` | Reader that re-hashes as it reads and fails at EOF if the bytes no longer match (`open_from(offset)` serves resumed downloads and cannot verify; the receiver does). |
 | `verify` | Re-hash from disk; on mismatch move the file to `quarantine/` and drop it from the index (pins are kept so a re-fetched copy is protected again). |
 | `pin` / `pin_manifest` / `unpin` / `unpin_one` | Persistent `(owner, digest)` references, owners such as `job:42` or `lease:1001`. A digest may be pinned before it arrives. |
@@ -62,7 +63,7 @@ re-verify, and `verify` quarantines.
 **Size limits and quota.** `max_blob_bytes` caps a single blob (checked
 while streaming, so a lying or endless sender is cut off at the limit).
 `max_total_bytes` caps published blobs *plus the declared sizes of
-in-progress resumable uploads* (reserved at `begin_upload`). When an ingest
+in-progress resumable uploads* (reserved when an upload starts). When an ingest
 would exceed the quota the store first evicts unpinned blobs (LRU, idle for
 at least `eviction_min_idle`) and fails with `QuotaExceeded` only if that is
 not enough. Temp files of one-shot `put_*` calls are bounded by
@@ -104,7 +105,11 @@ survives power loss.
   `finish_upload(.., Some(owner))` and `collect(.., Some(owner))` pin in the
   same critical section that publishes, closing that window entirely.
 * Each resumable upload has its own lock, so different uploads proceed in
-  parallel; writes to one upload are serialised.
+  parallel; writes to one upload are serialised. One upload must have one
+  sender at a time: the hub gives each connection its own upload
+  (`claim_upload`), even for the same digest, and several uploads of one
+  digest may be in progress (each reserving its size). GC never deletes a
+  blob while any upload of its digest is in progress.
 * The store is `Clone + Send + Sync`. Its API is synchronous (call it via
   `spawn_blocking` from async code) except `put_stream`, which reads an
   `AsyncRead` and does its file writes on tokio's blocking pool.
@@ -144,9 +149,16 @@ case-insensitively (`A.txt` / `a.txt`), a path used as both file and
 directory (`a` and `a/b`), and directories spelled with different case
 (`Dir/x` and `dir/y`). These rules make a manifest built on Linux stage
 identically on macOS and Windows. Case folding is Unicode lowercase, an
-approximation of what APFS and NTFS do; Unicode normalisation (NFC vs NFD)
-is not folded. Where the approximation misses a collision, staging still
-fails loudly (it never overwrites), rather than merging two files.
+approximation of what APFS and NTFS do; **Unicode normalisation (NFC vs
+NFD) is not folded** (that needs the Unicode normalisation tables, a
+dependency 1.1 does not take): `café` spelled with a precomposed `é` and
+with `e` + combining accent are two valid, distinct entries, which Linux
+and NTFS keep apart but APFS and HFS+ map to one file. Where the
+approximation misses a collision, nothing is merged silently: staging
+fails loudly (it never overwrites), and `cmesh fetch` refuses, even with
+`--force`, to write a second entry into a file it already wrote in the
+same fetch (it compares the files' on-disk identity), telling you to
+fetch to a filesystem that keeps the names apart.
 
 Symlinks are never followed: in `ManifestBuilder` input any symlink,
 FIFO, socket or device is an error; in `collect` a *matching* one is an
