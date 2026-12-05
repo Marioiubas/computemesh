@@ -1,23 +1,31 @@
-//! The coordinator: accepts workers and clients, owns the [`Scheduler`], and
-//! pushes assignments to workers over their connections.
+//! The coordinator: accepts workers and clients over TLS, owns the
+//! [`Scheduler`], persists every state transition and pushes assignments to
+//! workers.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use tokio::net::tcp::OwnedReadHalf;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
+use crate::persist::{self, Ack, FinishMarks, Persister};
 use crate::protocol::{
-    read_msg, read_msg_max, token_eq, write_msg, Msg, NodeInfo, WorkerId, WorkerView,
-    MAX_HELLO_FRAME, PROTOCOL_VERSION,
+    generate_token, read_msg, read_msg_max, send_msg, token_eq, Msg, NodeInfo, WorkerId,
+    WorkerView, MAX_HELLO_FRAME, PROTOCOL_VERSION,
 };
+use crate::scheduler::{Completion, Scheduler};
+use crate::storage::{Op, OpenOptions, Storage};
+use crate::transport::{self, ServerIdentity, ServerStream, TlsAcceptor};
+use crate::util::AbortOnDrop;
 
 /// Connections allowed to sit in the unauthenticated handshake at once.
 const MAX_PENDING_HANDSHAKES: usize = 64;
@@ -25,23 +33,95 @@ const MAX_PENDING_HANDSHAKES: usize = 64;
 /// report always fits in one frame.
 const REPORT_LIMIT: usize = 10_000;
 const REPORT_LIMIT_WITH_OUTPUT: usize = 500;
-use crate::scheduler::Scheduler;
-use crate::util::AbortOnDrop;
+/// How often finished jobs are garbage-collected.
+const GC_INTERVAL: Duration = Duration::from_secs(10);
+
+pub const STATE_DB: &str = "state.db";
+pub const CREDENTIALS_FILE: &str = "credentials.json";
 
 #[derive(Debug, Clone)]
 pub struct CoordinatorConfig {
-    pub token: String,
+    /// Holds the TLS identity, credentials and the SQLite database.
+    pub state_dir: PathBuf,
     /// A worker silent for this long is considered dead and its tasks requeued.
     pub heartbeat_timeout: Duration,
+    /// Generate new credentials, invalidating every existing worker and
+    /// admin token (the way to revoke a leaked token).
+    pub rotate_credentials: bool,
+    /// Finished jobs kept in memory and on disk, newest first.
+    pub max_finished_jobs: usize,
+    /// Finished jobs older than this are deleted.
+    pub finished_job_ttl: Duration,
+    /// fsync every commit (`synchronous=FULL`): survive power loss, not just
+    /// process crashes, at the cost of slower commits.
+    pub durable_fsync: bool,
 }
 
 impl CoordinatorConfig {
-    pub fn new(token: impl Into<String>) -> Self {
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
-            token: token.into(),
+            state_dir: state_dir.into(),
             heartbeat_timeout: Duration::from_secs(15),
+            rotate_credentials: false,
+            max_finished_jobs: 1000,
+            finished_job_ttl: Duration::from_secs(7 * 24 * 3600),
+            durable_fsync: false,
         }
     }
+}
+
+/// Two separate secrets: a leaked worker token lets someone *join* the mesh
+/// (and receive commands), but not submit commands to every machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Credentials {
+    pub worker_token: String,
+    pub admin_token: String,
+}
+
+impl Credentials {
+    fn generate() -> Self {
+        Self {
+            worker_token: format!("w_{}", generate_token()),
+            admin_token: format!("a_{}", generate_token()),
+        }
+    }
+
+    fn load_or_create(dir: &Path, rotate: bool) -> Result<Self> {
+        let path = dir.join(CREDENTIALS_FILE);
+        if !rotate && path.exists() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let c: Credentials = serde_json::from_str(&text)
+                .with_context(|| format!("corrupt credentials file {}", path.display()))?;
+            if c.worker_token.len() < 16 || c.admin_token.len() < 16 {
+                bail!("credentials in {} are too short", path.display());
+            }
+            return Ok(c);
+        }
+        let c = Self::generate();
+        write_private(&path, serde_json::to_string_pretty(&c)?.as_bytes())?;
+        Ok(c)
+    }
+}
+
+/// Writes a file readable only by its owner (atomic replace).
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 struct Conn {
@@ -55,18 +135,17 @@ struct Conn {
 struct State {
     sched: Scheduler,
     conns: HashMap<WorkerId, Conn>,
+    finished: FinishMarks,
 }
 
 struct Shared {
     cfg: CoordinatorConfig,
+    creds: Credentials,
     state: Mutex<State>,
+    persister: Persister,
+    acceptor: TlsAcceptor,
     handshakes: Arc<Semaphore>,
     next_id: AtomicU64,
-}
-
-pub struct Coordinator {
-    listener: TcpListener,
-    shared: Arc<Shared>,
 }
 
 impl Shared {
@@ -78,19 +157,51 @@ impl Shared {
     }
 }
 
+pub struct Coordinator {
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    fingerprint: String,
+    epoch: u64,
+}
+
 impl Coordinator {
+    /// Loads (or creates) the identity, credentials and database in
+    /// `cfg.state_dir`, restores unfinished work and binds the listener.
     pub async fn bind(addr: impl ToSocketAddrs, cfg: CoordinatorConfig) -> Result<Self> {
+        create_private_dir(&cfg.state_dir)?;
+        let identity = ServerIdentity::load_or_create(&cfg.state_dir)?;
+        let creds = Credentials::load_or_create(&cfg.state_dir, cfg.rotate_credentials)?;
+
+        let mut storage = Storage::open_with(
+            &cfg.state_dir.join(STATE_DB),
+            OpenOptions {
+                durable_fsync: cfg.durable_fsync,
+            },
+        )?;
+        let epoch = storage.bump_epoch()?;
+        let (sched, finished) = persist::restore(&storage, epoch)?;
+        let restored = sched.jobs().count();
+        let unfinished = sched.jobs().filter(|j| !j.is_finished()).count();
+        let persister = Persister::spawn(storage)?;
+        info!(epoch, restored, unfinished, "state loaded");
+
         let listener = TcpListener::bind(addr).await?;
         Ok(Self {
             listener,
+            fingerprint: identity.fingerprint().to_string(),
+            epoch,
             shared: Arc::new(Shared {
-                cfg,
+                creds,
+                acceptor: identity.acceptor(),
                 state: Mutex::new(State {
-                    sched: Scheduler::new(),
+                    sched,
                     conns: HashMap::new(),
+                    finished,
                 }),
-                next_id: AtomicU64::new(1),
+                persister,
                 handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+                next_id: AtomicU64::new(1),
+                cfg,
             }),
         })
     }
@@ -101,12 +212,31 @@ impl Coordinator {
             .expect("bound listener has an address")
     }
 
+    /// `sha256:…` fingerprint workers and clients must pin.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn credentials(&self) -> &Credentials {
+        &self.shared.creds
+    }
+
+    /// Restart counter of this state directory (1 on first start).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Serves until the returned future is dropped. Every connection task is
     /// owned by this future, so dropping it disconnects all workers and
     /// clients (they will reconnect to the next coordinator).
     pub async fn run(self) -> Result<()> {
         let mut tasks = JoinSet::new();
-        tasks.spawn(reaper(self.shared.clone()));
+        tasks.spawn(housekeeping(self.shared.clone()));
+        {
+            // Restored work can run as soon as workers reconnect.
+            let mut st = self.shared.lock();
+            dispatch(&mut st);
+        }
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => {
@@ -133,18 +263,45 @@ impl Coordinator {
     }
 }
 
-/// Periodically disconnects workers that stopped heartbeating. The worker's
-/// own connection task does the cleanup, so there is one removal path.
-async fn reaper(shared: Arc<Shared>) {
+fn create_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Evicts workers that stopped heartbeating and garbage-collects old jobs.
+/// Eviction only signals the worker's connection task, which does the
+/// cleanup, so there is one removal path.
+async fn housekeeping(shared: Arc<Shared>) {
     let timeout = shared.cfg.heartbeat_timeout;
     let mut tick = tokio::time::interval((timeout / 4).max(Duration::from_millis(50)));
+    let mut last_gc = Instant::now();
     loop {
         tick.tick().await;
-        let st = shared.lock();
+        let mut st = shared.lock();
         for (id, c) in &st.conns {
             if c.last_seen.elapsed() > timeout {
                 warn!(worker = id, "heartbeat timeout, dropping worker");
                 c.kill.notify_one();
+            }
+        }
+        if last_gc.elapsed() >= GC_INTERVAL {
+            last_gc = Instant::now();
+            let removed = st
+                .sched
+                .gc(shared.cfg.max_finished_jobs, shared.cfg.finished_job_ttl);
+            if !removed.is_empty() {
+                info!(jobs = removed.len(), "expired finished jobs");
+                let mut ops = Vec::with_capacity(removed.len());
+                for id in removed {
+                    st.finished.forget(id);
+                    ops.push(Op::DeleteJob { id });
+                }
+                shared.persister.send(ops);
             }
         }
     }
@@ -154,42 +311,39 @@ async fn reaper(shared: Arc<Shared>) {
 /// its connection task is told to shut down; that task's cleanup requeues the
 /// work, so removal still happens in exactly one place.
 fn dispatch(st: &mut State) {
-    {
-        let assignments = st.sched.schedule();
-        for a in assignments {
-            let ok = st
-                .conns
-                .get(&a.worker)
-                .map(|c| {
-                    c.tx.send(Msg::Assign {
-                        task: a.task.clone(),
-                    })
-                    .is_ok()
-                })
-                .unwrap_or(false);
-            if ok {
-                debug!(
-                    worker = a.worker,
-                    job = a.task.job,
-                    index = a.task.index,
-                    "assigned"
-                );
-            } else if let Some(c) = st.conns.get(&a.worker) {
-                c.kill.notify_one();
-            }
+    for a in st.sched.schedule() {
+        let Some(c) = st.conns.get(&a.worker) else {
+            continue;
+        };
+        debug!(
+            worker = a.worker,
+            job = a.task.job,
+            index = a.task.index,
+            lease = a.task.lease,
+            "assigned"
+        );
+        if c.tx.send(Msg::Assign { task: a.task }).is_err() {
+            c.kill.notify_one();
         }
     }
 }
 
-async fn handle_conn(shared: Arc<Shared>, stream: TcpStream, addr: SocketAddr) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let (mut rd, mut wr) = stream.into_split();
+enum Role {
+    Worker(NodeInfo),
+    Admin,
+}
 
-    // Bound the cost of unauthenticated peers: few at a time, small frames.
+async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> Result<()> {
+    tcp.set_nodelay(true)?;
+
+    // Bound the cost of unauthenticated peers: few at a time, a TLS
+    // handshake timeout, then one small hello frame.
     let Ok(permit) = shared.handshakes.clone().try_acquire_owned() else {
         debug!(%addr, "too many pending handshakes, dropping connection");
         return Ok(());
     };
+    let tls = transport::accept(&shared.acceptor, tcp).await?;
+    let (mut rd, mut wr) = tokio::io::split(tls);
     let hello = tokio::time::timeout(
         Duration::from_secs(10),
         read_msg_max(&mut rd, MAX_HELLO_FRAME),
@@ -201,18 +355,32 @@ async fn handle_conn(shared: Arc<Shared>, stream: TcpStream, addr: SocketAddr) -
         _ => return Ok(()),
     };
 
-    let (version, token) = match &hello {
-        Msg::HelloWorker { version, token, .. } | Msg::HelloClient { version, token } => {
-            (*version, token.as_str())
+    let reject = |reason: &str| Msg::Rejected {
+        reason: reason.into(),
+    };
+    let (version, role) = match hello {
+        Msg::HelloWorker {
+            version,
+            token,
+            info,
+        } => {
+            if !token_eq(&token, &shared.creds.worker_token) {
+                warn!(%addr, "rejected worker with bad token");
+                send_msg(&mut wr, &reject("invalid token")).await?;
+                return Ok(());
+            }
+            (version, Role::Worker(info))
+        }
+        Msg::HelloClient { version, token } => {
+            if !token_eq(&token, &shared.creds.admin_token) {
+                warn!(%addr, "rejected client with bad token");
+                send_msg(&mut wr, &reject("invalid token")).await?;
+                return Ok(());
+            }
+            (version, Role::Admin)
         }
         _ => {
-            write_msg(
-                &mut wr,
-                &Msg::Rejected {
-                    reason: "expected hello".into(),
-                },
-            )
-            .await?;
+            send_msg(&mut wr, &reject("expected hello")).await?;
             return Ok(());
         }
     };
@@ -220,39 +388,40 @@ async fn handle_conn(shared: Arc<Shared>, stream: TcpStream, addr: SocketAddr) -
         let reason = format!(
             "protocol version {version} unsupported (coordinator speaks {PROTOCOL_VERSION})"
         );
-        write_msg(&mut wr, &Msg::Rejected { reason }).await?;
-        return Ok(());
-    }
-    if !token_eq(token, &shared.cfg.token) {
-        warn!(%addr, "rejected connection with bad token");
-        write_msg(
-            &mut wr,
-            &Msg::Rejected {
-                reason: "invalid token".into(),
-            },
-        )
-        .await?;
+        send_msg(&mut wr, &Msg::Rejected { reason }).await?;
         return Ok(());
     }
 
-    match hello {
-        Msg::HelloWorker { info, .. } => serve_worker(shared, rd, wr, addr, info).await,
-        Msg::HelloClient { .. } => {
-            write_msg(&mut wr, &Msg::Welcome { id: 0 }).await?;
+    match role {
+        Role::Worker(info) => serve_worker(shared, rd, wr, addr, info).await,
+        Role::Admin => {
+            send_msg(&mut wr, &Msg::Welcome { id: 0 }).await?;
             while let Some(req) = read_msg(&mut rd).await? {
-                let resp = handle_client(&shared, req);
-                write_msg(&mut wr, &resp).await?;
+                let (resp, ack) = handle_client(&shared, req);
+                let resp = match ack {
+                    None => resp,
+                    // Only acknowledge once the change is durable.
+                    Some(ack) => match ack.await {
+                        Ok(Ok(())) => resp,
+                        Ok(Err(e)) => Msg::Error {
+                            message: format!("accepted but not persisted: {e}"),
+                        },
+                        Err(_) => Msg::Error {
+                            message: "accepted but not persisted: storage stopped".into(),
+                        },
+                    },
+                };
+                send_msg(&mut wr, &resp).await?;
             }
             Ok(())
         }
-        _ => unreachable!(),
     }
 }
 
 async fn serve_worker(
     shared: Arc<Shared>,
-    mut rd: OwnedReadHalf,
-    mut wr: tokio::net::tcp::OwnedWriteHalf,
+    mut rd: ReadHalf<ServerStream>,
+    mut wr: WriteHalf<ServerStream>,
     addr: SocketAddr,
     mut info: NodeInfo,
 ) -> Result<()> {
@@ -261,11 +430,13 @@ async fn serve_worker(
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let kill = Arc::new(Notify::new());
 
-    write_msg(&mut wr, &Msg::Welcome { id }).await?;
+    send_msg(&mut wr, &Msg::Welcome { id }).await?;
     // The writer also pings the worker, so a worker on a half-open
     // connection notices it was dropped and stops running orphaned tasks.
+    // A worker that stops reading trips the write deadline and is dropped.
     let ping_every =
         (shared.cfg.heartbeat_timeout / 3).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let writer_kill = kill.clone();
     let _writer = AbortOnDrop(tokio::spawn(async move {
         let mut ping = tokio::time::interval(ping_every);
         loop {
@@ -273,7 +444,8 @@ async fn serve_worker(
                 m = rx.recv() => match m { Some(m) => m, None => break },
                 _ = ping.tick() => Msg::Heartbeat { running: 0 },
             };
-            if write_msg(&mut wr, &msg).await.is_err() {
+            if send_msg(&mut wr, &msg).await.is_err() {
+                writer_kill.notify_one();
                 break;
             }
         }
@@ -328,22 +500,30 @@ async fn serve_worker(
         match msg {
             Msg::Heartbeat { .. } => {}
             Msg::TaskDone { result } => {
-                let (job, index, ok) = (result.job, result.index, result.success);
-                if st.sched.complete(id, result).is_accepted() {
-                    debug!(worker = id, job, index, ok, "task finished");
-                    if let Some(j) = st.sched.job(job) {
+                let (job, slot, index, ok) =
+                    (result.job, result.slot, result.index, result.success);
+                let outcome = st.sched.complete(id, result);
+                debug!(worker = id, job, index, ok, ?outcome, "result");
+                if !matches!(outcome, Completion::Stale) {
+                    let mut ops = Vec::new();
+                    let State {
+                        sched, finished, ..
+                    } = &mut *st;
+                    if let Some(j) = sched.job(job) {
+                        ops.push(persist::task_op(j, slot));
                         if j.is_finished() {
                             let v = j.view();
                             info!(
                                 job,
                                 succeeded = v.succeeded,
                                 failed = v.failed,
+                                cancelled = v.cancelled,
                                 "job finished"
                             );
                         }
+                        finished.check(j, &mut ops);
                     }
-                } else {
-                    debug!(worker = id, job, index, "ignored stale result");
+                    shared.persister.send(ops);
                 }
                 dispatch(&mut st);
             }
@@ -353,13 +533,33 @@ async fn serve_worker(
 
     let mut st = shared.lock();
     st.conns.remove(&id);
+    // Remember what the worker held so the requeue (or loss-limit failure)
+    // of those tasks is persisted too.
+    let held: Vec<_> = st
+        .sched
+        .worker(id)
+        .map(|w| w.inflight.keys().copied().collect())
+        .unwrap_or_default();
     let requeued = st.sched.remove_worker(id);
+    let mut ops = Vec::new();
+    {
+        let State {
+            sched, finished, ..
+        } = &mut *st;
+        for (job, slot) in held {
+            if let Some(j) = sched.job(job) {
+                ops.push(persist::task_op(j, slot));
+                finished.check(j, &mut ops);
+            }
+        }
+    }
+    shared.persister.send(ops);
     info!(worker = id, requeued, "worker left");
     dispatch(&mut st);
     Ok(())
 }
 
-fn handle_client(shared: &Shared, req: Msg) -> Msg {
+fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
     let mut st = shared.lock();
     match req {
         Msg::Submit { job } => {
@@ -367,10 +567,23 @@ fn handle_client(shared: &Shared, req: Msg) -> Msg {
             match st.sched.submit(job) {
                 Ok((id, tasks)) => {
                     info!(job = id, %name, tasks, "job submitted");
+                    let j = st.sched.job(id).expect("just submitted");
+                    let mut ops = match Op::insert_job_spec(id, &j.spec, j.created_unix_ms) {
+                        Ok(op) => vec![op],
+                        Err(e) => {
+                            error!("cannot encode job spec: {e:#}");
+                            Vec::new()
+                        }
+                    };
+                    ops.push(Op::SetMeta {
+                        key: "next_job".into(),
+                        value: st.sched.next_job_id().to_string(),
+                    });
+                    let ack = shared.persister.send_acked(ops);
                     dispatch(&mut st);
-                    Msg::Submitted { id, tasks }
+                    (Msg::Submitted { id, tasks }, Some(ack))
                 }
-                Err(message) => Msg::Error { message },
+                Err(message) => (Msg::Error { message }, None),
             }
         }
         Msg::Status => {
@@ -384,6 +597,7 @@ fn handle_client(shared: &Shared, req: Msg) -> Msg {
                         info: w.info.clone(),
                         addr: c.map(|c| c.addr.to_string()).unwrap_or_default(),
                         busy_slots: w.busy_slots,
+                        reserved_mem_mb: w.reserved_mem_mb,
                         running: w.inflight.len(),
                         completed: w.completed,
                         failed: w.failed,
@@ -393,7 +607,7 @@ fn handle_client(shared: &Shared, req: Msg) -> Msg {
                 .collect();
             workers.sort_by_key(|w| w.id);
             let jobs = st.sched.jobs().map(|j| j.view()).collect();
-            Msg::StatusReport { workers, jobs }
+            (Msg::StatusReport { workers, jobs }, None)
         }
         Msg::JobQuery {
             id,
@@ -412,7 +626,7 @@ fn handle_client(shared: &Shared, req: Msg) -> Msg {
             } else {
                 0
             };
-            match st.sched.task_views(id, failed_only, output, limit) {
+            let resp = match st.sched.task_views(id, failed_only, output, limit) {
                 Some((job, tasks, truncated)) => Msg::JobReport {
                     job,
                     tasks,
@@ -421,24 +635,39 @@ fn handle_client(shared: &Shared, req: Msg) -> Msg {
                 None => Msg::Error {
                     message: format!("no job {id}"),
                 },
-            }
+            };
+            (resp, None)
         }
-        Msg::CancelJob { id } => {
-            // TODO(integration): send each abort to its worker as Msg::Abort.
-            // Until then the processes run to completion; their resources are
-            // released when their results arrive.
-            match st.sched.cancel(id) {
-                Some(aborts) => {
-                    info!(job = id, running = aborts.len(), "job cancelled");
-                    Msg::Ok
+        Msg::CancelJob { id } => match st.sched.cancel(id) {
+            Some(aborts) => {
+                info!(job = id, running = aborts.len(), "job cancelled");
+                for (worker, abort) in aborts {
+                    if let Some(c) = st.conns.get(&worker) {
+                        let _ = c.tx.send(abort.into());
+                    }
                 }
-                None => Msg::Error {
+                let mut ops = vec![Op::MarkCancelled { id }];
+                let State {
+                    sched, finished, ..
+                } = &mut *st;
+                if let Some(j) = sched.job(id) {
+                    finished.check(j, &mut ops);
+                }
+                let ack = shared.persister.send_acked(ops);
+                (Msg::Ok, Some(ack))
+            }
+            None => (
+                Msg::Error {
                     message: format!("no job {id}"),
                 },
-            }
-        }
-        other => Msg::Error {
-            message: format!("unsupported request: {other:?}"),
+                None,
+            ),
         },
+        other => (
+            Msg::Error {
+                message: format!("unsupported request: {other:?}"),
+            },
+            None,
+        ),
     }
 }

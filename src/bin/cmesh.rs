@@ -1,10 +1,12 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use computemesh::client::Client;
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
-use computemesh::protocol::{generate_token, JobSpec, JobView};
+use computemesh::protocol::{JobSpec, JobView};
+use computemesh::transport::parse_fingerprint;
 use computemesh::worker::{self, WorkerConfig};
 
 #[derive(Parser)]
@@ -29,9 +31,21 @@ struct Conn {
         default_value = "127.0.0.1:7878"
     )]
     coordinator: String,
-    /// Shared secret printed by `cmesh coordinator`.
-    #[arg(short, long, env = "CMESH_TOKEN", hide_env_values = true)]
+    /// Coordinator certificate fingerprint (`sha256:…`) printed by
+    /// `cmesh coordinator`. The connection is refused if it doesn't match.
+    #[arg(short, long, env = "CMESH_FINGERPRINT")]
+    fingerprint: String,
+    /// Admin token printed by `cmesh coordinator`.
+    #[arg(short, long, env = "CMESH_ADMIN_TOKEN", hide_env_values = true)]
     token: String,
+}
+
+fn default_state_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".computemesh")
 }
 
 #[derive(Subcommand)]
@@ -40,17 +54,45 @@ enum Cmd {
     Coordinator {
         #[arg(short, long, default_value = "0.0.0.0:7878")]
         listen: String,
-        /// Shared secret; generated and printed if omitted.
-        #[arg(short, long, env = "CMESH_TOKEN", hide_env_values = true)]
-        token: Option<String>,
+        /// Where the TLS identity, credentials and job database live
+        /// (default: ~/.computemesh).
+        #[arg(long, env = "CMESH_STATE_DIR")]
+        state_dir: Option<PathBuf>,
         /// Seconds without a heartbeat before a worker is declared dead.
         #[arg(long, default_value_t = 15)]
         heartbeat_timeout: u64,
+        /// Replace both tokens, locking out every existing worker and client.
+        #[arg(long)]
+        rotate_credentials: bool,
+        /// Finished jobs to keep (older ones are deleted).
+        #[arg(long, default_value_t = 1000)]
+        max_finished_jobs: usize,
+        /// Delete finished jobs after this many hours.
+        #[arg(long, default_value_t = 168)]
+        finished_ttl_hours: u64,
+        /// fsync every commit so acknowledged jobs survive power loss.
+        #[arg(long)]
+        durable_fsync: bool,
     },
     /// Join this machine to a mesh as a worker.
     Worker {
-        #[command(flatten)]
-        conn: Conn,
+        /// Coordinator address.
+        #[arg(
+            short,
+            long,
+            env = "CMESH_COORDINATOR",
+            default_value = "127.0.0.1:7878"
+        )]
+        coordinator: String,
+        /// Coordinator certificate fingerprint printed by `cmesh coordinator`.
+        #[arg(short, long, env = "CMESH_FINGERPRINT")]
+        fingerprint: String,
+        /// Worker token printed by `cmesh coordinator`.
+        #[arg(short, long, env = "CMESH_WORKER_TOKEN", hide_env_values = true)]
+        token: String,
+        /// Memory (MiB) to offer to the mesh (default: all physical memory).
+        #[arg(long)]
+        memory: Option<u64>,
         /// Concurrent task slots (default: logical CPU count).
         #[arg(short, long)]
         slots: Option<u32>,
@@ -75,7 +117,11 @@ enum Cmd {
         /// Slots each task occupies.
         #[arg(long, default_value_t = 1)]
         cpus: u32,
-        /// Minimum worker memory in MiB.
+        /// Memory (MiB) reserved per running task; a machine only runs as
+        /// many tasks as its memory allows. Bookkeeping, not an OS limit.
+        #[arg(long, default_value_t = 0)]
+        mem: u64,
+        /// Only use machines with at least this much total memory (MiB).
         #[arg(long, default_value_t = 0)]
         min_mem: u64,
         /// Only run on workers that have this tag (repeatable).
@@ -156,28 +202,41 @@ async fn run(cli: Cli) -> Result<i32> {
     match cli.cmd {
         Cmd::Coordinator {
             listen,
-            token,
+            state_dir,
             heartbeat_timeout,
+            rotate_credentials,
+            max_finished_jobs,
+            finished_ttl_hours,
+            durable_fsync,
         } => {
-            let generated = token.is_none();
-            let token = token.unwrap_or_else(generate_token);
-            let mut cfg = CoordinatorConfig::new(token.clone());
+            let state_dir = state_dir.unwrap_or_else(default_state_dir);
+            let mut cfg = CoordinatorConfig::new(&state_dir);
             cfg.heartbeat_timeout = Duration::from_secs(heartbeat_timeout.max(1));
+            cfg.rotate_credentials = rotate_credentials;
+            cfg.max_finished_jobs = max_finished_jobs;
+            cfg.finished_job_ttl = Duration::from_secs(finished_ttl_hours.saturating_mul(3600));
+            cfg.durable_fsync = durable_fsync;
             let coord = Coordinator::bind(&listen, cfg)
                 .await
-                .with_context(|| format!("cannot listen on {listen}"))?;
+                .with_context(|| format!("cannot start coordinator on {listen}"))?;
+            let port = coord.local_addr().port();
+            let fp = coord.fingerprint();
+            let creds = coord.credentials();
             println!(
-                "ComputeMesh coordinator listening on {}",
-                coord.local_addr()
+                "ComputeMesh coordinator listening on {} (TLS, epoch {}, state in {})\n",
+                coord.local_addr(),
+                coord.epoch(),
+                state_dir.display()
             );
-            if generated {
-                println!("\n  token: {token}\n");
-                println!(
-                    "Join a machine:   cmesh worker -c <this-host>:{} -t {token}",
-                    coord.local_addr().port()
-                );
-                println!("Submit work:      cmesh submit -c <this-host>:{} -t {token} -r 1:100 -- echo {{i}}\n", coord.local_addr().port());
-            }
+            println!("  fingerprint:  {fp}");
+            println!("  worker token: {}", creds.worker_token);
+            println!("  admin token:  {}\n", creds.admin_token);
+            println!(
+                "Join a machine:\n  cmesh worker -c <this-host>:{port} -f {fp} -t {}\n",
+                creds.worker_token
+            );
+            println!("Use the mesh:\n  export CMESH_COORDINATOR=<this-host>:{port} CMESH_FINGERPRINT={fp} CMESH_ADMIN_TOKEN={}", creds.admin_token);
+            println!("  cmesh submit -r 1:100 --wait -- echo {{i}}\n");
             tokio::select! {
                 r = coord.run() => r?,
                 _ = tokio::signal::ctrl_c() => println!("shutting down"),
@@ -185,17 +244,28 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Worker {
-            conn,
+            coordinator,
+            fingerprint,
+            token,
+            memory,
             slots,
             tags,
             name,
         } => {
-            let info = worker::detect_node_info(name, slots, tags);
+            let fingerprint = parse_fingerprint(&fingerprint)?;
+            let mut info = worker::detect_node_info(name, slots, tags);
+            if let Some(m) = memory {
+                info.mem_mb = if info.mem_mb == 0 {
+                    m
+                } else {
+                    m.min(info.mem_mb)
+                };
+            }
             println!(
                 "worker {} ({} {}, {} cpus, {} slots, {} MiB) -> {}",
-                info.name, info.os, info.arch, info.cpus, info.slots, info.mem_mb, conn.coordinator
+                info.name, info.os, info.arch, info.cpus, info.slots, info.mem_mb, coordinator
             );
-            let cfg = WorkerConfig::new(conn.coordinator, conn.token, info);
+            let cfg = WorkerConfig::new(coordinator, fingerprint, token, info);
             tokio::select! {
                 r = worker::run(cfg) => r?,
                 _ = tokio::signal::ctrl_c() => println!("worker stopped"),
@@ -208,6 +278,7 @@ async fn run(cli: Cli) -> Result<i32> {
             step,
             name,
             cpus,
+            mem,
             min_mem,
             require_tags,
             attempts,
@@ -234,14 +305,14 @@ async fn run(cli: Cli) -> Result<i32> {
                 step,
                 cpus,
                 min_mem_mb: min_mem,
-                mem_mb: 0,
+                mem_mb: mem,
                 require_tags,
                 max_attempts: attempts,
                 timeout_secs: timeout,
                 cwd,
                 env,
             };
-            let mut client = Client::connect(&conn.coordinator, &conn.token).await?;
+            let mut client = connect(&conn).await?;
             let (id, tasks) = client.submit(job).await?;
             println!("submitted job {id} ({tasks} tasks)");
             if wait {
@@ -250,7 +321,7 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Status { conn } => {
-            let mut client = Client::connect(&conn.coordinator, &conn.token).await?;
+            let mut client = connect(&conn).await?;
             let (workers, jobs) = client.status().await?;
             let total: u32 = workers.iter().map(|w| w.info.slots).sum();
             let busy: u32 = workers.iter().map(|w| w.busy_slots).sum();
@@ -271,7 +342,11 @@ async fn run(cli: Cli) -> Result<i32> {
                         truncate(&w.info.name, 20),
                         format!("{}/{}", w.info.os, w.info.arch),
                         format!("{}/{}", w.busy_slots, w.info.slots),
-                        format!("{:.1}G", w.info.mem_mb as f64 / 1024.0),
+                        format!(
+                            "{:.0}/{:.0}G",
+                            w.reserved_mem_mb as f64 / 1024.0,
+                            w.info.mem_mb as f64 / 1024.0
+                        ),
                         w.completed,
                         w.failed,
                         w.info.tags.join(",")
@@ -305,7 +380,7 @@ async fn run(cli: Cli) -> Result<i32> {
             output,
             limit,
         } => {
-            let mut client = Client::connect(&conn.coordinator, &conn.token).await?;
+            let mut client = connect(&conn).await?;
             let (job, tasks, truncated) = client.job_tasks(id, failed, output, limit).await?;
             print_summary(&job);
             for t in &tasks {
@@ -357,11 +432,11 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Wait { conn, id } => {
-            let mut client = Client::connect(&conn.coordinator, &conn.token).await?;
+            let mut client = connect(&conn).await?;
             wait_job(&mut client, id).await
         }
         Cmd::Cancel { conn, id } => {
-            let mut client = Client::connect(&conn.coordinator, &conn.token).await?;
+            let mut client = connect(&conn).await?;
             client.cancel(id).await?;
             println!("cancelled pending tasks of job {id}");
             Ok(0)
@@ -411,6 +486,11 @@ fn print_summary(job: &JobView) {
     if job.failed > 0 && job.finished {
         println!("  inspect failures: cmesh job {} --failed --output", job.id);
     }
+}
+
+async fn connect(conn: &Conn) -> Result<Client> {
+    let fp = parse_fingerprint(&conn.fingerprint)?;
+    Client::connect(&conn.coordinator, &fp, &conn.token).await
 }
 
 fn parse_range(s: &str) -> Result<(i64, i64)> {

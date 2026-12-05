@@ -1,25 +1,24 @@
 //! Request/response client used by the CLI (and by integration tests).
 
-use anyhow::{anyhow, bail, Result};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
+use anyhow::{bail, Result};
+use tokio::io::{ReadHalf, WriteHalf};
 
 use crate::protocol::{
-    read_msg, write_msg, JobId, JobSpec, JobView, Msg, TaskView, WorkerView, PROTOCOL_VERSION,
+    read_msg, send_msg, JobId, JobSpec, JobView, Msg, TaskView, WorkerView, PROTOCOL_VERSION,
 };
+use crate::transport::{self, ClientStream};
 
 pub struct Client {
-    rd: OwnedReadHalf,
-    wr: OwnedWriteHalf,
+    rd: ReadHalf<ClientStream>,
+    wr: WriteHalf<ClientStream>,
 }
 
 impl Client {
-    pub async fn connect(addr: &str, token: &str) -> Result<Self> {
-        let stream = TcpStream::connect(addr)
-            .await
-            .map_err(|e| anyhow!("cannot reach coordinator at {addr}: {e}"))?;
-        stream.set_nodelay(true)?;
-        let (rd, wr) = stream.into_split();
+    /// Connects over TLS, pinning the coordinator's certificate
+    /// `fingerprint`, and authenticates with the admin `token`.
+    pub async fn connect(addr: &str, fingerprint: &str, token: &str) -> Result<Self> {
+        let stream = transport::connect(addr, fingerprint).await?;
+        let (rd, wr) = tokio::io::split(stream);
         let mut c = Self { rd, wr };
         let hello = Msg::HelloClient {
             version: PROTOCOL_VERSION,
@@ -33,7 +32,7 @@ impl Client {
     }
 
     async fn request(&mut self, msg: Msg) -> Result<Msg> {
-        write_msg(&mut self.wr, &msg).await?;
+        send_msg(&mut self.wr, &msg).await?;
         match read_msg(&mut self.rd).await? {
             Some(Msg::Error { message }) => bail!("{message}"),
             Some(m) => Ok(m),

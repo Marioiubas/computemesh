@@ -1,0 +1,363 @@
+//! Glue between the in-memory [`Scheduler`] and durable [`Storage`].
+//!
+//! The scheduler stays a pure state machine. After each state transition the
+//! coordinator describes what changed as a list of storage [`Op`]s and hands
+//! it to a [`Persister`], which owns the SQLite connection on a dedicated
+//! thread:
+//!
+//! * SQLite calls never block the async runtime.
+//! * Ops are sent while the scheduler lock is held, so they reach the database
+//!   in exactly the order the transitions happened.
+//! * Whatever is queued when the thread wakes up is committed in a single
+//!   transaction (group commit), so throughput doesn't depend on fsync count.
+//! * A submission is only acknowledged to the client after its batch commits.
+//!
+//! Only state that must survive a restart is stored: job specs, cancel and
+//! finish marks, and task rows that left the initial state. Running tasks are
+//! never persisted as running: after a restart their worker connections are
+//! gone, so they are pending again (at-least-once execution).
+
+use std::collections::HashSet;
+use std::sync::mpsc as std_mpsc;
+use std::thread;
+
+use anyhow::{Context, Result};
+use tokio::sync::oneshot;
+use tracing::{error, warn};
+
+use crate::protocol::{JobId, JobSpec, TaskResult, TaskStatus};
+use crate::scheduler::{Job, RestoredTask, Scheduler};
+use crate::storage::{Op, Storage, StoredStatus};
+
+/// Most batches merged into one transaction.
+const MAX_GROUP: usize = 1024;
+
+/// Leases are numbered `epoch << LEASE_EPOCH_SHIFT | counter`, so a restarted
+/// coordinator can never hand out a lease that an older incarnation already
+/// used, without having to persist every lease it issues.
+pub const LEASE_EPOCH_SHIFT: u32 = 40;
+
+pub type Ack = oneshot::Receiver<Result<(), String>>;
+
+struct Batch {
+    ops: Vec<Op>,
+    ack: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+pub struct Persister {
+    tx: std_mpsc::Sender<Batch>,
+}
+
+impl Persister {
+    pub fn spawn(storage: Storage) -> Result<Self> {
+        let (tx, rx) = std_mpsc::channel::<Batch>();
+        thread::Builder::new()
+            .name("cmesh-storage".into())
+            .spawn(move || run(storage, rx))
+            .context("starting storage thread")?;
+        Ok(Self { tx })
+    }
+
+    /// Queues ops without waiting for the commit.
+    pub fn send(&self, ops: Vec<Op>) {
+        if !ops.is_empty() && self.tx.send(Batch { ops, ack: None }).is_err() {
+            error!("storage thread is gone; state change not persisted");
+        }
+    }
+
+    /// Queues ops and returns a receiver that resolves once they are durable.
+    pub fn send_acked(&self, ops: Vec<Op>) -> Ack {
+        let (ack, rx) = oneshot::channel();
+        if let Err(e) = self.tx.send(Batch {
+            ops,
+            ack: Some(ack),
+        }) {
+            if let Some(ack) = e.0.ack {
+                let _ = ack.send(Err("storage thread is gone".into()));
+            }
+        }
+        rx
+    }
+}
+
+fn run(mut storage: Storage, rx: std_mpsc::Receiver<Batch>) {
+    while let Ok(first) = rx.recv() {
+        let mut batches = vec![first];
+        while batches.len() < MAX_GROUP {
+            match rx.try_recv() {
+                Ok(b) => batches.push(b),
+                Err(_) => break,
+            }
+        }
+        let all: Vec<Op> = batches.iter().flat_map(|b| b.ops.iter().cloned()).collect();
+        if storage.apply(&all).is_ok() {
+            for b in batches {
+                if let Some(ack) = b.ack {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+            continue;
+        }
+        // One bad op must not discard unrelated transitions: retry each
+        // batch on its own so only the offending one is lost.
+        warn!("group commit failed; retrying batches individually");
+        for b in batches {
+            let r = storage.apply(&b.ops).map_err(|e| format!("{e:#}"));
+            if let Err(e) = &r {
+                error!("failed to persist state change: {e}");
+            }
+            if let Some(ack) = b.ack {
+                let _ = ack.send(r);
+            }
+        }
+    }
+}
+
+pub fn to_stored(s: TaskStatus) -> StoredStatus {
+    match s {
+        TaskStatus::Pending => StoredStatus::Pending,
+        TaskStatus::Running => StoredStatus::Running,
+        TaskStatus::Succeeded => StoredStatus::Succeeded,
+        TaskStatus::Failed => StoredStatus::Failed,
+        TaskStatus::Cancelled => StoredStatus::Cancelled,
+    }
+}
+
+pub fn from_stored(s: StoredStatus) -> TaskStatus {
+    match s {
+        StoredStatus::Pending => TaskStatus::Pending,
+        StoredStatus::Running => TaskStatus::Running,
+        StoredStatus::Succeeded => TaskStatus::Succeeded,
+        StoredStatus::Failed => TaskStatus::Failed,
+        StoredStatus::Cancelled => TaskStatus::Cancelled,
+    }
+}
+
+/// Row describing one task's current durable state.
+pub fn task_op(job: &Job, slot: usize) -> Op {
+    let t = &job.tasks[slot];
+    // A running task is persisted as pending: on restart it must run again.
+    let status = match t.status {
+        TaskStatus::Running => StoredStatus::Pending,
+        s => to_stored(s),
+    };
+    Op::UpsertTask {
+        job_id: job.id,
+        slot: slot as u64,
+        status,
+        attempts: t.attempts,
+        losses: t.losses,
+        last_json: t
+            .last
+            .as_ref()
+            .and_then(|r| serde_json::to_string(r.as_ref()).ok()),
+    }
+}
+
+/// Tracks which jobs already have a durable finish mark, so the mark is
+/// written exactly once.
+#[derive(Default)]
+pub struct FinishMarks(HashSet<JobId>);
+
+impl FinishMarks {
+    /// Appends a `MarkFinished` op if `job` just finished.
+    pub fn check(&mut self, job: &Job, ops: &mut Vec<Op>) {
+        if job.is_finished() && self.0.insert(job.id) {
+            ops.push(Op::MarkFinished {
+                id: job.id,
+                finished_ms: job
+                    .finished_unix_ms
+                    .unwrap_or_else(crate::scheduler::now_unix_ms),
+            });
+        }
+    }
+
+    pub fn forget(&mut self, id: JobId) {
+        self.0.remove(&id);
+    }
+}
+
+/// Rebuilds the scheduler from storage. Returns it plus the finish marks
+/// already on disk. Jobs that cannot be decoded are skipped with an error log
+/// rather than preventing the coordinator from starting.
+pub fn restore(storage: &Storage, epoch: u64) -> Result<(Scheduler, FinishMarks)> {
+    let jobs = storage.load_all()?;
+    let max_id = jobs.iter().map(|j| j.id).max().unwrap_or(0);
+    let next_job = storage
+        .next_ids()?
+        .map(|(j, _)| j)
+        .unwrap_or(1)
+        .max(max_id + 1);
+    let next_lease = (epoch << LEASE_EPOCH_SHIFT).max(1);
+    let mut sched = Scheduler::with_seeds(next_job, next_lease);
+    let mut marks = FinishMarks::default();
+
+    for stored in jobs {
+        let restored = (|| -> Result<()> {
+            let spec: JobSpec = stored.spec()?;
+            let mut tasks = Vec::with_capacity(stored.tasks.len());
+            for t in &stored.tasks {
+                tasks.push(RestoredTask {
+                    slot: t.slot as usize,
+                    status: from_stored(t.status),
+                    attempts: t.attempts,
+                    losses: t.losses,
+                    last: t.last::<TaskResult>()?,
+                });
+            }
+            sched
+                .restore_job(stored.id, spec, stored.created_ms, stored.cancelled, tasks)
+                .map_err(anyhow::Error::msg)?;
+            if let Some(ms) = stored.finished_ms {
+                sched.set_finished_unix_ms(stored.id, ms);
+                marks.0.insert(stored.id);
+            }
+            Ok(())
+        })();
+        if let Err(e) = restored {
+            error!(
+                job = stored.id,
+                "skipping job that could not be restored: {e:#}"
+            );
+        }
+    }
+    Ok((sched, marks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::NodeInfo;
+
+    fn spec(n: i64) -> JobSpec {
+        serde_json::from_value(serde_json::json!({
+            "name": "t", "command": "echo {i}", "start": 1, "end": n
+        }))
+        .unwrap()
+    }
+
+    fn node() -> NodeInfo {
+        NodeInfo {
+            name: "w".into(),
+            os: "t".into(),
+            arch: "t".into(),
+            cpus: 4,
+            slots: 4,
+            mem_mb: 0,
+            tags: vec![],
+        }
+    }
+
+    #[test]
+    fn status_mapping_roundtrips() {
+        for s in [
+            TaskStatus::Pending,
+            TaskStatus::Running,
+            TaskStatus::Succeeded,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+        ] {
+            assert_eq!(from_stored(to_stored(s)), s);
+        }
+    }
+
+    #[test]
+    fn restart_preserves_results_and_requeues_running_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let mut st = Storage::open(&path).unwrap();
+            let epoch = st.bump_epoch().unwrap();
+            let (mut s, mut marks) = restore(&st, epoch).unwrap();
+            let (id, _) = s.submit(spec(3)).unwrap();
+            let mut ops = vec![Op::insert_job_spec(id, &s.job(id).unwrap().spec, 1).unwrap()];
+            s.add_worker(1, node());
+            let a = s.schedule();
+            assert_eq!(a.len(), 3);
+            // Task 0 succeeds; tasks 1 and 2 are running when we "crash".
+            let r = TaskResult {
+                job: id,
+                slot: 0,
+                index: 1,
+                attempt: 1,
+                lease: a[0].task.lease,
+                worker: "w".into(),
+                success: true,
+                exit_code: Some(0),
+                duration_ms: 1,
+                stdout_tail: "ok".into(),
+                stderr_tail: String::new(),
+                error: None,
+            };
+            assert!(s.complete(1, r).is_accepted());
+            let job = s.job(id).unwrap();
+            ops.push(task_op(job, 0));
+            ops.push(task_op(job, 1));
+            marks.check(job, &mut ops);
+            st.apply(&ops).unwrap();
+        }
+        let mut st = Storage::open(&path).unwrap();
+        let epoch = st.bump_epoch().unwrap();
+        assert_eq!(epoch, 2);
+        let (mut s, _) = restore(&st, epoch).unwrap();
+        let job = s.job(1).unwrap();
+        assert_eq!(job.tasks[0].status, TaskStatus::Succeeded);
+        assert_eq!(
+            job.tasks[0].last.as_ref().unwrap().stdout_tail,
+            "ok",
+            "committed output survives restart"
+        );
+        assert_eq!(job.tasks[1].status, TaskStatus::Pending);
+        assert_eq!(job.tasks[2].status, TaskStatus::Pending);
+        // New ids never collide with the previous incarnation.
+        let (id2, _) = s.submit(spec(1)).unwrap();
+        assert_eq!(id2, 2);
+        s.add_worker(7, node());
+        let a = s.schedule();
+        assert!(a.iter().all(|x| x.task.lease >= 2 << LEASE_EPOCH_SHIFT));
+    }
+
+    #[test]
+    fn cancelled_and_finished_jobs_restore_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let mut st = Storage::open(&path).unwrap();
+            st.apply(&[
+                Op::insert_job_spec(1, &spec(5), 10).unwrap(),
+                Op::MarkCancelled { id: 1 },
+                Op::MarkFinished {
+                    id: 1,
+                    finished_ms: 20,
+                },
+            ])
+            .unwrap();
+        }
+        let st = Storage::open(&path).unwrap();
+        let (s, _) = restore(&st, 3).unwrap();
+        let v = s.job(1).unwrap().view();
+        assert_eq!((v.cancelled, v.finished), (5, true));
+        assert_eq!(s.job(1).unwrap().finished_unix_ms, Some(20));
+    }
+
+    #[test]
+    fn persister_acks_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let p = Persister::spawn(Storage::open(&path).unwrap()).unwrap();
+        let ack = p.send_acked(vec![Op::insert_job_spec(4, &spec(2), 1).unwrap()]);
+        ack.blocking_recv().unwrap().unwrap();
+        // A failing batch is reported, and later batches still commit.
+        let bad = p.send_acked(vec![Op::MarkFinished {
+            id: 99,
+            finished_ms: 1,
+        }]);
+        assert!(bad.blocking_recv().unwrap().is_err());
+        let ok = p.send_acked(vec![Op::MarkCancelled { id: 4 }]);
+        ok.blocking_recv().unwrap().unwrap();
+        let st = Storage::open(&path).unwrap();
+        let jobs = st.load_all().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].cancelled);
+    }
+}

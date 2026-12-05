@@ -164,6 +164,26 @@ pub struct TaskResult {
     pub error: Option<String>,
 }
 
+impl TaskResult {
+    /// An empty (unsuccessful) result for `task`, to be filled in.
+    pub fn for_task(task: &TaskSpec, worker: String) -> Self {
+        Self {
+            job: task.job,
+            slot: task.slot,
+            index: task.index,
+            attempt: task.attempt,
+            lease: task.lease,
+            worker,
+            success: false,
+            exit_code: None,
+            duration_ms: 0,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TaskStatus {
     Pending,
@@ -180,6 +200,8 @@ pub struct WorkerView {
     pub info: NodeInfo,
     pub addr: String,
     pub busy_slots: u32,
+    #[serde(default)]
+    pub reserved_mem_mb: u64,
     pub running: usize,
     pub completed: u64,
     pub failed: u64,
@@ -302,6 +324,19 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<()
     w.write_all(&body).await?;
     w.flush().await?;
     Ok(())
+}
+
+/// How long a single frame write may take before the peer is considered
+/// stuck (e.g. it stopped reading and its receive window filled up).
+pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [`write_msg`] with [`WRITE_TIMEOUT`]: a peer that stops reading can block
+/// a writer, but never forever.
+pub async fn send_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<()> {
+    match tokio::time::timeout(WRITE_TIMEOUT, write_msg(w, msg)).await {
+        Ok(r) => r,
+        Err(_) => bail!("write timed out after {WRITE_TIMEOUT:?}; peer is not reading"),
+    }
 }
 
 /// Reads one frame. Returns `Ok(None)` on a clean EOF between frames.

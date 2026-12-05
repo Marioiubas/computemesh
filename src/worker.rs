@@ -5,14 +5,17 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
+use std::collections::HashMap;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 
-use crate::protocol::{read_msg, write_msg, Msg, NodeInfo, TaskResult, TaskSpec, PROTOCOL_VERSION};
+use crate::protocol::{
+    read_msg, send_msg, JobId, Lease, Msg, NodeInfo, TaskResult, TaskSpec, PROTOCOL_VERSION,
+};
+use crate::transport::{self, TransportError};
 use crate::util::AbortOnDrop;
 
 /// Bytes of stdout/stderr kept per task (the tail is what you want when a
@@ -22,6 +25,9 @@ pub const OUTPUT_TAIL: usize = 8 * 1024;
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     pub coordinator: String,
+    /// Pinned `sha256:…` fingerprint of the coordinator's TLS certificate.
+    pub fingerprint: String,
+    /// Worker token (not the admin token).
     pub token: String,
     pub info: NodeInfo,
     pub heartbeat: Duration,
@@ -34,9 +40,15 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
-    pub fn new(coordinator: impl Into<String>, token: impl Into<String>, info: NodeInfo) -> Self {
+    pub fn new(
+        coordinator: impl Into<String>,
+        fingerprint: impl Into<String>,
+        token: impl Into<String>,
+        info: NodeInfo,
+    ) -> Self {
         Self {
             coordinator: coordinator.into(),
+            fingerprint: fingerprint.into(),
             token: token.into(),
             info,
             heartbeat: Duration::from_secs(3),
@@ -75,11 +87,19 @@ pub async fn run(cfg: WorkerConfig) -> Result<()> {
 }
 
 async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
-    let stream = TcpStream::connect(&cfg.coordinator).await?;
-    stream.set_nodelay(true)?;
-    let (mut rd, mut wr) = stream.into_split();
+    let tls = match transport::connect(&cfg.coordinator, &cfg.fingerprint).await {
+        Ok(s) => s,
+        Err(e) => {
+            // Talking to the wrong machine is not a transient failure.
+            if let Some(TransportError::FingerprintMismatch { .. }) = e.downcast_ref() {
+                return Ok(SessionEnd::Rejected(format!("{e:#}")));
+            }
+            return Err(e);
+        }
+    };
+    let (mut rd, mut wr) = tokio::io::split(tls);
 
-    write_msg(
+    send_msg(
         &mut wr,
         &Msg::HelloWorker {
             version: PROTOCOL_VERSION,
@@ -88,10 +108,11 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
         },
     )
     .await?;
-    let id = match read_msg(&mut rd).await? {
-        Some(Msg::Welcome { id }) => id,
-        Some(Msg::Rejected { reason }) => return Ok(SessionEnd::Rejected(reason)),
-        other => return Err(anyhow!("unexpected handshake reply: {other:?}")),
+    let id = match tokio::time::timeout(Duration::from_secs(10), read_msg(&mut rd)).await {
+        Ok(Ok(Some(Msg::Welcome { id }))) => id,
+        Ok(Ok(Some(Msg::Rejected { reason }))) => return Ok(SessionEnd::Rejected(reason)),
+        Ok(other) => return Err(anyhow!("unexpected handshake reply: {other:?}")),
+        Err(_) => return Err(anyhow!("coordinator did not answer the handshake")),
     };
     info!(
         id,
@@ -103,7 +124,7 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
     let _writer = AbortOnDrop(tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
-            if write_msg(&mut wr, &m).await.is_err() {
+            if send_msg(&mut wr, &m).await.is_err() {
                 break;
             }
         }
@@ -117,10 +138,11 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
         }
     }));
 
-    // Dropping the JoinSet aborts the task futures, and `kill_on_drop` then
-    // kills the child processes, so a lost connection never leaves orphans
-    // running work the coordinator has already handed to someone else.
+    // Dropping the JoinSet aborts the task futures, and the process-group
+    // guard then kills the child processes, so a lost connection never leaves
+    // orphans running work the coordinator has already handed to someone else.
     let mut running: JoinSet<TaskResult> = JoinSet::new();
+    let mut handles: HashMap<(JobId, usize, Lease), (AbortHandle, TaskSpec)> = HashMap::new();
     let mut heartbeat = tokio::time::interval(cfg.heartbeat);
     let name = cfg.info.name.clone();
     let mut last_inbound = Instant::now();
@@ -129,14 +151,33 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
         tokio::select! {
             m = in_rx.recv() => match m.inspect(|_| last_inbound = Instant::now()) {
                 Some(Msg::Assign { task }) => {
-                    debug!(job = task.job, index = task.index, attempt = task.attempt, "running task");
-                    running.spawn(run_task(task, name.clone()));
+                    debug!(job = task.job, index = task.index, attempt = task.attempt, lease = task.lease, "running task");
+                    let key = (task.job, task.slot, task.lease);
+                    let h = running.spawn(run_task(task.clone(), name.clone()));
+                    handles.insert(key, (h, task));
                 }
-                Some(other) => debug!("ignoring {other:?}"),
+                Some(Msg::Abort { job, slot, lease }) => {
+                    // Kill the process tree and report it, so the coordinator
+                    // can release the task's reserved slots and memory.
+                    if let Some((h, task)) = handles.remove(&(job, slot, lease)) {
+                        h.abort();
+                        info!(job, index = task.index, "task aborted (job cancelled)");
+                        let mut r = TaskResult::for_task(&task, name.clone());
+                        r.error = Some("cancelled".into());
+                        if out_tx.send(Msg::TaskDone { result: r }).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {} // coordinator pings
                 None => break,
             },
             Some(done) = running.join_next(), if !running.is_empty() => {
+                // Err means the task was aborted; its result was already sent.
                 if let Ok(result) = done {
+                    if handles.remove(&(result.job, result.slot, result.lease)).is_none() {
+                        continue; // aborted after it finished; already reported
+                    }
                     if result.success {
                         debug!(job = result.job, index = result.index, ms = result.duration_ms, "task ok");
                     } else {
@@ -202,20 +243,7 @@ async fn read_tail<R: AsyncRead + Unpin>(mut r: R) -> String {
 
 pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
     let start = Instant::now();
-    let mut result = TaskResult {
-        job: task.job,
-        slot: task.slot,
-        index: task.index,
-        attempt: task.attempt,
-        lease: task.lease,
-        worker,
-        success: false,
-        exit_code: None,
-        duration_ms: 0,
-        stdout_tail: String::new(),
-        stderr_tail: String::new(),
-        error: None,
-    };
+    let mut result = TaskResult::for_task(&task, worker);
 
     let mut cmd = shell(&task.command);
     cmd.stdin(Stdio::null())
