@@ -1,0 +1,222 @@
+# Architecture
+
+ComputeMesh has one **coordinator** and any number of **workers**. Clients
+(the `cmesh` CLI) talk to the coordinator only. Everything is one binary.
+
+```text
+                         ┌──────────────────────── coordinator process ───────────────────────┐
+                         │                                                                    │
+ cmesh submit/status ──TLS──▶ client conn task ─┐                                             │
+ (admin token)           │                     │   ┌───────────────────────────┐              │
+                         │                     ├──▶│  Mutex<State>             │              │
+ worker "laptop"  ◀──TLS──▶ worker conn task ──┤   │   Scheduler (pure, no I/O)│              │
+ (worker token)          │   reader + writer   │   │   connections, finish     │              │
+                         │                     │   │   marks                   │              │
+ worker "tower"   ◀──TLS──▶ worker conn task ──┤   └─────────────┬─────────────┘              │
+                         │                     │                 │ Vec<Op> (sent under lock,  │
+                         │ housekeeping task ──┘                 │ so in transition order)    │
+                         │ (heartbeat eviction, GC)              ▼                            │
+                         │                         ┌──────────────────────────────┐           │
+                         │                         │ "cmesh-storage" OS thread    │           │
+                         │                         │ group commit ──▶ SQLite (WAL) │──▶ state.db
+                         │                         └──────────────────────────────┘           │
+                         └────────────────────────────────────────────────────────────────────┘
+```
+
+## Components
+
+| Module | Role |
+|---|---|
+| `src/scheduler.rs` | Pure, synchronous state machine: jobs, tasks, workers, placement, leases, retries, cancel, retention, restore. No I/O, no clock reads except timestamps. |
+| `src/coordinator.rs` | TLS listener, authentication, one task per connection, the `Mutex<State>` around the scheduler, heartbeat eviction and job GC. Turns scheduler decisions into `Assign`/`Abort` messages and storage ops. |
+| `src/persist.rs` | Glue between scheduler and storage: maps transitions to `Op`s, owns the storage thread (`Persister`), rebuilds the scheduler on start (`restore`). |
+| `src/storage.rs` | SQLite schema, migrations, atomic batch `apply`, `load_all`. Knows nothing about the scheduler types. |
+| `src/transport.rs` | TLS 1.3 (rustls, *ring* provider) with a self-signed coordinator certificate pinned by SHA-256 fingerprint. |
+| `src/protocol.rs` | Wire format: length-prefixed JSON frames, every message type, size limits, `PROTOCOL_VERSION`. See [protocol.md](protocol.md). |
+| `src/worker.rs` | Connects, advertises hardware, runs each task with `sh -c` (`cmd /C` on Windows) in its own process group, keeps output tails, enforces timeouts, kills on abort or disconnect. |
+| `src/client.rs`, `src/bin/cmesh.rs` | Request/response client and the CLI. |
+
+## Data flow of one task
+
+1. `cmesh submit` connects (TLS, pinned fingerprint), sends `HelloClient`
+   with the admin token, then `Submit { job }`.
+2. The coordinator validates the spec, `Scheduler::submit` creates the job
+   (all tasks `Pending`, in one per-job FIFO), and an `InsertJob` op plus the
+   `next_job` counter go to the storage thread. The client gets
+   `Submitted` **only after that batch commits**.
+3. `Scheduler::schedule` places tasks on workers with free capacity. Each
+   placement reserves the task's slots and memory on that worker and issues
+   a fresh **lease**. The coordinator sends `Assign { task }` (which carries
+   the lease) to that worker's writer task.
+4. The worker runs the command and replies `TaskDone { result }` with the
+   same lease.
+5. `Scheduler::complete` applies the result only if that worker holds the
+   task under exactly that lease; otherwise it is stale and ignored. Success
+   finishes the task; failure requeues it at the back of its job's queue
+   until `max_attempts`. The new task row (status, counters, last result) is
+   queued for storage, and `schedule` runs again to use the freed capacity.
+
+## Why the scheduler is a pure state machine
+
+`Scheduler` holds all scheduling state and has no sockets, no files, no
+threads and no timers. Inputs are method calls (`add_worker`, `submit`,
+`schedule`, `complete`, `remove_worker`, `cancel`, `gc`, `restore_job`);
+outputs are return values (assignments, aborts, completion verdicts).
+
+* **Testable in isolation.** Unit tests, plus a property test that runs 400
+  random sequences of up to 150 operations (submits, schedules, successful,
+  failed, stale and forged completions, worker joins and losses, cancels),
+  check every structural invariant after every step
+  (slot and memory accounting, one holder per running task, lease agreement,
+  queue contents equal pending tasks). No sockets or sleeps.
+* **Deterministic.** Placement ties break by lowest worker id, lost work
+  is requeued in slot order, so the same inputs give the same decisions.
+* **Persistence and networking stay outside.** The coordinator decides what
+  to send and what to store from the scheduler's results; the scheduler
+  never waits on I/O, so it can run under a plain mutex.
+* **Benchmarkable.** `benches/scheduler.rs` measures it directly
+  ([benchmarks.md](benchmarks.md)).
+
+## Threading model
+
+* **Coordinator**: one multi-threaded tokio runtime. Per connection there is
+  a handler task; worker connections also get a dedicated reader task
+  (frame reads are not cancel-safe) and a writer task fed by an mpsc
+  channel, which also sends a ping every `heartbeat_timeout / 3` (clamped to
+  50 ms..5 s). A `housekeeping` task evicts silent workers and runs GC every
+  10 s.
+* **One `std::sync::Mutex<State>`** guards the scheduler and the connection
+  table. It is never held across an `.await`; every critical section is a
+  short synchronous scheduler call plus channel sends. Poisoning is ignored
+  because each scheduler mutation leaves it consistent.
+* **One storage thread** (`cmesh-storage`) owns the only SQLite connection.
+  Ops are sent to it through a std mpsc channel *while the state lock is
+  held*, so they arrive in exactly the order the transitions happened. SQLite
+  never blocks the async runtime.
+* **Worker**: one tokio runtime; one task per running process plus reader
+  and writer tasks for the connection.
+
+## Complexity
+
+`J` = jobs with pending work, `W` = connected workers, `A` = assignments
+made by the call, `T` = tasks in a job.
+
+| Operation | Cost | Notes |
+|---|---|---|
+| `schedule` | `O(J + (A + J) · W)` | Returns at once when no worker has a free slot. Never walks queued tasks it cannot place, so queue length does not matter. |
+| `complete` | `O(1)` expected | Hash lookups, one queue push on retry. |
+| `submit` | `O(T)` | Allocates one 56-byte `Task` and one queue entry per task. |
+| `cancel` | `O(T)` | Drains the queue; scans tasks only if some are still running. |
+| `remove_worker` | `O(H log H)` | `H` = tasks the worker held. |
+| `gc` | `O(F log F)` | `F` = finished jobs. |
+| `restore_job` | `O(T)` | Plus the stored rows of that job. |
+| Status report | `O(W + jobs)` | Job report pages are capped at 10,000 tasks (500 with output). |
+
+Measured: about 234 ns per complete+schedule round with 1,000,000 tasks
+pending, versus about 15 ms in v0.1 ([benchmarks.md](benchmarks.md)).
+
+Placement is "least loaded eligible worker" (most free slots, then lowest
+id). Jobs are served oldest first; if a job's head task fits nowhere, that
+job is skipped for this round, so a younger job with smaller tasks can use
+capacity an older job with big tasks is waiting for. This is a deliberate,
+documented priority inversion that avoids head-of-line blocking.
+
+## Resources: slots and memory
+
+A worker offers `slots` (default: logical CPUs) and `mem_mb` (default: all
+physical memory, lowered with `cmesh worker --memory`). A task holds `cpus`
+slots and `--mem` MiB from assignment until its result is accepted or its
+worker is removed.
+
+* `--mem` is a **reservation**: the coordinator never places more than a
+  machine's memory worth of reservations on it. It is bookkeeping, not an
+  OS limit; a task that uses more is not stopped.
+* `--min-mem` is an **eligibility filter** on a machine's *total* memory and
+  reserves nothing.
+* Workers that report unknown memory (0) only receive tasks with `--mem 0`.
+
+## Persistence model
+
+State lives in `<state-dir>/state.db` (SQLite, WAL mode).
+
+* **Sparse task rows.** Submitting a job writes one `jobs` row with the spec
+  as JSON, even for a million tasks. A `tasks` row is upserted only when a
+  task leaves its initial state. A task without a row is pending with zero
+  attempts; its index is recomputed from the spec on restore.
+* **Running is never persisted.** A running task is stored as pending: after
+  a restart its worker connection is gone, so it must run again. This is
+  the at-least-once guarantee.
+* **Epoch-prefixed leases.** Every start increments a persisted restart
+  `epoch`. Leases are numbered `epoch << 40 | counter`, so a restarted
+  coordinator can never re-issue a lease an earlier incarnation used,
+  without writing every lease to disk.
+* **Group commit.** The storage thread takes everything queued when it wakes
+  up (up to 1,024 batches) and commits it as one transaction. If that
+  transaction fails, each batch is retried on its own so one bad op only
+  loses its own batch.
+* **Acknowledgements.** `Submit` and `CancelJob` are answered only after
+  their batch commits. Task completions are not acknowledged to anyone; a
+  crash can lose the last few, and those tasks run again.
+* **Durability level.** Default `synchronous=NORMAL`: committed data
+  survives a process crash or kill; the last transactions can be lost on
+  power loss or kernel crash, but the database is never corrupted.
+  `cmesh coordinator --durable-fsync` uses `synchronous=FULL` (fsync per
+  commit) so acknowledged submissions also survive power loss.
+* **Schema migrations** are versioned with `PRAGMA user_version`; a
+  database written by a newer ComputeMesh is refused rather than misread.
+
+What is persisted: job specs, creation time, cancel and finish marks; task
+status, attempts, losses and the last result (exit code, duration, error,
+stdout/stderr tails); the restart epoch and the next job id.
+
+What is **not** persisted: worker registrations and their counters,
+in-flight assignments (persisted as pending), individual leases, and
+anything about connections. Finished jobs are deleted after
+`--finished-ttl-hours` (default 168) or beyond `--max-finished-jobs`
+(default 1,000), on disk as well as in memory.
+
+## Platform notes
+
+Process-group cleanup (killing the whole tree a task started) is Unix-only.
+On Windows the worker runs `cmd /C` and only that shell is killed on
+timeout, cancel or disconnect; child processes it started keep running.
+CI runs the full test suite on Linux and macOS and builds plus runs the
+unit tests on Windows; the end-to-end tests are Unix-only.
+
+## Alternatives considered
+
+**Raft / replicated coordinator.** A replicated coordinator would survive
+the loss of the coordinator machine. It would also need three machines to
+tolerate one failure, a consensus library, and membership management, all
+for a tool whose typical cluster is "my laptop, my desktop and a Mac mini".
+We chose one coordinator with durable local state: if it crashes, restart
+it (workers reconnect on their own and unfinished work resumes); if its disk
+dies, the jobs are lost. Trade-off: availability of the control plane is
+that of one machine.
+
+**gRPC / protobuf vs JSON frames.** gRPC brings schema-checked messages,
+code generation and streaming, at the cost of a protoc toolchain or large
+dependency tree and an opaque wire format. ComputeMesh messages are small
+and infrequent relative to task run times, so encoding cost is negligible
+(the end-to-end bench is dominated by fork/exec). JSON frames keep the
+protocol debuggable, and serde defaults give us additive evolution. A
+binary encoding would only matter for very many very short tasks.
+
+**Postgres vs SQLite.** Postgres would allow several coordinator processes
+to share state, but needs a server to install, configure and back up, which
+contradicts "single binary, no dependencies". SQLite is embedded, a single
+file, transactional, and fast enough: the sparse layout keeps a
+million-task job to one row at submit time.
+
+**mTLS vs tokens.** Client certificates per worker would give per-machine
+identity and revocation, but would require a CA or certificate distribution
+step for each machine. We use a pinned server certificate (the client
+verifies the coordinator, SSH-style) plus bearer tokens inside TLS (the
+coordinator verifies the client). Trade-off: revocation is all-or-nothing
+per role (`--rotate-credentials`), and a token can be copied. Per-worker
+credentials are a possible 1.x addition.
+
+**ring vs aws-lc-rs.** rustls' default *aws-lc-rs* provider supports
+post-quantum hybrid key exchange but needs cmake and a C toolchain to
+build. We use *ring*, which builds everywhere with just cargo, and accept
+classical (X25519) key exchange. See [security-model.md](security-model.md).

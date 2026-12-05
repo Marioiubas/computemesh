@@ -1,39 +1,45 @@
 # ComputeMesh
 
-**Turn the computers you already own into one compute cluster.**
+**Turn the computers you already own into one compute cluster for batch
+jobs.**
 
-Run a single binary on your laptop, your desktop tower and that Mac mini in the
-corner. Submit a batch of work once; ComputeMesh spreads it across every
-machine according to its hardware, and if a machine dies mid-job its tasks are
-rerun elsewhere.
+Run a single binary on your laptop, your desktop tower and that Mac mini in
+the corner. Submit a batch of work once; ComputeMesh spreads it across every
+machine according to its hardware, survives machines (and itself) crashing,
+and tells you what failed and why.
 
-```console
-$ cmesh submit -r 1:300 --wait -- blender -b scene.blend -f {i}
-submitted job 1 (300 tasks)
-[##############################] 300/300 done, 0 running, 0 failed, 4m12s
-job 1 "blender -b scene.blend -f {i}": 300 succeeded, 0 failed (finished in 4m12s)
+```bash
+cmesh submit -r 1:300 --wait -- blender -b scene.blend -o //out/ -f {i}
 ```
 
-Good fits: Blender/ffmpeg frame rendering, Monte Carlo simulations, parameter
-sweeps and backtests, ML hyper-parameter search, batch inference, large test
-matrices. These are workloads made of many independent tasks.
+Good fits: Blender/ffmpeg frame rendering, Monte Carlo simulations,
+parameter sweeps and backtests, hyper-parameter search, batch inference,
+large test matrices: workloads made of many **independent** tasks.
 
-- **Single static binary, no dependencies.** There's no Kubernetes, Docker,
-  Redis or database to set up.
-- **Hardware-aware placement.** Tasks can ask for N CPU slots, a minimum amount
-  of memory, or tags such as `gpu`. Each task goes to the least-loaded machine
-  that qualifies.
-- **Fault tolerant.** Dead or frozen workers are detected (disconnect or missed
-  heartbeats) and their tasks are requeued. A late result from a worker that
-  was evicted is ignored, so a task's recorded outcome always comes from the
-  run that owns it.
-- **Retries with context.** Failed tasks retry up to `--attempts` times. The
-  last 8 KiB of stdout/stderr is kept for every task, and `$CMESH_ATTEMPT`
-  tells the task which attempt it is on.
-- **Clean kills.** Every task runs in its own process group, so a timeout or a
-  lost connection kills the whole process tree, including any grandchildren
-  spawned by `sh -c`.
-- **Workers reconnect on their own** when the coordinator restarts.
+- **Single binary, no services.** No Kubernetes, Docker, Redis or database
+  server. State is one SQLite file on the coordinator.
+- **Encrypted and authenticated.** TLS 1.3 with the coordinator's
+  certificate pinned by fingerprint, and separate tokens for workers and for
+  admins.
+- **Hardware-aware placement.** Tasks can ask for N CPU slots, a memory
+  *reservation*, a minimum machine size, or tags such as `gpu`. Each task
+  goes to the least-loaded machine that qualifies.
+- **Fault tolerant.** Crashed, frozen or partitioned workers are detected
+  and their tasks requeued. Every assignment carries a lease, so a late
+  result from a run that no longer owns the task is ignored.
+- **Durable.** Jobs survive a coordinator restart; workers reconnect on
+  their own and unfinished work resumes.
+- **Retries and cancellation.** Failed tasks retry up to `--attempts` times;
+  `cmesh cancel` also kills tasks that are already running.
+- **Scales to big jobs.** Up to 1,000,000 tasks per job; scheduling cost
+  does not grow with queue length (the scheduler alone handles about 3.6
+  million task completions per second on an Apple M4; end to end over TLS
+  with real processes, about 1,800 tiny tasks per second on one machine. See
+  [benchmarks](docs/benchmarks.md)).
+
+Execution is **at-least-once**: a task can run twice, so make tasks
+idempotent (write `frame_{i}.png`, don't append to a shared file). See
+[failure semantics](docs/failure-semantics.md).
 
 ## Quick start
 
@@ -41,129 +47,198 @@ matrices. These are workloads made of many independent tasks.
 cargo install --path .          # or: cargo build --release
 ```
 
-**1. Start a coordinator** (on any one machine):
+**1. Start a coordinator** on any one machine:
 
 ```console
 $ cmesh coordinator
-ComputeMesh coordinator listening on 0.0.0.0:7878
+ComputeMesh coordinator listening on 0.0.0.0:7878 (TLS, epoch 1, state in /home/me/.computemesh)
 
-  token: 3f9c0e…
+  fingerprint:  sha256:d3a661fa9739a509af5527529d0be131723f6f286a8c5367075c2f60bfb98f7a
+  worker token: w_b4c409351ea68492a9e94d980196e56f
+  admin token:  a_08146aa80b45a73da3c8d50bb94c1b12
 
-Join a machine:   cmesh worker -c <this-host>:7878 -t 3f9c0e…
+Join a machine:
+  cmesh worker -c <this-host>:7878 -f sha256:d3a661fa… -t w_b4c409351ea68492a9e94d980196e56f
+
+Use the mesh:
+  export CMESH_COORDINATOR=<this-host>:7878 CMESH_FINGERPRINT=sha256:d3a661fa… CMESH_ADMIN_TOKEN=a_08146aa80b45a73da3c8d50bb94c1b12
+  cmesh submit -r 1:100 --wait -- echo {i}
 ```
 
-**2. Join every machine** (including the coordinator's, if you want it to work too):
+The identity, tokens and job database live in `--state-dir` (default
+`~/.computemesh`), so the fingerprint and tokens stay the same across
+restarts.
+
+**2. Join every machine** (including the coordinator's, if it should work
+too). The worker token lets a machine join; it cannot submit jobs.
 
 ```bash
-cmesh worker -c 192.168.1.10:7878 -t 3f9c0e…                 # uses all cores
-cmesh worker -c 192.168.1.10:7878 -t 3f9c0e… --slots 6 --tag gpu
+export CMESH_COORDINATOR=192.168.1.10:7878
+export CMESH_FINGERPRINT=sha256:d3a661fa9739a509af5527529d0be131723f6f286a8c5367075c2f60bfb98f7a
+export CMESH_WORKER_TOKEN=w_b4c409351ea68492a9e94d980196e56f
+
+cmesh worker                                    # all cores, all memory
+cmesh worker --slots 6 --memory 32000 --tag gpu # 6 slots, offer 32 GB, tagged
 ```
 
-**3. Submit work.** `{i}` is replaced by the task index and `{job}` by the job id:
+or, without environment variables:
+`cmesh worker -c 192.168.1.10:7878 -f sha256:d3a6… -t w_b4c4…`.
+
+**3. Submit work** with the admin token. `{i}` is replaced by the task index
+and `{job}` by the job id:
 
 ```bash
-export CMESH_COORDINATOR=192.168.1.10:7878 CMESH_TOKEN=3f9c0e…
+export CMESH_COORDINATOR=192.168.1.10:7878 CMESH_FINGERPRINT=sha256:d3a6… CMESH_ADMIN_TOKEN=a_0814…
 
 cmesh submit -r 1:300 --wait -- blender -b scene.blend -o //out/ -f {i}
 cmesh submit -r 0:999 --cpus 2 --timeout 600 -- python sim.py --seed {i}
-cmesh submit -r 1:8 --require gpu --min-mem 16000 -- python train.py --fold {i}
+cmesh submit -r 1:8 --require gpu --mem 12000 -- python train.py --fold {i}
 ```
+
+`--mem 12000` **reserves** 12 GB per running task, so a 32 GB machine runs
+at most two of them at once. `--min-mem 64000` instead only *filters*
+machines by total memory and reserves nothing. Neither is enforced by the
+OS. `$CMESH_ATTEMPT`, `$CMESH_TASK_INDEX`, `$CMESH_JOB` and `$CMESH_CPUS`
+are set for every task.
 
 **4. Watch it.**
 
 ```text
 $ cmesh status
-WORKERS  3   slots 9/12 busy   memory 48.0 GiB
+WORKERS  2   slots 0/10 busy   memory 24.0 GiB
   ID   NAME                 PLATFORM         SLOTS       MEM   DONE   FAIL  TAGS
-  2    laptop               macos/aarch64      4/4     16.0G     15      0
-  3    mac-mini             macos/aarch64      2/2     16.0G      7      0
-  4    tower                linux/x86_64       3/6     64.0G     21      0  gpu
+  1    tower                macos/aarch64      0/6      0/8G     16      6  gpu
+  2    laptop               macos/aarch64      0/4     0/16G      8      0
 
-JOBS  1
+JOBS  3
   ID   NAME                     PROGRESS                 DONE  RUNNING   FAIL   ELAPSED
-  1    render frames            [###########---------]  43/80        9      0     2m03s
+  1    echo frame {i} of job {… [####################]  20/20        0      0     455ms
+  2    echo gpu task {i}        [####################]    4/4        0      0       9ms
+  3    echo attempt $CMESH_ATT… [####################]    0/3        0      3      14ms
 
-$ cmesh job 1 --failed --output     # inspect failures with their stderr
-$ cmesh cancel 1
+$ cmesh job 3 --failed --output     # failures with their stderr tail
+$ cmesh wait 3                      # exit code 2 if any task failed
+$ cmesh cancel 3                    # drop pending tasks, kill running ones
 ```
+
+The output above is from a real run with two workers on one machine (the
+coordinator banner has its address and state path changed, and long values
+shortened with `…`). The examples in [`examples/`](examples/) go further: a
+[Monte Carlo estimate of pi](examples/monte-carlo-pi/) and a
+[parameter sweep](examples/parameter-sweep/).
+
+### Command reference
+
+| Command | Purpose | Key options |
+|---|---|---|
+| `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync` |
+| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name` |
+| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait` |
+| `cmesh status` | Workers and jobs | |
+| `cmesh job <id>` | One job's tasks | `--failed`, `-o/--output`, `--limit` |
+| `cmesh wait <id>` | Block until a job finishes | |
+| `cmesh cancel <id>` | Cancel a job | |
+
+Client commands take `-c/--coordinator` (`CMESH_COORDINATOR`, default
+`127.0.0.1:7878`), `-f/--fingerprint` (`CMESH_FINGERPRINT`) and
+`-t/--token` (`CMESH_ADMIN_TOKEN`). The worker takes the same `-c` and `-f`
+and `-t` from `CMESH_WORKER_TOKEN`. `CMESH_STATE_DIR` sets the
+coordinator's state directory and `CMESH_LOG=debug` turns on verbose logs.
+`cmesh <command> --help` shows everything.
 
 ## How it works
 
 ```text
-            ┌──────────── coordinator ─────────────┐
- cmesh  ──▶ │  job queue ─▶ scheduler (pure state) │ ──Assign──▶  worker: laptop   (4 slots)
- submit     │       ▲             │                │ ──Assign──▶  worker: tower    (6 slots, gpu)
-            │       └── requeue ◀─┘ worker lost     │ ◀─TaskDone─  worker: mac-mini (2 slots)
-            └──────────────────────────────────────┘ ◀─Heartbeat─
+            ┌────────────────── coordinator ──────────────────┐
+ cmesh  ─TLS▶ │ scheduler (pure state machine) ── SQLite (WAL) │ ─TLS─ Assign ──▶ worker: laptop (4 slots)
+ submit       │   per-job queues, leases,                       │ ─TLS─ Assign ──▶ worker: tower  (6 slots, gpu)
+              │   reservations, retries                         │ ◀──── TaskDone ─ worker: mac-mini
+              └─────────────────────────────────────────────────┘ ◀──── Heartbeat
 ```
 
-- **Protocol.** Length-prefixed JSON frames over TCP (`src/protocol.rs`). It's
-  easy to debug, and frames are capped at 16 MiB.
-- **Scheduler.** `src/scheduler.rs` is a pure, synchronous state machine with
-  no I/O. Placement, retries, requeue-on-loss and stale-result rejection are
-  all unit-tested in isolation, and placement is deterministic.
-- **Coordinator.** `src/coordinator.rs` owns the scheduler behind a mutex,
-  keeps one writer task per worker, and runs a reaper that evicts workers whose
-  heartbeats stop.
-- **Worker.** `src/worker.rs` runs each task with `sh -c` in its own process
-  group, streams output into bounded tail buffers, and enforces timeouts.
+The scheduler is a synchronous state machine with no I/O, so every rule is
+unit- and property-tested in isolation; the coordinator wraps it with TLS
+connections and a storage thread that group-commits state changes to
+SQLite. Workers run each task with `sh -c` in its own process group, keep
+the last 8 KiB of stdout/stderr, and kill the whole process tree on timeout,
+cancel or disconnect.
 
-### Failure semantics
+Read more:
+
+- [Architecture](docs/architecture.md): components, threading, complexity,
+  persistence, alternatives considered.
+- [Protocol](docs/protocol.md): framing, every message, versioning and the
+  1.x compatibility promise.
+- [Failure semantics](docs/failure-semantics.md): exactly what happens on
+  every kind of failure.
+- [Security model](docs/security-model.md): trust model, TLS pinning,
+  tokens, rotation, non-goals.
+- [Benchmarks](docs/benchmarks.md): measured numbers and how to reproduce
+  them.
+- [Audit of the v0.1 review](docs/AUDIT.md): what 1.0 fixed and why.
+
+## Failure semantics at a glance
 
 | Event | What happens |
 |---|---|
-| Task exits non-zero | Requeued until `--attempts` is exhausted, then marked failed |
-| Task exceeds `--timeout` | Process tree killed; counts as a failed attempt |
-| Worker disconnects / crashes | Its tasks are requeued at the **front** of the queue; this doesn't use up an attempt |
+| Task exits non-zero | Retried (back of the queue) until `--attempts` failures, then `Failed` |
+| Task exceeds `--timeout` | Process tree killed (Unix); counts as a failed attempt |
+| Worker crashes / disconnects | Its tasks are requeued at the front; no attempt used; after 5 such losses a task fails |
 | Worker freezes (no heartbeat for `--heartbeat-timeout`) | Evicted and treated like a disconnect |
-| Evicted worker later reports a result | Ignored, because the task now belongs to someone else |
-| Task keeps killing the machines running it | Marked failed after 5 losses |
-| `cmesh cancel` | Pending tasks are dropped; running tasks finish but are never retried or requeued |
-| Coordinator restarts | Workers reconnect automatically. **Queued jobs are lost** (state is in memory; see roadmap) |
+| Network partition | Coordinator evicts after 15 s, worker kills its tasks after 20 s; a task can briefly run twice |
+| Stale result (evicted worker, old attempt, before a restart) | Ignored: its lease no longer matches |
+| `cmesh cancel` | Pending tasks dropped, running tasks killed; nothing is retried |
+| Coordinator crash / restart | Acknowledged jobs survive; running tasks rerun; workers reconnect by themselves |
+| Disk error on the coordinator | Keeps running from memory; `submit` reports "accepted but not persisted" |
 
-Delivery is **at-least-once**. A task can run twice if its worker vanished
-after starting it, so write tasks to be idempotent (e.g. write to
-`frame_{i}.png`, not append to one shared file).
+Details and the reasoning: [docs/failure-semantics.md](docs/failure-semantics.md).
 
 ## Security
 
-Anyone holding the token can run arbitrary shell commands on every worker.
-Treat the token like an SSH key. The token is compared in constant time,
-unauthenticated peers are limited to small handshake frames and a cap on
-concurrent handshakes, but
-traffic is **not encrypted**, so only run ComputeMesh on networks you trust
-(home LAN, Tailscale/WireGuard). TLS is on the roadmap.
+Anyone with the **admin token** can run any command on every worker, as the
+user the worker runs as: treat it like an SSH key. The **worker token** only
+lets a machine join (it then sees the commands it is given). All traffic is
+TLS 1.3 and clients refuse a coordinator whose certificate doesn't match the
+pinned fingerprint. There is no sandboxing and no multi-tenant isolation;
+run workers under an account whose rights you are happy to hand to every
+admin. Revoke leaked tokens with `cmesh coordinator --rotate-credentials`.
+Full details, including the lack of post-quantum key exchange:
+[docs/security-model.md](docs/security-model.md). To report a vulnerability,
+see [SECURITY.md](SECURITY.md).
 
-## Development
+## Platforms
 
-```bash
-cargo test                          # 21 unit + 8 end-to-end tests
-CMESH_LOG=debug cmesh coordinator   # verbose scheduling logs
-```
-
-The end-to-end tests in `tests/mesh.rs` start real coordinators and workers
-over TCP and cover a worker crashing mid-job, a frozen worker evicted by
-heartbeat timeout, flaky-task retries, tag routing, killing a whole process
-tree on timeout, token rejection, and reconnecting after a coordinator
-restart.
-
-## Roadmap
-
-- [ ] Expire finished jobs (today they stay in coordinator memory until restart)
-- [ ] Abort running tasks on `cmesh cancel`
-- [ ] Persist the job queue (SQLite / append-only log) so a coordinator restart loses nothing
-- [ ] TLS (rustls) with pinned certificates
-- [ ] LAN auto-discovery (mDNS), so workers find the coordinator without an address
-- [ ] File staging: ship inputs to workers and collect outputs back
-- [ ] GPU detection (NVIDIA/Apple) feeding the `gpu` tag and VRAM requirements
-- [ ] Web dashboard
-- [ ] Task dependencies (DAGs)
+Linux and macOS are tested in CI (unit and end-to-end tests). Windows is
+built and unit-tested in CI, but the end-to-end tests are Unix-only and
+**process-tree cleanup is not implemented on Windows**: tasks run under
+`cmd /C`, and on timeout, cancel or disconnect only that shell is killed,
+not processes it started. Job Objects are planned for 1.x.
 
 ## Non-goals
 
 ComputeMesh distributes **independent tasks**. It does not pool RAM or VRAM
-across machines into one big computer, and it won't make a single-threaded
-program faster.
+across machines into one big computer, does not make a single-threaded
+program faster, and does not move files: inputs and outputs live on shared
+storage (NFS, SMB, a synced folder) or are fetched by the task itself (file
+staging is on the [roadmap](ROADMAP.md)).
+
+## Development
+
+```bash
+cargo test                          # 62 unit + 11 end-to-end tests + 1 doctest
+cargo clippy --all-targets -- -D warnings
+cargo bench                         # see docs/benchmarks.md
+CMESH_LOG=debug cmesh coordinator   # verbose scheduling logs
+```
+
+The end-to-end tests in `tests/mesh.rs` start real coordinators and workers
+over TLS and cover a worker crashing mid-job, a frozen worker evicted by
+heartbeat timeout, flaky-task retries, tag routing, killing a whole process
+tree on timeout, memory reservations, wrong tokens, a wrong fingerprint,
+cancelling running processes, and a coordinator restart that keeps its
+identity, credentials and unfinished work. See
+[CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md) and
+[ROADMAP.md](ROADMAP.md).
 
 ## License
 
