@@ -751,13 +751,25 @@ impl BlobStore {
         manifest_digest: Option<&Digest>,
         owner: &str,
     ) -> Result<()> {
-        let mut idx = lock(&self.inner.index);
-        let now = now_ms();
-        for d in m.blob_digests().iter().chain(manifest_digest) {
-            idx.pin(d, owner, now)?;
-            idx.touch(d, now)?;
-        }
-        Ok(())
+        let mut ds = m.blob_digests();
+        ds.extend(manifest_digest);
+        self.pin_all(&ds, owner)
+    }
+
+    /// Pins every digest in `ds` to `owner` in a single index transaction.
+    pub fn pin_all(&self, ds: &[Digest], owner: &str) -> Result<()> {
+        lock(&self.inner.index).pin_many(ds, owner, now_ms())
+    }
+
+    /// Owners currently pinning `d`, sorted.
+    pub fn pin_owners(&self, d: &Digest) -> Result<Vec<String>> {
+        lock(&self.inner.index).owners_of(d)
+    }
+
+    /// Every distinct pin owner whose name starts with `prefix` (for example
+    /// `"candidate:"`), sorted. Used to reconcile pins after a restart.
+    pub fn owners_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        lock(&self.inner.index).owners_with_prefix(prefix)
     }
 
     /// Releases every pin held by `owner`; returns how many were removed.

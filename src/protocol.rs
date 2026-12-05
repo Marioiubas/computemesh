@@ -9,6 +9,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub use crate::artifacts::Digest;
+
 /// Bumped whenever a message changes incompatibly.
 ///
 /// v2: `TaskSpec`/`TaskResult` carry an execution `lease` that the worker must
@@ -52,10 +54,31 @@ pub mod features {
     pub const IDEMPOTENT_SUBMIT: &str = "idempotent_submit";
     /// `JobView.blocked_reasons` is filled in.
     pub const BLOCKED_REASONS: &str = "blocked_reasons";
+    /// 1.1 portable workloads. From a coordinator (`Welcome.features`): it
+    /// hosts an artifact store, accepts `HelloData` data connections and the
+    /// artifact fields of `JobSpec` / `TaskResult`, and answers
+    /// `ArtifactStatus` / `ArtifactGc`. From a worker (`NodeInfo.features`):
+    /// it can stage inputs and collect outputs, so artifact jobs may be
+    /// placed on it.
+    pub const ARTIFACTS: &str = "artifacts";
 
     /// Everything this build's coordinator supports.
-    pub const ALL: &[&str] = &[DURABLE_COMPLETION, IDEMPOTENT_SUBMIT, BLOCKED_REASONS];
+    pub const ALL: &[&str] = &[
+        DURABLE_COMPLETION,
+        IDEMPOTENT_SUBMIT,
+        BLOCKED_REASONS,
+        ARTIFACTS,
+    ];
 }
+
+/// Largest raw chunk of a data stream (see [`write_chunk`]).
+pub const MAX_CHUNK: usize = 1024 * 1024;
+
+/// Most digests in one `Missing` request.
+pub const MAX_MISSING_DIGESTS: usize = 100_000;
+
+/// Most `collect` patterns per job.
+pub const MAX_COLLECT_PATTERNS: usize = 64;
 
 pub type JobId = u64;
 pub type WorkerId = u64;
@@ -78,6 +101,16 @@ pub struct NodeInfo {
     pub mem_mb: u64,
     /// Free-form capability labels, e.g. `gpu`, `blender`, `macos`.
     pub tags: Vec<String>,
+    /// Protocol capabilities of the worker software (1.1+), e.g.
+    /// [`features::ARTIFACTS`]. Absent from 1.0 workers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+impl NodeInfo {
+    pub fn has_feature(&self, f: &str) -> bool {
+        self.features.iter().any(|x| x == f)
+    }
 }
 
 /// What a client asks the mesh to run.
@@ -118,6 +151,17 @@ pub struct JobSpec {
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    /// 1.1: digest of the input manifest in the coordinator's artifact
+    /// store. Each task runs in a fresh workspace holding these files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Digest>,
+    /// 1.1: glob patterns (relative to the task workspace) of files to bring
+    /// back as the task's outputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collect: Vec<String>,
+    /// 1.1: most bytes of outputs one task may produce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<u64>,
 }
 
 fn one() -> i64 {
@@ -156,6 +200,11 @@ impl JobSpec {
             .replace("{i}", &index.to_string())
             .replace("{job}", &job.to_string())
     }
+
+    /// Does this job need a worker with artifact support (1.1+)?
+    pub fn uses_artifacts(&self) -> bool {
+        self.inputs.is_some() || !self.collect.is_empty()
+    }
 }
 
 /// One unit of work sent to a worker.
@@ -176,6 +225,22 @@ pub struct TaskSpec {
     pub timeout_secs: Option<u64>,
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
+    /// 1.1: input manifest to stage into the task's workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Digest>,
+    /// 1.1: output patterns to collect from the workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collect: Vec<String>,
+    /// 1.1: output size limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<u64>,
+}
+
+impl TaskSpec {
+    /// Does this task run in its own workspace (it has inputs or outputs)?
+    pub fn uses_workspace(&self) -> bool {
+        self.inputs.is_some() || !self.collect.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -195,6 +260,11 @@ pub struct TaskResult {
     pub stderr_tail: String,
     /// Set when the task could not run at all (spawn failure, timeout, …).
     pub error: Option<String>,
+    /// 1.1: manifest digest of the collected outputs. Only meaningful in an
+    /// accepted, successful result; the coordinator verifies the manifest
+    /// and its blobs are in its artifact store before accepting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<Digest>,
 }
 
 impl TaskResult {
@@ -213,6 +283,7 @@ impl TaskResult {
             stdout_tail: String::new(),
             stderr_tail: String::new(),
             error: None,
+            outputs: None,
         }
     }
 }
@@ -283,6 +354,42 @@ pub struct TaskView {
     pub last: Option<TaskResult>,
 }
 
+/// What a data connection ([`Msg::HelloData`]) acts for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DataPurpose {
+    /// An admin client (`cmesh submit` uploading inputs, `cmesh fetch`).
+    /// Requires the admin token.
+    Admin,
+    /// A worker acting for one execution lease it currently holds. Requires
+    /// the worker token, the worker id from that worker's `Welcome`, and
+    /// the `session` secret sent in that same `Welcome`.
+    Worker {
+        worker_id: WorkerId,
+        session: String,
+        lease: Lease,
+    },
+}
+
+/// Hub artifact-store statistics (`cmesh artifacts status`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ArtifactStats {
+    pub blob_count: u64,
+    pub total_bytes: u64,
+    pub max_total_bytes: u64,
+    pub reserved_bytes: u64,
+    pub active_uploads: usize,
+    /// Payload bytes received in `PutBlob`/`PutManifest` streams since the
+    /// coordinator started (dedup hits transfer nothing and count nothing).
+    pub uploaded_bytes: u64,
+    /// Blobs newly stored from uploads since start.
+    pub uploaded_blobs: u64,
+    /// Payload bytes sent in `GetBlob`/`GetManifest` streams since start.
+    pub downloaded_bytes: u64,
+    /// Data connections open right now.
+    pub data_connections: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Msg {
@@ -302,6 +409,11 @@ pub enum Msg {
         /// a 1.0.0 coordinator; ignored by 1.0.0 peers.
         #[serde(default)]
         features: Vec<String>,
+        /// 1.1, worker connections only: secret proving, on a data
+        /// connection, that the peer is the worker this `Welcome` was sent
+        /// to. Absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     Rejected {
         reason: String,
@@ -363,6 +475,10 @@ pub enum Msg {
         output: bool,
         #[serde(default)]
         limit: Option<usize>,
+        /// 1.1: skip this many matching tasks (paging). Ignored by older
+        /// coordinators, so only use it with `artifacts`.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset: usize,
     },
     JobReport {
         job: JobView,
@@ -378,6 +494,115 @@ pub enum Msg {
     Error {
         message: String,
     },
+
+    // ---- 1.1 artifacts: admin control requests ---------------------------
+    // Only sent to a coordinator that announced `artifacts`.
+    /// A -> C: hub store statistics.
+    ArtifactStatus,
+    ArtifactStatusReport {
+        stats: ArtifactStats,
+    },
+    /// A -> C: delete every unpinned blob idle for at least `min_idle_secs`.
+    ArtifactGc {
+        min_idle_secs: u64,
+    },
+    ArtifactGcReport {
+        deleted: usize,
+        freed_bytes: u64,
+        remaining_bytes: u64,
+    },
+
+    // ---- 1.1 artifacts: data connections (docs/TRANSFER_PROTOCOL.md) -----
+    /// First frame of a data connection. Answered with `Welcome` (no
+    /// session) or `Rejected`.
+    HelloData {
+        version: u32,
+        token: String,
+        purpose: DataPurpose,
+    },
+    /// Which of these blobs does the hub lack? -> `MissingReply`.
+    Missing {
+        digests: Vec<Digest>,
+    },
+    MissingReply {
+        missing: Vec<Digest>,
+    },
+    /// Upload a blob of `size` bytes. -> `Stored` (already present) or
+    /// `UploadOffset`, after which the sender streams chunks from that
+    /// offset and a zero-length chunk, and the hub answers `Stored` or
+    /// `Error`.
+    PutBlob {
+        digest: Digest,
+        size: u64,
+    },
+    /// As `PutBlob`, and the bytes must be a canonical manifest.
+    PutManifest {
+        digest: Digest,
+        size: u64,
+    },
+    UploadOffset {
+        offset: u64,
+    },
+    Stored {
+        digest: Digest,
+        size: u64,
+    },
+    /// Download a blob from `offset`. -> `Sending` followed by chunks and a
+    /// zero-length chunk, or `Error`.
+    GetBlob {
+        digest: Digest,
+        #[serde(default)]
+        offset: u64,
+    },
+    /// As `GetBlob` for a manifest.
+    GetManifest {
+        digest: Digest,
+        #[serde(default)]
+        offset: u64,
+    },
+    Sending {
+        /// Size of the whole blob.
+        size: u64,
+        offset: u64,
+    },
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Writes one raw data chunk: a big-endian `u32` length and the bytes. A
+/// zero-length chunk ends a stream. Bounded by [`WRITE_TIMEOUT`].
+pub async fn write_chunk<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> Result<()> {
+    if data.len() > MAX_CHUNK {
+        bail!("chunk too large: {} bytes", data.len());
+    }
+    let fut = async {
+        w.write_u32(data.len() as u32).await?;
+        w.write_all(data).await?;
+        if data.is_empty() {
+            w.flush().await?;
+        }
+        anyhow::Ok(())
+    };
+    match tokio::time::timeout(WRITE_TIMEOUT, fut).await {
+        Ok(r) => r,
+        Err(_) => bail!("write timed out after {WRITE_TIMEOUT:?}; peer is not reading"),
+    }
+}
+
+/// Reads one raw data chunk into `buf` (cleared first). Returns false for
+/// the zero-length end-of-stream chunk. Fails on EOF or a chunk larger than
+/// [`MAX_CHUNK`].
+pub async fn read_chunk<R: AsyncRead + Unpin>(r: &mut R, buf: &mut Vec<u8>) -> Result<bool> {
+    let len = r.read_u32().await.context("reading chunk header")? as usize;
+    if len > MAX_CHUNK {
+        bail!("peer sent oversized chunk ({len} bytes)");
+    }
+    buf.clear();
+    buf.resize(len, 0);
+    r.read_exact(buf).await.context("reading chunk")?;
+    Ok(len > 0)
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<()> {
@@ -462,6 +687,9 @@ mod tests {
             timeout_secs: None,
             cwd: None,
             env: vec![],
+            inputs: None,
+            collect: vec![],
+            max_output_bytes: None,
         }
     }
 
@@ -497,6 +725,7 @@ mod tests {
     /// The 1.0.0 shapes of the messages that gained optional fields in 1.0.1.
     #[derive(Debug, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
+    #[allow(clippy::large_enum_variant)]
     enum V100 {
         Welcome { id: u64 },
         Submit { job: JobSpec },
@@ -514,7 +743,7 @@ mod tests {
     fn new_optional_fields_interoperate_with_1_0_0() {
         // 1.0.0 coordinator -> 1.0.1 client: missing fields default.
         match serde_json::from_str::<Msg>(r#"{"type":"welcome","id":3}"#).unwrap() {
-            Msg::Welcome { id, features } => assert_eq!((id, features.len()), (3, 0)),
+            Msg::Welcome { id, features, .. } => assert_eq!((id, features.len()), (3, 0)),
             other => panic!("unexpected {other:?}"),
         }
         let v: JobView = serde_json::from_str(
@@ -528,6 +757,7 @@ mod tests {
         let welcome = serde_json::to_string(&Msg::Welcome {
             id: 9,
             features: features::ALL.iter().map(|s| s.to_string()).collect(),
+            session: Some("s".into()),
         })
         .unwrap();
         assert!(matches!(
@@ -564,6 +794,64 @@ mod tests {
         })
         .unwrap();
         assert!(!plain.contains("request_id"));
+    }
+
+    #[test]
+    fn artifact_fields_interoperate_with_1_0() {
+        // A 1.1 job without artifacts serialises exactly as 1.0 did, so a
+        // 1.0 coordinator (and the stored spec) see no difference.
+        let plain = serde_json::to_string(&spec(1, 2, 1)).unwrap();
+        for k in ["inputs", "collect", "max_output_bytes"] {
+            assert!(!plain.contains(k), "{plain}");
+        }
+        // 1.0 JSON (no artifact fields) decodes with defaults.
+        let r: TaskResult = serde_json::from_str(
+            r#"{"job":1,"slot":0,"index":1,"attempt":1,"worker":"w","success":true,
+                "exit_code":0,"duration_ms":1,"stdout_tail":"","stderr_tail":"","error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(r.outputs, None);
+        let n: NodeInfo = serde_json::from_str(
+            r#"{"name":"n","os":"o","arch":"a","cpus":1,"slots":1,"mem_mb":0,"tags":[]}"#,
+        )
+        .unwrap();
+        assert!(n.features.is_empty() && !n.has_feature(features::ARTIFACTS));
+        // Artifact fields round-trip.
+        let mut j = spec(1, 2, 1);
+        j.inputs = Some(Digest::of_bytes(b"m"));
+        j.collect = vec!["out/*.png".into()];
+        j.max_output_bytes = Some(10);
+        let back: JobSpec = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back, j);
+        assert!(back.uses_artifacts());
+        // The data hello has a stable shape.
+        let h = serde_json::to_value(Msg::HelloData {
+            version: PROTOCOL_VERSION,
+            token: "t".into(),
+            purpose: DataPurpose::Worker {
+                worker_id: 3,
+                session: "s".into(),
+                lease: 9,
+            },
+        })
+        .unwrap();
+        assert_eq!(h["type"], "hello_data");
+        assert_eq!(h["purpose"]["kind"], "worker");
+        assert_eq!(h["purpose"]["lease"], 9);
+    }
+
+    #[tokio::test]
+    async fn chunks_roundtrip_and_cap() {
+        let (mut a, mut b) = tokio::io::duplex(4 * MAX_CHUNK);
+        write_chunk(&mut a, b"hello").await.unwrap();
+        write_chunk(&mut a, &[]).await.unwrap();
+        assert!(write_chunk(&mut a, &vec![0; MAX_CHUNK + 1]).await.is_err());
+        let mut buf = Vec::new();
+        assert!(read_chunk(&mut b, &mut buf).await.unwrap());
+        assert_eq!(buf, b"hello");
+        assert!(!read_chunk(&mut b, &mut buf).await.unwrap());
+        a.write_u32((MAX_CHUNK + 1) as u32).await.unwrap();
+        assert!(read_chunk(&mut b, &mut buf).await.is_err());
     }
 
     #[test]

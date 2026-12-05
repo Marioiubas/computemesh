@@ -33,9 +33,14 @@ use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
-    is_reserved_env, JobId, JobSpec, JobView, Lease, Msg, NodeInfo, TaskResult, TaskSpec,
+    features, is_reserved_env, JobId, JobSpec, JobView, Lease, Msg, NodeInfo, TaskResult, TaskSpec,
     TaskStatus, TaskView, WorkerId, MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
 };
+
+/// Blocked reason for an artifact job when no connected worker can stage
+/// inputs or collect outputs.
+pub const NEEDS_ARTIFACTS: &str =
+    "needs artifact support: no connected worker runs ComputeMesh 1.1+ with artifacts enabled";
 
 /// A task is abandoned after its worker vanishes this many times. Guards
 /// against a command that reliably crashes the machine running it.
@@ -400,6 +405,7 @@ fn node_eligible(n: &NodeInfo, spec: &JobSpec) -> bool {
         && (spec.min_mem_mb == 0 || n.mem_mb >= spec.min_mem_mb)
         && (spec.mem_mb == 0 || n.mem_mb >= spec.mem_mb)
         && spec.require_tags.iter().all(|t| n.tags.contains(t))
+        && (!spec.uses_artifacts() || n.has_feature(features::ARTIFACTS))
 }
 
 /// Why no worker in `workers` could ever run a task of `spec`, as readable
@@ -448,6 +454,9 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
             spec.min_mem_mb
         ));
     }
+    if spec.uses_artifacts() && !workers.iter().any(|n| n.has_feature(features::ARTIFACTS)) {
+        reasons.push(NEEDS_ARTIFACTS.into());
+    }
     if reasons.is_empty() {
         // Every requirement is met somewhere, just not all on one machine.
         let mut want = vec![format!("{cpus} cpus")];
@@ -459,6 +468,9 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
         }
         for t in &spec.require_tags {
             want.push(format!("tag {t}"));
+        }
+        if spec.uses_artifacts() {
+            want.push("artifact support".into());
         }
         reasons.push(format!(
             "no single connected worker has all of: {}",
@@ -770,6 +782,9 @@ impl Scheduler {
                         timeout_secs: spec.timeout_secs,
                         cwd: spec.cwd.clone(),
                         env: spec.env.clone(),
+                        inputs: spec.inputs,
+                        collect: spec.collect.clone(),
+                        max_output_bytes: spec.max_output_bytes,
                     },
                 });
             }
@@ -884,6 +899,18 @@ impl Scheduler {
         }
     }
 
+    /// The task that `worker` is running under `lease`, if that lease is
+    /// current: the worker holds the task, the lease matches and the task is
+    /// `Running` (not cancelled). This is the check behind every request a
+    /// worker makes on behalf of a lease (see `docs/security-model.md`).
+    pub fn running_lease(&self, worker: WorkerId, lease: Lease) -> Option<(JobId, usize)> {
+        let w = self.workers.get(&worker)?;
+        let (&key, _) = w.inflight.iter().find(|(_, f)| f.lease == lease)?;
+        let t = self.jobs.get(&key.0)?.tasks.get(key.1)?;
+        (t.status == TaskStatus::Running && t.lease == lease && t.worker == Some(worker))
+            .then_some(key)
+    }
+
     /// Unfinished jobs that no connected worker could ever run.
     pub fn unschedulable_jobs(&self) -> Vec<JobId> {
         if self.workers.is_empty() {
@@ -920,12 +947,25 @@ impl Scheduler {
         output: bool,
         limit: usize,
     ) -> Option<(JobView, Vec<TaskView>, bool)> {
+        self.task_views_from(id, failed_only, output, 0, limit)
+    }
+
+    /// [`Self::task_views`] skipping the first `offset` matching tasks.
+    pub fn task_views_from(
+        &self,
+        id: JobId,
+        failed_only: bool,
+        output: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(JobView, Vec<TaskView>, bool)> {
         let job = self.jobs.get(&id)?;
         let mut matching = job
             .tasks
             .iter()
             .enumerate()
-            .filter(|(_, t)| !failed_only || t.status == TaskStatus::Failed);
+            .filter(|(_, t)| !failed_only || t.status == TaskStatus::Failed)
+            .skip(offset);
         let tasks: Vec<TaskView> = matching
             .by_ref()
             .take(limit)
@@ -968,6 +1008,7 @@ mod tests {
             slots,
             mem_mb,
             tags: tags.iter().map(|s| s.to_string()).collect(),
+            features: vec![],
         }
     }
 
@@ -986,6 +1027,9 @@ mod tests {
             timeout_secs: None,
             cwd: None,
             env: vec![],
+            inputs: None,
+            collect: vec![],
+            max_output_bytes: None,
         }
     }
 
@@ -1003,6 +1047,7 @@ mod tests {
             stdout_tail: String::new(),
             stderr_tail: String::new(),
             error: None,
+            outputs: None,
         }
     }
 
@@ -1271,18 +1316,95 @@ mod tests {
             for mem in [0, 4000, 32001] {
                 for min_mem in [0, 32000, 40000] {
                     for tags in [vec![], vec!["gpu"], vec!["gpu", "blender"]] {
-                        let mut spec = job(1);
-                        spec.cpus = cpus;
-                        spec.mem_mb = mem;
-                        spec.min_mem_mb = min_mem;
-                        spec.require_tags = tags.iter().map(|t| t.to_string()).collect();
-                        let refs: Vec<&NodeInfo> = workers.iter().collect();
-                        let any = workers.iter().any(|w| node_eligible(w, &spec));
-                        assert_eq!(blocked_reasons(&spec, &refs).is_empty(), any, "{spec:?}");
+                        for artifacts in [false, true] {
+                            let mut spec = job(1);
+                            spec.cpus = cpus;
+                            spec.mem_mb = mem;
+                            spec.min_mem_mb = min_mem;
+                            spec.require_tags = tags.iter().map(|t| t.to_string()).collect();
+                            if artifacts {
+                                spec.collect = vec!["out/*".into()];
+                            }
+                            let refs: Vec<&NodeInfo> = workers.iter().collect();
+                            let any = workers.iter().any(|w| node_eligible(w, &spec));
+                            assert_eq!(blocked_reasons(&spec, &refs).is_empty(), any, "{spec:?}");
+                        }
                     }
                 }
             }
         }
+    }
+
+    fn artifact_node(name: &str, slots: u32) -> NodeInfo {
+        let mut n = node(name, slots, 0, &[]);
+        n.features = vec![features::ARTIFACTS.into()];
+        n
+    }
+
+    #[test]
+    fn artifact_jobs_only_go_to_artifact_workers() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("old", 8, 0, &[]));
+        let mut spec = job(4);
+        spec.inputs = Some(crate::artifacts::Digest::of_bytes(b"manifest"));
+        let (id, _) = s.submit(spec.clone()).unwrap();
+        assert!(s.schedule().is_empty(), "a 1.0 worker must never get it");
+        assert_eq!(s.job_blocked_reasons(id), vec![NEEDS_ARTIFACTS.to_string()]);
+        assert_eq!(s.unschedulable_jobs(), vec![id]);
+        // A plain job still runs on the old worker.
+        let (plain, _) = s.submit(job(1)).unwrap();
+        let a = s.schedule();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].task.job, plain);
+        assert!(!a[0].task.uses_workspace());
+
+        s.add_worker(2, artifact_node("new", 2));
+        assert!(s.job_blocked_reasons(id).is_empty());
+        let a = s.schedule();
+        assert_eq!(a.len(), 2);
+        for x in &a {
+            assert_eq!(x.worker, 2);
+            assert_eq!(x.task.inputs, spec.inputs);
+        }
+        // Combined requirements name artifact support too.
+        let mut both = spec.clone();
+        both.require_tags = vec!["gpu".into()];
+        let refs = [&node("gpu-box", 2, 0, &["gpu"]), &artifact_node("n", 2)];
+        assert_eq!(
+            blocked_reasons(&both, &refs),
+            vec!["no single connected worker has all of: 1 cpus, tag gpu, artifact support"]
+        );
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn running_lease_identifies_only_current_assignments() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, artifact_node("a", 1));
+        s.add_worker(2, artifact_node("b", 1));
+        let (id, _) = s.submit(job(3)).unwrap();
+        let a = s.schedule();
+        let (x, y) = (&a[0], &a[1]);
+        assert_eq!(
+            s.running_lease(x.worker, x.task.lease),
+            Some((id, x.task.slot))
+        );
+        // Another worker cannot claim it, and unknown leases are nothing.
+        assert_eq!(s.running_lease(y.worker, x.task.lease), None);
+        assert_eq!(s.running_lease(x.worker, x.task.lease + 1000), None);
+        assert_eq!(s.running_lease(99, x.task.lease), None);
+        // Once the result is in, the lease is dead.
+        accept(&mut s, x, true);
+        assert_eq!(s.running_lease(x.worker, x.task.lease), None);
+        // A cancelled task's lease is dead even while it still holds the slot.
+        s.cancel(id);
+        assert_eq!(s.running_lease(y.worker, y.task.lease), None);
+        // And an evicted worker's lease is dead.
+        let (id2, _) = s.submit(job(1)).unwrap();
+        let z = s.schedule().remove(0);
+        assert_eq!(z.task.job, id2);
+        s.remove_worker(z.worker);
+        assert_eq!(s.running_lease(z.worker, z.task.lease), None);
     }
 
     #[test]
@@ -1698,6 +1820,7 @@ mod tests {
             stdout_tail: String::new(),
             stderr_tail: String::new(),
             error: None,
+            outputs: None,
         };
         let tasks = vec![
             RestoredTask {

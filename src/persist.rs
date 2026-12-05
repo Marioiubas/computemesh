@@ -284,6 +284,7 @@ mod tests {
             slots: 4,
             mem_mb: 0,
             tags: vec![],
+            features: vec![],
         }
     }
 
@@ -327,6 +328,7 @@ mod tests {
                 stdout_tail: "ok".into(),
                 stderr_tail: String::new(),
                 error: None,
+                outputs: None,
             };
             assert!(s.complete(1, r).is_accepted());
             let job = s.job(id).unwrap();

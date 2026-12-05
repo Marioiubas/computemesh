@@ -118,6 +118,7 @@ mod tests;
 pub use digest::{hash_async_reader, hash_reader, Digest, Hasher, IO_BUF_SIZE};
 pub use error::{ArtifactError, Result};
 pub use glob::GlobPattern;
+pub(crate) use manifest::{is_executable, open_nofollow, walk};
 pub use manifest::{Entry, Manifest, ManifestBuilder, MANIFEST_VERSION, MAX_ENTRIES, WALK_LIMIT};
 pub use paths::{RelPath, MAX_COMPONENT_BYTES, MAX_DEPTH, MAX_PATH_BYTES};
 pub use stage::{collect, stage, CollectLimits};

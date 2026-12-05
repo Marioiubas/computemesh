@@ -614,6 +614,7 @@ mod tests {
                     let welcome = Msg::Welcome {
                         id: 7,
                         features: vec![],
+                        session: None,
                     };
                     write_msg(&mut wr, &welcome).await?;
                 }

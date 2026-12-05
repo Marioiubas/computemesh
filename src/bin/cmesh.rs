@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
 use computemesh::protocol::{features, generate_token, JobSpec, JobView, MAX_REQUEST_ID};
+use computemesh::transfer::{self, fmt_bytes};
 use computemesh::transport::parse_fingerprint;
 use computemesh::worker::{self, WorkerConfig};
 
@@ -48,6 +49,35 @@ fn default_state_dir() -> PathBuf {
         .join(".computemesh")
 }
 
+/// Parses a byte count: plain bytes, or with a K/M/G/T suffix (binary
+/// units, optional trailing `B`/`iB`), e.g. `50G`, `512MiB`.
+fn parse_bytes(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let t = t
+        .strip_suffix("iB")
+        .or_else(|| t.strip_suffix('B'))
+        .unwrap_or(t);
+    let (num, mult) = match t.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => {
+            let m: u64 = match c.to_ascii_uppercase() {
+                'K' => 1 << 10,
+                'M' => 1 << 20,
+                'G' => 1 << 30,
+                'T' => 1 << 40,
+                _ => return Err(format!("unknown size suffix in {s:?}")),
+            };
+            (&t[..i], m)
+        }
+        _ => (t, 1),
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad size {s:?} (examples: 1048576, 512M, 50G)"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("size {s:?} is too large"))
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the coordinator (one per mesh).
@@ -73,6 +103,13 @@ enum Cmd {
         /// fsync every commit so acknowledged jobs survive power loss.
         #[arg(long)]
         durable_fsync: bool,
+        /// Size limit of the artifact store (job inputs and outputs) in
+        /// <state-dir>/artifacts, e.g. 200G.
+        #[arg(long, value_parser = parse_bytes, default_value = "256G")]
+        artifacts_max_bytes: u64,
+        /// Largest single artifact file accepted, e.g. 64G.
+        #[arg(long, value_parser = parse_bytes, default_value = "64G")]
+        artifacts_max_blob_bytes: u64,
     },
     /// Join this machine to a mesh as a worker.
     Worker {
@@ -102,6 +139,17 @@ enum Cmd {
         /// Display name (default: hostname).
         #[arg(short, long)]
         name: Option<String>,
+        /// Where the artifact cache and task workspaces live
+        /// (default: ~/.computemesh/worker).
+        #[arg(long, env = "CMESH_WORKER_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Size limit of the local artifact cache, e.g. 50G (least recently
+        /// used inputs are evicted beyond it).
+        #[arg(long, value_parser = parse_bytes, default_value = "50G")]
+        cache_max_bytes: u64,
+        /// Keep each task's workspace after it finishes (debugging).
+        #[arg(long)]
+        keep_workspaces: bool,
     },
     /// Submit a batch job: one task per index in --range.
     Submit {
@@ -149,9 +197,42 @@ enum Cmd {
         /// after the request was sent.
         #[arg(long)]
         request_id: Option<String>,
+        /// Upload a file or directory and place it in every task's
+        /// workspace at DEST (default: its name), e.g. --input
+        /// ./scene.blend or --input ./tex:assets/textures (repeatable).
+        /// Tasks then run in a fresh workspace instead of --cwd.
+        #[arg(long = "input", value_name = "PATH[:DEST]")]
+        inputs: Vec<String>,
+        /// Bring back files matching this glob (relative to the workspace),
+        /// e.g. 'renders/*.png' (repeatable). Retrieve with `cmesh fetch`.
+        #[arg(long = "collect", value_name = "PATTERN")]
+        collect: Vec<String>,
+        /// Most bytes of outputs one task may produce, e.g. 2G.
+        #[arg(long, value_parser = parse_bytes)]
+        max_output_bytes: Option<u64>,
         /// Command template; `{i}` is the task index, `{job}` the job id.
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
+    },
+    /// Download a job's collected outputs to DIR/<task index>/<path>.
+    Fetch {
+        #[command(flatten)]
+        conn: Conn,
+        id: u64,
+        /// Destination directory (default: ./cmesh-job-<id>).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Only this task index.
+        #[arg(long)]
+        task: Option<i64>,
+        /// Overwrite files that already exist.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Inspect or clean the coordinator's artifact store.
+    Artifacts {
+        #[command(subcommand)]
+        cmd: ArtifactsCmd,
     },
     /// Show workers and jobs.
     Status {
@@ -187,6 +268,25 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ArtifactsCmd {
+    /// Show the store's size and transfer counters.
+    Status {
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Delete every blob no job references (inputs and outputs of existing
+    /// jobs are kept).
+    Gc {
+        #[command(flatten)]
+        conn: Conn,
+        /// Keep unreferenced blobs used within this many seconds (protects
+        /// uploads of a submit that is in progress).
+        #[arg(long, default_value_t = 300)]
+        min_idle_secs: u64,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -215,9 +315,13 @@ async fn run(cli: Cli) -> Result<i32> {
             max_finished_jobs,
             finished_ttl_hours,
             durable_fsync,
+            artifacts_max_bytes,
+            artifacts_max_blob_bytes,
         } => {
             let state_dir = state_dir.unwrap_or_else(default_state_dir);
             let mut cfg = CoordinatorConfig::new(&state_dir);
+            cfg.artifacts.max_total_bytes = artifacts_max_bytes;
+            cfg.artifacts.max_blob_bytes = artifacts_max_blob_bytes;
             cfg.heartbeat_timeout = Duration::from_secs(heartbeat_timeout.max(1));
             cfg.rotate_credentials = rotate_credentials;
             cfg.max_finished_jobs = max_finished_jobs;
@@ -258,6 +362,9 @@ async fn run(cli: Cli) -> Result<i32> {
             slots,
             tags,
             name,
+            state_dir,
+            cache_max_bytes,
+            keep_workspaces,
         } => {
             let fingerprint = parse_fingerprint(&fingerprint)?;
             let mut info = worker::detect_node_info(name, slots, tags);
@@ -272,7 +379,10 @@ async fn run(cli: Cli) -> Result<i32> {
                 "worker {} ({} {}, {} cpus, {} slots, {} MiB) -> {}",
                 info.name, info.os, info.arch, info.cpus, info.slots, info.mem_mb, coordinator
             );
-            let cfg = WorkerConfig::new(coordinator, fingerprint, token, info);
+            let mut cfg = WorkerConfig::new(coordinator, fingerprint, token, info);
+            cfg.state_dir = Some(state_dir.unwrap_or_else(|| default_state_dir().join("worker")));
+            cfg.cache_max_bytes = cache_max_bytes;
+            cfg.keep_workspaces = keep_workspaces;
             tokio::select! {
                 r = worker::run(cfg) => r?,
                 _ = tokio::signal::ctrl_c() => println!("worker stopped"),
@@ -294,6 +404,9 @@ async fn run(cli: Cli) -> Result<i32> {
             env,
             wait,
             request_id,
+            inputs,
+            collect,
+            max_output_bytes,
             command,
         } => {
             let (start, end) = parse_range(&range)?;
@@ -319,10 +432,28 @@ async fn run(cli: Cli) -> Result<i32> {
                 timeout_secs: timeout,
                 cwd,
                 env,
+                inputs: None,
+                collect,
+                max_output_bytes,
             };
+            let mut job = job;
             if let Some(r) = &request_id {
                 if r.is_empty() || r.len() > MAX_REQUEST_ID {
                     bail!("--request-id must be 1 to {MAX_REQUEST_ID} bytes long");
+                }
+            }
+            if !inputs.is_empty() && job.cwd.is_some() {
+                bail!(
+                    "--input runs each task in its own workspace; it cannot be combined with --cwd"
+                );
+            }
+            if !inputs.is_empty() || job.uses_artifacts() || job.max_output_bytes.is_some() {
+                // Refuse before uploading anything: a coordinator without
+                // the `artifacts` feature would silently drop these fields.
+                let mut client = connect(&conn).await?;
+                client.require_artifacts()?;
+                if !inputs.is_empty() {
+                    job.inputs = Some(upload_inputs(&mut client, &inputs).await?);
                 }
             }
             let (mut client, id, tasks) = submit_job(&conn, job, request_id).await?;
@@ -462,7 +593,126 @@ async fn run(cli: Cli) -> Result<i32> {
             println!("cancelled job {id} (pending tasks dropped, running tasks killed)");
             Ok(0)
         }
+        Cmd::Fetch {
+            conn,
+            id,
+            out,
+            task,
+            force,
+        } => {
+            let mut client = connect(&conn).await?;
+            client.require_artifacts()?;
+            let job = client.job(id).await?;
+            let out = out.unwrap_or_else(|| PathBuf::from(format!("cmesh-job-{id}")));
+            if !job.finished {
+                eprintln!("note: job {id} is still running; fetching the outputs published so far");
+            }
+            let r = transfer::fetch_job(&mut client, id, &out, task, force).await?;
+            println!(
+                "fetched {} files ({}) from {} task(s) into {}",
+                r.files,
+                fmt_bytes(r.bytes),
+                r.tasks,
+                out.display()
+            );
+            if r.without_outputs > 0 {
+                println!(
+                    "{} task(s) have no outputs (not finished, failed, cancelled, or the job collects nothing)",
+                    r.without_outputs
+                );
+            }
+            Ok(if r.tasks == 0 && r.without_outputs > 0 {
+                2
+            } else {
+                0
+            })
+        }
+        Cmd::Artifacts {
+            cmd: ArtifactsCmd::Status { conn },
+        } => {
+            let mut client = connect(&conn).await?;
+            let s = client.artifact_status().await?;
+            println!(
+                "ARTIFACT STORE  {} blobs, {} of {} used{}",
+                s.blob_count,
+                fmt_bytes(s.total_bytes),
+                fmt_bytes(s.max_total_bytes),
+                if s.reserved_bytes > 0 {
+                    format!(
+                        ", {} reserved by {} upload(s) in progress",
+                        fmt_bytes(s.reserved_bytes),
+                        s.active_uploads
+                    )
+                } else {
+                    String::new()
+                }
+            );
+            println!(
+                "  since start: uploaded {} in {} new blob(s), downloaded {}; {} data connection(s) open",
+                fmt_bytes(s.uploaded_bytes),
+                s.uploaded_blobs,
+                fmt_bytes(s.downloaded_bytes),
+                s.data_connections
+            );
+            Ok(0)
+        }
+        Cmd::Artifacts {
+            cmd:
+                ArtifactsCmd::Gc {
+                    conn,
+                    min_idle_secs,
+                },
+        } => {
+            let mut client = connect(&conn).await?;
+            let (deleted, freed, remaining) = client.artifact_gc(min_idle_secs).await?;
+            println!(
+                "deleted {deleted} unreferenced blob(s), freed {}; {} remain",
+                fmt_bytes(freed),
+                fmt_bytes(remaining)
+            );
+            Ok(0)
+        }
     }
+}
+
+/// Hashes the `--input`s, uploads what the coordinator lacks and returns
+/// the input manifest digest. Progress goes to stderr.
+async fn upload_inputs(
+    client: &mut Client,
+    inputs: &[String],
+) -> Result<computemesh::artifacts::Digest> {
+    use std::io::Write;
+    let args = inputs
+        .iter()
+        .map(|s| transfer::parse_input_arg(s))
+        .collect::<Result<Vec<_>>>()?;
+    eprint!("hashing inputs… ");
+    let prepared = tokio::task::spawn_blocking(move || transfer::prepare_inputs(&args)).await??;
+    eprintln!(
+        "{} files, {}",
+        prepared.manifest.len(),
+        fmt_bytes(prepared.manifest.total_size())
+    );
+    let mut conn = client.data_connector().connect().await?;
+    let mut last = std::time::Instant::now();
+    let mut progress = |sent: u64, total: u64| {
+        if last.elapsed() >= Duration::from_millis(200) || sent == total {
+            last = std::time::Instant::now();
+            eprint!("\ruploading {} / {}   ", fmt_bytes(sent), fmt_bytes(total));
+            std::io::stderr().flush().ok();
+        }
+    };
+    let r = transfer::upload_inputs(&mut conn, &prepared, &mut progress).await?;
+    if r.uploaded_bytes > 0 {
+        eprintln!();
+    }
+    eprintln!(
+        "inputs {}: uploaded {}, skipped {} already on the coordinator (deduplicated per whole file)",
+        r.manifest,
+        fmt_bytes(r.uploaded_bytes),
+        fmt_bytes(r.skipped_bytes)
+    );
+    Ok(r.manifest)
 }
 
 /// Submits `job` under an idempotency key (the given one, or a random one).
@@ -479,6 +729,9 @@ async fn submit_job(
     let explicit = request_id.is_some();
     let rid = request_id.unwrap_or_else(|| format!("cli-{}", generate_token()));
     let mut client = connect(conn).await?;
+    if job.uses_artifacts() || job.max_output_bytes.is_some() {
+        client.require_artifacts()?;
+    }
     let idempotent = client.supports(features::IDEMPOTENT_SUBMIT);
     if explicit && !idempotent {
         eprintln!("warning: this coordinator predates 1.0.1 and ignores --request-id");
@@ -616,5 +869,29 @@ fn truncate(s: &str, n: usize) -> String {
         let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
         t.push('…');
         t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_sizes() {
+        assert_eq!(parse_bytes("123"), Ok(123));
+        assert_eq!(parse_bytes("2K"), Ok(2048));
+        assert_eq!(parse_bytes("512M"), Ok(512 << 20));
+        assert_eq!(parse_bytes("50G"), Ok(50 << 30));
+        assert_eq!(parse_bytes("1GiB"), Ok(1 << 30));
+        assert_eq!(parse_bytes("3MB"), Ok(3 << 20));
+        assert!(parse_bytes("x").is_err());
+        assert!(parse_bytes("5Q").is_err());
+        assert!(parse_bytes("99999999T").is_err());
+    }
+
+    #[test]
+    fn cli_parses() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 }

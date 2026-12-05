@@ -4,9 +4,10 @@ use anyhow::{bail, Result};
 use tokio::io::{ReadHalf, WriteHalf};
 
 use crate::protocol::{
-    features, read_msg, send_msg, JobId, JobSpec, JobView, Msg, TaskView, WorkerView,
-    PROTOCOL_VERSION,
+    features, read_msg, send_msg, ArtifactStats, DataPurpose, JobId, JobSpec, JobView, Msg,
+    TaskView, WorkerView, PROTOCOL_VERSION,
 };
+use crate::transfer::Connector;
 use crate::transport::{self, ClientStream};
 
 /// The coordinator answered a request with `Msg::Error`: it received the
@@ -27,6 +28,9 @@ pub struct Client {
     rd: ReadHalf<ClientStream>,
     wr: WriteHalf<ClientStream>,
     features: Vec<String>,
+    addr: String,
+    fingerprint: String,
+    token: String,
 }
 
 impl Client {
@@ -39,6 +43,9 @@ impl Client {
             rd,
             wr,
             features: Vec::new(),
+            addr: addr.to_string(),
+            fingerprint: fingerprint.to_string(),
+            token: token.to_string(),
         };
         let hello = Msg::HelloClient {
             version: PROTOCOL_VERSION,
@@ -121,12 +128,27 @@ impl Client {
         output: bool,
         limit: Option<usize>,
     ) -> Result<(JobView, Vec<TaskView>, bool)> {
+        self.job_tasks_from(id, failed_only, output, 0, limit).await
+    }
+
+    /// [`Self::job_tasks`] skipping the first `offset` matching tasks. A
+    /// non-zero offset needs the `artifacts` feature (1.1); older
+    /// coordinators ignore it.
+    pub async fn job_tasks_from(
+        &mut self,
+        id: JobId,
+        failed_only: bool,
+        output: bool,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<(JobView, Vec<TaskView>, bool)> {
         let q = Msg::JobQuery {
             id,
             tasks: limit != Some(0),
             failed_only,
             output,
             limit,
+            offset,
         };
         match self.request(q).await? {
             Msg::JobReport {
@@ -134,6 +156,52 @@ impl Client {
                 tasks,
                 truncated,
             } => Ok((job, tasks, truncated)),
+            other => bail!("unexpected reply: {other:?}"),
+        }
+    }
+
+    /// Fails unless the coordinator announced the 1.1 `artifacts` feature:
+    /// an older coordinator would drop the artifact fields of a job (and
+    /// close the connection on an artifact request).
+    pub fn require_artifacts(&self) -> Result<()> {
+        if !self.supports(features::ARTIFACTS) {
+            bail!(
+                "this coordinator does not support artifacts (--input, --collect, fetch); \
+                 it must run ComputeMesh 1.1 or newer"
+            );
+        }
+        Ok(())
+    }
+
+    /// Where to open admin data connections to this coordinator.
+    pub fn data_connector(&self) -> Connector {
+        Connector {
+            addr: self.addr.clone(),
+            fingerprint: self.fingerprint.clone(),
+            token: self.token.clone(),
+            purpose: DataPurpose::Admin,
+        }
+    }
+
+    /// Hub store statistics (`artifacts` feature required).
+    pub async fn artifact_status(&mut self) -> Result<ArtifactStats> {
+        self.require_artifacts()?;
+        match self.request(Msg::ArtifactStatus).await? {
+            Msg::ArtifactStatusReport { stats } => Ok(stats),
+            other => bail!("unexpected reply: {other:?}"),
+        }
+    }
+
+    /// Deletes unpinned hub blobs idle for at least `min_idle_secs`;
+    /// returns `(deleted, freed_bytes, remaining_bytes)`.
+    pub async fn artifact_gc(&mut self, min_idle_secs: u64) -> Result<(usize, u64, u64)> {
+        self.require_artifacts()?;
+        match self.request(Msg::ArtifactGc { min_idle_secs }).await? {
+            Msg::ArtifactGcReport {
+                deleted,
+                freed_bytes,
+                remaining_bytes,
+            } => Ok((deleted, freed_bytes, remaining_bytes)),
             other => bail!("unexpected reply: {other:?}"),
         }
     }

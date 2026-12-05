@@ -18,10 +18,12 @@
 pub mod artifacts;
 pub mod client;
 pub mod coordinator;
+pub mod hub;
 pub mod persist;
 pub mod protocol;
 pub mod scheduler;
 pub mod storage;
+pub mod transfer;
 pub mod transport;
 mod util;
 #[cfg(windows)]

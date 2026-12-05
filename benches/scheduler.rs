@@ -39,6 +39,7 @@ fn node(i: u64) -> NodeInfo {
         slots: SLOTS_PER_WORKER,
         mem_mb: 0,
         tags: vec![],
+        features: vec![],
     }
 }
 
@@ -57,6 +58,9 @@ fn job(tasks: i64) -> JobSpec {
         timeout_secs: None,
         cwd: None,
         env: vec![],
+        inputs: None,
+        collect: vec![],
+        max_output_bytes: None,
     }
 }
 

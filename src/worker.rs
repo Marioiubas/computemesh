@@ -1,10 +1,12 @@
 //! The worker agent: connects to a coordinator, advertises its hardware, runs
 //! assigned shell commands concurrently and reports results.
 
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -12,10 +14,14 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 
-use crate::protocol::{
-    is_reserved_env, read_msg, send_msg, JobId, Lease, Msg, NodeInfo, TaskResult, TaskSpec,
-    PROTOCOL_VERSION,
+use crate::artifacts::{
+    collect, stage, BlobStore, CollectLimits, Digest, GcPolicy, GlobPattern, Manifest, StoreConfig,
 };
+use crate::protocol::{
+    features, is_reserved_env, read_msg, send_msg, DataPurpose, JobId, Lease, Msg, NodeInfo,
+    TaskResult, TaskSpec, WorkerId, PROTOCOL_VERSION,
+};
+use crate::transfer::{self, Connector};
 use crate::transport::{self, TransportError};
 use crate::util::AbortOnDrop;
 
@@ -38,6 +44,16 @@ pub struct WorkerConfig {
     pub idle_timeout: Duration,
     /// Keep reconnecting after the coordinator goes away.
     pub reconnect: bool,
+    /// 1.1: directory for the local artifact cache (`artifacts/`) and task
+    /// workspaces (`workspaces/`). `None` disables artifact support: the
+    /// worker then does not advertise `artifacts` and never receives jobs
+    /// with inputs or outputs.
+    pub state_dir: Option<PathBuf>,
+    /// Size limit of the local artifact cache; least recently used unpinned
+    /// blobs are evicted beyond it.
+    pub cache_max_bytes: u64,
+    /// Keep each task's workspace after its result is sent (debugging).
+    pub keep_workspaces: bool,
 }
 
 impl WorkerConfig {
@@ -55,6 +71,79 @@ impl WorkerConfig {
             heartbeat: Duration::from_secs(3),
             idle_timeout: Duration::from_secs(20),
             reconnect: true,
+            state_dir: None,
+            cache_max_bytes: 50 * 1024 * 1024 * 1024,
+            keep_workspaces: false,
+        }
+    }
+}
+
+/// The worker's local artifact cache and workspace root.
+#[derive(Clone)]
+struct Local {
+    store: BlobStore,
+    workspaces: PathBuf,
+    keep: bool,
+}
+
+impl Local {
+    /// Opens `<state_dir>/artifacts` and resets `<state_dir>/workspaces`:
+    /// workspaces and lease pins left by a previous run (a crash) belong to
+    /// leases that are dead now.
+    fn open(cfg: &WorkerConfig, dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let store = BlobStore::open_dir(
+            dir.join("artifacts"),
+            StoreConfig {
+                max_total_bytes: cfg.cache_max_bytes,
+                eviction_min_idle: Duration::from_secs(60),
+                ..StoreConfig::default()
+            },
+        )
+        .context("opening the worker's artifact cache")?;
+        for owner in store.owners_with_prefix("lease:")? {
+            store.unpin(&owner)?;
+        }
+        let workspaces = dir.join("workspaces");
+        if workspaces.exists() && !cfg.keep_workspaces {
+            remove_tree(&workspaces)
+                .with_context(|| format!("cleaning {}", workspaces.display()))?;
+        }
+        std::fs::create_dir_all(&workspaces)?;
+        Ok(Local {
+            store,
+            workspaces,
+            keep: cfg.keep_workspaces,
+        })
+    }
+}
+
+/// What a workspace task needs from its session.
+struct TaskCtx {
+    local: Local,
+    /// Present only when the coordinator announced `artifacts`.
+    data: Option<DataAccess>,
+}
+
+struct DataAccess {
+    addr: String,
+    fingerprint: String,
+    token: String,
+    worker_id: WorkerId,
+    session: String,
+}
+
+impl DataAccess {
+    fn connector(&self, lease: Lease) -> Connector {
+        Connector {
+            addr: self.addr.clone(),
+            fingerprint: self.fingerprint.clone(),
+            token: self.token.clone(),
+            purpose: DataPurpose::Worker {
+                worker_id: self.worker_id,
+                session: self.session.clone(),
+                lease,
+            },
         }
     }
 }
@@ -68,10 +157,22 @@ enum SessionEnd {
 
 /// Runs the worker until rejected (or until the connection ends, when
 /// `reconnect` is false).
-pub async fn run(cfg: WorkerConfig) -> Result<()> {
+pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
+    let local = match &cfg.state_dir {
+        Some(dir) => {
+            let dir = dir.clone();
+            let c = cfg.clone();
+            let l = tokio::task::spawn_blocking(move || Local::open(&c, &dir)).await??;
+            if !cfg.info.has_feature(features::ARTIFACTS) {
+                cfg.info.features.push(features::ARTIFACTS.into());
+            }
+            Some(l)
+        }
+        None => None,
+    };
     let mut backoff = Duration::from_millis(500);
     loop {
-        match session(&cfg).await {
+        match session(&cfg, local.as_ref()).await {
             Ok(SessionEnd::Rejected(reason)) => bail!("coordinator rejected worker: {reason}"),
             Ok(SessionEnd::Lost) => {
                 warn!("lost connection to coordinator");
@@ -87,7 +188,7 @@ pub async fn run(cfg: WorkerConfig) -> Result<()> {
     }
 }
 
-async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
+async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd> {
     let tls = match transport::connect(&cfg.coordinator, &cfg.fingerprint).await {
         Ok(s) => s,
         Err(e) => {
@@ -109,12 +210,37 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
         },
     )
     .await?;
-    let id = match tokio::time::timeout(Duration::from_secs(10), read_msg(&mut rd)).await {
-        Ok(Ok(Some(Msg::Welcome { id, .. }))) => id,
-        Ok(Ok(Some(Msg::Rejected { reason }))) => return Ok(SessionEnd::Rejected(reason)),
-        Ok(other) => return Err(anyhow!("unexpected handshake reply: {other:?}")),
-        Err(_) => return Err(anyhow!("coordinator did not answer the handshake")),
-    };
+    let (id, coord_features, data_session) =
+        match tokio::time::timeout(Duration::from_secs(10), read_msg(&mut rd)).await {
+            Ok(Ok(Some(Msg::Welcome {
+                id,
+                features,
+                session,
+            }))) => (id, features, session),
+            Ok(Ok(Some(Msg::Rejected { reason }))) => return Ok(SessionEnd::Rejected(reason)),
+            Ok(other) => return Err(anyhow!("unexpected handshake reply: {other:?}")),
+            Err(_) => return Err(anyhow!("coordinator did not answer the handshake")),
+        };
+    // Data connections are only opened to a coordinator that announced
+    // artifacts (a 1.0 one would drop the connection on `HelloData`).
+    let ctx = local.map(|l| {
+        let data = match data_session {
+            Some(session) if coord_features.iter().any(|f| f == features::ARTIFACTS) => {
+                Some(DataAccess {
+                    addr: cfg.coordinator.clone(),
+                    fingerprint: cfg.fingerprint.clone(),
+                    token: cfg.token.clone(),
+                    worker_id: id,
+                    session,
+                })
+            }
+            _ => None,
+        };
+        Arc::new(TaskCtx {
+            local: l.clone(),
+            data,
+        })
+    });
     info!(
         id,
         coordinator = %cfg.coordinator,
@@ -142,7 +268,7 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
     // Dropping the JoinSet aborts the task futures, and the process-tree
     // guard then kills the child processes, so a lost connection never leaves
     // orphans running work the coordinator has already handed to someone else.
-    let mut running: JoinSet<TaskResult> = JoinSet::new();
+    let mut running: JoinSet<(TaskResult, Option<WorkspaceGuard>)> = JoinSet::new();
     let mut handles: HashMap<(JobId, usize, Lease), (AbortHandle, TaskSpec)> = HashMap::new();
     let mut heartbeat = tokio::time::interval(cfg.heartbeat);
     let name = cfg.info.name.clone();
@@ -154,7 +280,12 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
                 Some(Msg::Assign { task }) => {
                     debug!(job = task.job, index = task.index, attempt = task.attempt, lease = task.lease, "running task");
                     let key = (task.job, task.slot, task.lease);
-                    let h = running.spawn(run_task(task.clone(), name.clone()));
+                    let h = if task.uses_workspace() {
+                        running.spawn(run_workspace_task(task.clone(), name.clone(), ctx.clone()))
+                    } else {
+                        let (t, n) = (task.clone(), name.clone());
+                        running.spawn(async move { (run_task(t, n).await, None) })
+                    };
                     handles.insert(key, (h, task));
                 }
                 Some(Msg::Abort { job, slot, lease }) => {
@@ -175,7 +306,7 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
             },
             Some(done) = running.join_next(), if !running.is_empty() => {
                 // Err means the task was aborted; its result was already sent.
-                if let Ok(result) = done {
+                if let Ok((result, workspace)) = done {
                     if handles.remove(&(result.job, result.slot, result.lease)).is_none() {
                         continue; // aborted after it finished; already reported
                     }
@@ -187,6 +318,9 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
                     if out_tx.send(Msg::TaskDone { result }).is_err() {
                         break;
                     }
+                    // The outputs are uploaded and the result handed to the
+                    // writer: the workspace can go.
+                    drop(workspace);
                 }
             },
             _ = heartbeat.tick() => {
@@ -273,16 +407,32 @@ fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
 }
 
 pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
+    let deadline = task
+        .timeout_secs
+        .map(|s| Instant::now() + Duration::from_secs(s));
+    run_process(&task, worker, None, deadline).await
+}
+
+/// Runs the task's command, in `cwd` if given (else the job's `cwd`),
+/// killing its process tree at `deadline`.
+async fn run_process(
+    task: &TaskSpec,
+    worker: String,
+    cwd: Option<&Path>,
+    deadline: Option<Instant>,
+) -> TaskResult {
     let start = Instant::now();
-    let mut result = TaskResult::for_task(&task, worker);
+    let mut result = TaskResult::for_task(task, worker);
 
     let mut cmd = shell(&task.command);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    apply_task_env(&mut cmd, &task);
-    if let Some(dir) = &task.cwd {
+    apply_task_env(&mut cmd, task);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    } else if let Some(dir) = &task.cwd {
         cmd.current_dir(dir);
     }
 
@@ -337,10 +487,8 @@ pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
         let (status, out, err) = tokio::join!(child.wait(), read_tail(stdout), read_tail(stderr));
         (status, out, err)
     };
-    let outcome = match task.timeout_secs {
-        Some(s) => tokio::time::timeout(Duration::from_secs(s), work)
-            .await
-            .ok(),
+    let outcome = match deadline {
+        Some(d) => tokio::time::timeout_at(d.into(), work).await.ok(),
         None => Some(work.await),
     };
 
@@ -371,6 +519,306 @@ pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
     }
     result.duration_ms = start.elapsed().as_millis() as u64;
     result
+}
+
+/// Runs a task that has inputs and/or outputs (1.1): in a fresh workspace
+/// `workspaces/job-<J>/task-<S>/lease-<L>/`, with inputs fetched into the
+/// local cache (verified) and copied in, and outputs collected and uploaded
+/// as candidates of this lease before the result is reported. Transfers
+/// count toward the task's timeout; aborting the task drops in-flight
+/// transfers and (through the guard) removes the workspace.
+async fn run_workspace_task(
+    task: TaskSpec,
+    worker: String,
+    ctx: Option<Arc<TaskCtx>>,
+) -> (TaskResult, Option<WorkspaceGuard>) {
+    let start = Instant::now();
+    let deadline = task.timeout_secs.map(|s| start + Duration::from_secs(s));
+    let mut result = TaskResult::for_task(&task, worker.clone());
+    let fail = |mut r: TaskResult, msg: String| {
+        r.error = Some(msg);
+        r.duration_ms = start.elapsed().as_millis() as u64;
+        r
+    };
+    let Some(ctx) = ctx else {
+        return (
+            fail(
+                result,
+                "this worker has no artifact store (start it with --state-dir)".into(),
+            ),
+            None,
+        );
+    };
+    let Some(data) = &ctx.data else {
+        return (
+            fail(
+                result,
+                "the coordinator does not support artifacts; cannot stage inputs or collect outputs"
+                    .into(),
+            ),
+            None,
+        );
+    };
+    if task.inputs.is_some() && task.cwd.is_some() {
+        return (
+            fail(
+                result,
+                "failed to start: a job with inputs cannot also set cwd".into(),
+            ),
+            None,
+        );
+    }
+    let store = ctx.local.store.clone();
+    let owner = format!("lease:{}", task.lease);
+    let ws = ctx
+        .local
+        .workspaces
+        .join(format!("job-{}", task.job))
+        .join(format!("task-{}", task.slot))
+        .join(format!("lease-{}", task.lease));
+    let guard = WorkspaceGuard {
+        path: ws.clone(),
+        keep: ctx.local.keep,
+        store: store.clone(),
+        owner: owner.clone(),
+    };
+    let w = ws.clone();
+    let made = tokio::task::spawn_blocking(move || {
+        if w.exists() {
+            remove_tree(&w)?;
+        }
+        std::fs::create_dir_all(&w)
+    })
+    .await;
+    if let Err(e) = made.map_err(io_err).and_then(|r| r) {
+        return (
+            fail(
+                result,
+                format!("failed to start: cannot create workspace: {e}"),
+            ),
+            Some(guard),
+        );
+    }
+    let timed_out = |what: &str| {
+        format!(
+            "timed out after {}s ({what})",
+            task.timeout_secs.unwrap_or(0)
+        )
+    };
+    let connector = data.connector(task.lease);
+
+    if let Some(md) = task.inputs {
+        let fetched = within(deadline, fetch_inputs(&connector, &store, md, &owner)).await;
+        let m = match fetched {
+            Some(Ok(m)) => m,
+            Some(Err(e)) => {
+                return (
+                    fail(result, format!("failed to start: fetching inputs: {e:#}")),
+                    Some(guard),
+                )
+            }
+            None => return (fail(result, timed_out("fetching inputs")), Some(guard)),
+        };
+        let (s, w) = (store.clone(), ws.clone());
+        let staged = tokio::task::spawn_blocking(move || stage(&s, &m, &w)).await;
+        if let Err(e) = staged.map_err(io_err).and_then(|r| r.map_err(io_err)) {
+            return (
+                fail(result, format!("failed to start: staging inputs: {e}")),
+                Some(guard),
+            );
+        }
+    }
+
+    result = run_process(&task, worker, Some(&ws), deadline).await;
+    if result.success && !task.collect.is_empty() {
+        match within(
+            deadline,
+            collect_and_upload(&connector, &store, &task, &ws, &owner),
+        )
+        .await
+        {
+            Some(Ok(md)) => result.outputs = Some(md),
+            Some(Err(e)) => {
+                result.success = false;
+                result.error = Some(format!("collecting outputs: {e:#}"));
+            }
+            None => {
+                result.success = false;
+                result.error = Some(timed_out("uploading outputs"));
+            }
+        }
+    }
+    result.duration_ms = start.elapsed().as_millis() as u64;
+    (result, Some(guard))
+}
+
+fn io_err(e: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::other(e.to_string())
+}
+
+/// Runs `fut` until `deadline`; `None` if it passed.
+async fn within<T>(
+    deadline: Option<Instant>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d.into(), fut).await.ok(),
+        None => Some(fut.await),
+    }
+}
+
+/// Fetches the input manifest and every blob the local cache lacks, pinned
+/// to `owner` (pin first, then fetch, so cache GC cannot race).
+async fn fetch_inputs(
+    connector: &Connector,
+    store: &BlobStore,
+    md: Digest,
+    owner: &str,
+) -> Result<Manifest> {
+    let mut conn: Option<transfer::DataConn> = None;
+    let (s, o) = (store.clone(), owner.to_string());
+    let have = tokio::task::spawn_blocking(move || s.pin(&md, &o)).await??;
+    if !have {
+        let c = conn.insert(connector.connect().await?);
+        transfer::download_into_store(c, connector, store, md, true, owner).await?;
+    }
+    let (s, o) = (store.clone(), owner.to_string());
+    let (m, missing) = tokio::task::spawn_blocking(move || -> Result<(Manifest, Vec<Digest>)> {
+        let m = s.get_manifest(&md)?;
+        s.pin_manifest(&m, Some(&md), &o)?;
+        let missing = s.missing(&m)?;
+        Ok((m, missing))
+    })
+    .await??;
+    for d in missing {
+        let c = match conn.as_mut() {
+            Some(c) => c,
+            None => conn.insert(connector.connect().await?),
+        };
+        transfer::download_into_store(c, connector, store, d, false, owner).await?;
+    }
+    Ok(m)
+}
+
+/// Collects the task's outputs into the local cache and uploads every blob
+/// the hub lacks, then the manifest. Returns the manifest digest.
+async fn collect_and_upload(
+    connector: &Connector,
+    store: &BlobStore,
+    task: &TaskSpec,
+    ws: &Path,
+    owner: &str,
+) -> Result<Digest> {
+    let pats = task
+        .collect
+        .iter()
+        .map(|p| GlobPattern::parse(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let limits = CollectLimits {
+        max_total_bytes: task
+            .max_output_bytes
+            .unwrap_or_else(crate::hub::default_max_output_bytes),
+        ..CollectLimits::default()
+    };
+    let (s, w, o) = (store.clone(), ws.to_path_buf(), owner.to_string());
+    let (m, md) = tokio::task::spawn_blocking(move || -> Result<(Manifest, Digest)> {
+        let m = collect(&s, &w, &pats, &limits, Some(&o))?;
+        let md = s.put_manifest(&m, Some(&o))?;
+        Ok((m, md))
+    })
+    .await??;
+    let mut conn = connector.connect().await?;
+    let mut all = m.blob_digests();
+    all.push(md);
+    let missing = conn.missing(&all).await?;
+    for d in missing.iter().filter(|d| **d != md) {
+        transfer::upload_from_store(&mut conn, store, *d, false).await?;
+    }
+    if missing.contains(&md) {
+        transfer::upload_from_store(&mut conn, store, md, true).await?;
+    }
+    Ok(md)
+}
+
+/// Owns a task's workspace and its pins in the local cache. Dropping it
+/// (after the result is sent, or when the task is aborted) deletes the
+/// workspace unless `--keep-workspaces`, unpins the lease's blobs and trims
+/// the cache to its quota, on a background thread.
+struct WorkspaceGuard {
+    path: PathBuf,
+    keep: bool,
+    store: BlobStore,
+    owner: String,
+}
+
+impl Drop for WorkspaceGuard {
+    fn drop(&mut self) {
+        let (path, keep, store, owner) = (
+            std::mem::take(&mut self.path),
+            self.keep,
+            self.store.clone(),
+            std::mem::take(&mut self.owner),
+        );
+        std::thread::spawn(move || {
+            if !keep {
+                if let Err(e) = remove_tree(&path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!("cannot remove workspace {}: {e}", path.display());
+                    }
+                }
+                // Drop the empty task-<S> and job-<J> directories too.
+                let mut p = path.parent();
+                for _ in 0..2 {
+                    match p {
+                        Some(d) if std::fs::remove_dir(d).is_ok() => p = d.parent(),
+                        _ => break,
+                    }
+                }
+            }
+            let _ = store.unpin(&owner);
+            let _ = store.gc(&GcPolicy {
+                target_bytes: None,
+                min_idle: Duration::from_secs(60),
+            });
+        });
+    }
+}
+
+/// `remove_dir_all` that also copes with read-only directories a task left
+/// behind (it makes them writable and retries). Never follows symlinks.
+fn remove_tree(p: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => {
+            make_writable(p);
+            std::fs::remove_dir_all(p)
+        }
+    }
+}
+
+fn make_writable(p: &Path) {
+    let Ok(md) = std::fs::symlink_metadata(p) else {
+        return;
+    };
+    if !md.is_dir() {
+        return;
+    }
+    let mut perm = md.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perm.set_mode(perm.mode() | 0o700);
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    let _ = std::fs::set_permissions(p, perm);
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            make_writable(&e.path());
+        }
+    }
 }
 
 /// Kills a task's whole process tree when dropped (timeout, abort, lost
@@ -460,6 +908,7 @@ pub fn detect_node_info(name: Option<String>, slots: Option<u32>, tags: Vec<Stri
         slots: slots.unwrap_or(cpus).max(1),
         mem_mb: total_memory_mb().unwrap_or(0),
         tags,
+        features: vec![],
     }
 }
 
@@ -514,6 +963,9 @@ mod tests {
             timeout_secs: timeout,
             cwd: None,
             env: vec![("GREETING".into(), "hi".into())],
+            inputs: None,
+            collect: vec![],
+            max_output_bytes: None,
         }
     }
 

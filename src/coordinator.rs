@@ -17,10 +17,13 @@ use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
+use crate::artifacts::{BlobStore, Digest, GlobPattern, StoreConfig};
+use crate::hub::{self, Hub, HubConfig, LeaseInfo, Leases, OutputsCheck, Principal, Publication};
 use crate::persist::{self, Ack, FinishMarks, Persister};
 use crate::protocol::{
-    features, generate_token, read_msg, read_msg_max, send_msg, token_eq, JobId, JobSpec, JobView,
-    Msg, NodeInfo, WorkerId, WorkerView, MAX_HELLO_FRAME, MAX_REQUEST_ID, PROTOCOL_VERSION,
+    features, generate_token, read_msg, read_msg_max, send_msg, token_eq, DataPurpose, JobId,
+    JobSpec, JobView, Lease, Msg, NodeInfo, TaskStatus, WorkerId, WorkerView, MAX_COLLECT_PATTERNS,
+    MAX_HELLO_FRAME, MAX_REQUEST_ID, PROTOCOL_VERSION,
 };
 use crate::scheduler::{Completion, Scheduler};
 use crate::storage::{Op, OpenOptions, Storage};
@@ -62,6 +65,8 @@ const GC_INTERVAL: Duration = Duration::from_secs(10);
 
 pub const STATE_DB: &str = "state.db";
 pub const CREDENTIALS_FILE: &str = "credentials.json";
+/// Directory of the hub artifact store, inside the state directory.
+pub const ARTIFACTS_DIR: &str = "artifacts";
 
 #[derive(Debug, Clone)]
 pub struct CoordinatorConfig {
@@ -79,6 +84,10 @@ pub struct CoordinatorConfig {
     /// fsync every commit (`synchronous=FULL`): survive power loss, not just
     /// process crashes, at the cost of slower commits.
     pub durable_fsync: bool,
+    /// Limits of the hub artifact store at `<state_dir>/artifacts`.
+    pub artifacts: StoreConfig,
+    /// Hub housekeeping (blob GC idle threshold, upload expiry).
+    pub hub: HubConfig,
 }
 
 impl CoordinatorConfig {
@@ -90,6 +99,13 @@ impl CoordinatorConfig {
             max_finished_jobs: 1000,
             finished_job_ttl: Duration::from_secs(7 * 24 * 3600),
             durable_fsync: false,
+            artifacts: StoreConfig {
+                // Uploaded inputs are unpinned until the submit that uses
+                // them arrives; keep them at least this long.
+                eviction_min_idle: Duration::from_secs(3600),
+                ..StoreConfig::default()
+            },
+            hub: HubConfig::default(),
         }
     }
 }
@@ -154,6 +170,9 @@ struct Conn {
     addr: SocketAddr,
     connected: Instant,
     last_seen: Instant,
+    /// Secret sent in this worker's `Welcome`; its data connections must
+    /// present it (so one worker cannot act for another's leases).
+    session: String,
 }
 
 struct State {
@@ -188,6 +207,7 @@ struct Shared {
     creds: Credentials,
     state: Mutex<State>,
     persister: Persister,
+    hub: Arc<Hub>,
     acceptor: TlsAcceptor,
     handshakes: Arc<Semaphore>,
     pending_per_ip: Mutex<HashMap<std::net::IpAddr, usize>>,
@@ -208,22 +228,81 @@ impl Shared {
 /// in `finished`, they are sent acknowledged and those jobs are reported as
 /// `durable` once the commit succeeds.
 fn persist_ops(shared: &Arc<Shared>, ops: Vec<Op>, finished: Vec<JobId>) {
-    if finished.is_empty() {
+    persist_and_publish(shared, ops, finished, Vec::new());
+}
+
+/// [`persist_ops`] that also publishes accepted outputs once the batch
+/// holding their results has been committed (or has failed: the in-memory
+/// result references them either way). Publication happens before the jobs
+/// in `finished` are flagged durable, so a client that waits for `durable`
+/// can always fetch the outputs.
+fn persist_and_publish(
+    shared: &Arc<Shared>,
+    ops: Vec<Op>,
+    finished: Vec<JobId>,
+    pubs: Vec<(JobId, Lease, Digest)>,
+) {
+    if finished.is_empty() && pubs.is_empty() {
         shared.persister.send(ops);
         return;
     }
     let ack = shared.persister.send_acked(ops);
     let shared = shared.clone();
-    tokio::spawn(async move { settle_durable(&shared, ack, &finished).await });
+    tokio::spawn(async move {
+        let r = ack_result(ack).await;
+        if !pubs.is_empty() {
+            publish_outputs(&shared, pubs).await;
+        }
+        let _ = mark_durable(&shared, r, &finished);
+    });
+}
+
+/// Pins accepted outputs `job:<id>` and releases their candidates. A job
+/// deleted meanwhile has its pins dropped again (job GC may have run
+/// between the result and this).
+async fn publish_outputs(shared: &Arc<Shared>, pubs: Vec<(JobId, Lease, Digest)>) {
+    let hub = shared.hub.clone();
+    let jobs: Vec<JobId> = pubs.iter().map(|p| p.0).collect();
+    let _ = tokio::task::spawn_blocking(move || {
+        for (job, lease, outputs) in pubs {
+            if let Err(e) = hub.publish(job, lease, &outputs) {
+                error!(job, lease, "cannot publish outputs: {e}");
+            }
+        }
+    })
+    .await;
+    let gone: Vec<JobId> = {
+        let st = shared.lock();
+        jobs.into_iter()
+            .filter(|j| st.sched.job(*j).is_none())
+            .collect()
+    };
+    if !gone.is_empty() {
+        let hub = shared.hub.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for j in gone {
+                let _ = hub.store.unpin(&hub::job_owner(j));
+            }
+        })
+        .await;
+    }
+}
+
+async fn ack_result(ack: Ack) -> Result<(), String> {
+    match ack.await {
+        Ok(r) => r,
+        Err(_) => Err("storage stopped".into()),
+    }
 }
 
 /// Waits for the commit of a batch holding the finish marks of `finished`
 /// and flags them durable if it succeeded. Returns the commit outcome.
 async fn settle_durable(shared: &Shared, ack: Ack, finished: &[JobId]) -> Result<(), String> {
-    let r = match ack.await {
-        Ok(r) => r,
-        Err(_) => Err("storage stopped".into()),
-    };
+    let r = ack_result(ack).await;
+    mark_durable(shared, r, finished)
+}
+
+fn mark_durable(shared: &Shared, r: Result<(), String>, finished: &[JobId]) -> Result<(), String> {
     match &r {
         Ok(()) => {
             let mut st = shared.lock();
@@ -242,11 +321,49 @@ async fn settle_durable(shared: &Shared, ack: Ack, finished: &[JobId]) -> Result
 }
 
 /// Handshake reply, announcing this coordinator's optional features.
-fn welcome(id: u64) -> Msg {
+fn welcome(id: u64, session: Option<String>) -> Msg {
     Msg::Welcome {
         id,
         features: features::ALL.iter().map(|f| f.to_string()).collect(),
+        session,
     }
+}
+
+/// The scheduler's view of leases, for authorizing worker data connections.
+struct CoordLeases(Arc<Shared>);
+
+impl Leases for CoordLeases {
+    fn running(&self, worker: WorkerId, lease: Lease) -> Option<LeaseInfo> {
+        let st = self.0.lock();
+        let (job, slot) = st.sched.running_lease(worker, lease)?;
+        let spec = &st.sched.job(job)?.spec;
+        Some(LeaseInfo {
+            job,
+            slot,
+            inputs: spec.inputs,
+            collects: !spec.collect.is_empty(),
+            max_output_bytes: spec.max_output_bytes,
+        })
+    }
+}
+
+/// Checks the 1.1 artifact fields of a new job.
+fn validate_artifact_spec(spec: &JobSpec) -> Result<(), String> {
+    if spec.inputs.is_some() && spec.cwd.is_some() {
+        return Err("a job with inputs runs in its own workspace; it cannot also set cwd".into());
+    }
+    if spec.collect.len() > MAX_COLLECT_PATTERNS {
+        return Err(format!(
+            "at most {MAX_COLLECT_PATTERNS} collect patterns per job"
+        ));
+    }
+    for p in &spec.collect {
+        GlobPattern::parse(p).map_err(|e| format!("bad collect pattern: {e}"))?;
+    }
+    if spec.max_output_bytes == Some(0) {
+        return Err("max_output_bytes must be at least 1".into());
+    }
+    Ok(())
 }
 
 pub struct Coordinator {
@@ -272,6 +389,31 @@ impl Coordinator {
         )?;
         let epoch = storage.bump_epoch()?;
         let (sched, finished) = persist::restore(&storage, epoch)?;
+        let store = BlobStore::open_dir(cfg.state_dir.join(ARTIFACTS_DIR), cfg.artifacts.clone())
+            .context("opening the artifact store")?;
+        {
+            // Outputs committed but not yet published before a crash are
+            // published now; every other candidate is released.
+            let mut published = HashMap::new();
+            for j in sched.jobs() {
+                for t in &j.tasks {
+                    if let (TaskStatus::Succeeded, Some(r)) = (t.status, t.last.as_deref()) {
+                        if let Some(md) = r.outputs {
+                            published.insert(r.lease, (j.id, md));
+                        }
+                    }
+                }
+            }
+            let (republished, dropped) = hub::reconcile_pins(
+                &store,
+                |l| published.get(&l).copied(),
+                |id| sched.job(id).is_some(),
+            )
+            .context("reconciling artifact pins")?;
+            if republished + dropped > 0 {
+                info!(republished, dropped, "artifact pins reconciled");
+            }
+        }
         let mut submissions = HashMap::new();
         for (rid, id) in storage.load_submissions()? {
             if let Some(j) = sched.job(id) {
@@ -300,6 +442,7 @@ impl Coordinator {
                     submissions,
                 }),
                 persister,
+                hub: Arc::new(Hub::new(store, cfg.hub.clone())),
                 handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
                 pending_per_ip: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
@@ -321,6 +464,11 @@ impl Coordinator {
 
     pub fn credentials(&self) -> &Credentials {
         &self.shared.creds
+    }
+
+    /// The hub artifact store (for inspection: statistics, pins).
+    pub fn hub(&self) -> Arc<Hub> {
+        self.shared.hub.clone()
     }
 
     /// Restart counter of this state directory (1 on first start).
@@ -401,16 +549,20 @@ async fn housekeeping(shared: Arc<Shared>) {
     let timeout = shared.cfg.heartbeat_timeout;
     let mut tick = tokio::time::interval((timeout / 4).max(Duration::from_millis(50)));
     let mut last_gc = Instant::now();
+    let mut last_blob_gc = Instant::now();
     loop {
         tick.tick().await;
-        let mut st = shared.lock();
-        for (id, c) in &st.conns {
-            if c.last_seen.elapsed() > timeout {
-                warn!(worker = id, "heartbeat timeout, dropping worker");
-                c.kill.notify_one();
+        let removed = {
+            let mut st = shared.lock();
+            for (id, c) in &st.conns {
+                if c.last_seen.elapsed() > timeout {
+                    warn!(worker = id, "heartbeat timeout, dropping worker");
+                    c.kill.notify_one();
+                }
             }
-        }
-        if last_gc.elapsed() >= GC_INTERVAL {
+            if last_gc.elapsed() < GC_INTERVAL {
+                continue;
+            }
             last_gc = Instant::now();
             let removed = st
                 .sched
@@ -424,14 +576,40 @@ async fn housekeeping(shared: Arc<Shared>) {
                     ops.push(Op::DeleteJob { id });
                 }
                 // Their idempotency keys go too (the table cascades).
-                let gone: std::collections::HashSet<JobId> = removed.into_iter().collect();
+                let gone: std::collections::HashSet<JobId> = removed.iter().copied().collect();
                 st.submissions.retain(|_, s| match s {
                     Submission::Done { id, .. } => !gone.contains(id),
                     Submission::InFlight(_) => true,
                 });
                 shared.persister.send(ops);
             }
+            removed
+        };
+        // Artifact housekeeping, off the state lock: unpin what expired jobs
+        // referenced, then run blob GC after job GC.
+        let blob_gc = !removed.is_empty() || last_blob_gc.elapsed() >= shared.cfg.hub.gc_min_idle;
+        if blob_gc {
+            last_blob_gc = Instant::now();
         }
+        let hub = shared.hub.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            hub.store.expire_uploads(hub.cfg.upload_idle);
+            for id in removed {
+                if let Err(e) = hub.store.unpin(&hub::job_owner(id)) {
+                    warn!(job = id, "cannot unpin artifacts: {e}");
+                }
+            }
+            if blob_gc {
+                match hub.gc(hub.cfg.gc_min_idle) {
+                    Ok(r) if r.deleted > 0 => {
+                        info!(blobs = r.deleted, bytes = r.freed_bytes, "artifact GC")
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!("artifact GC failed: {e}"),
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -496,6 +674,7 @@ impl Drop for PerIpSlot<'_> {
 enum Role {
     Worker(NodeInfo),
     Admin,
+    Data(Principal),
 }
 
 async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> Result<()> {
@@ -559,6 +738,43 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
             }
             (version, Role::Admin)
         }
+        Msg::HelloData {
+            version,
+            token,
+            purpose,
+        } => {
+            let principal = match purpose {
+                DataPurpose::Admin if token_eq(&token, &shared.creds.admin_token) => {
+                    Some(Principal::Admin)
+                }
+                DataPurpose::Worker {
+                    worker_id,
+                    session,
+                    lease,
+                } if token_eq(&token, &shared.creds.worker_token) => {
+                    // The session secret ties the data connection to the
+                    // worker connection that holds the lease.
+                    let ok = shared
+                        .lock()
+                        .conns
+                        .get(&worker_id)
+                        .is_some_and(|c| token_eq(&c.session, &session));
+                    ok.then_some(Principal::Worker {
+                        worker: worker_id,
+                        lease,
+                    })
+                }
+                _ => None,
+            };
+            match principal {
+                Some(p) => (version, Role::Data(p)),
+                None => {
+                    warn!(%addr, "rejected data connection with bad credentials");
+                    send_msg(&mut wr, &reject("invalid token")).await?;
+                    return Ok(());
+                }
+            }
+        }
         _ => {
             send_msg(&mut wr, &reject("expected hello")).await?;
             return Ok(());
@@ -574,11 +790,21 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
 
     match role {
         Role::Worker(info) => serve_worker(shared, rd, wr, addr, info).await,
+        Role::Data(principal) => {
+            let hub = shared.hub.clone();
+            let leases: Arc<dyn Leases> = Arc::new(CoordLeases(shared));
+            hub.serve(leases, principal, rd, wr, welcome(0, None)).await
+        }
         Role::Admin => {
-            send_msg(&mut wr, &welcome(0)).await?;
+            send_msg(&mut wr, &welcome(0, None)).await?;
             while let Some(req) = read_msg(&mut rd).await? {
                 if let Msg::Submit { job, request_id } = req {
                     let resp = submit(&shared, job, request_id).await;
+                    send_msg(&mut wr, &resp).await?;
+                    continue;
+                }
+                if matches!(req, Msg::ArtifactStatus | Msg::ArtifactGc { .. }) {
+                    let resp = artifact_request(&shared, req).await;
                     send_msg(&mut wr, &resp).await?;
                     continue;
                 }
@@ -611,8 +837,9 @@ async fn serve_worker(
     info.slots = info.slots.max(1);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let kill = Arc::new(Notify::new());
+    let session = generate_token();
 
-    send_msg(&mut wr, &welcome(id)).await?;
+    send_msg(&mut wr, &welcome(id, Some(session.clone()))).await?;
     // The writer also pings the worker, so a worker on a half-open
     // connection notices it was dropped and stops running orphaned tasks.
     // A worker that stops reading trips the write deadline and is dropped.
@@ -654,6 +881,7 @@ async fn serve_worker(
                 addr,
                 connected: now,
                 last_seen: now,
+                session,
             },
         );
         dispatch(&mut st);
@@ -675,10 +903,42 @@ async fn serve_worker(
             m = in_rx.recv() => match m { Some(m) => m, None => break },
             _ = kill.notified() => break,
         };
-        let mut st = shared.lock();
-        if let Some(c) = st.conns.get_mut(&id) {
+        if let Some(c) = shared.lock().conns.get_mut(&id) {
             c.last_seen = Instant::now();
         }
+        let msg = match msg {
+            Msg::TaskDone { mut result } => {
+                // Outputs are verified against the hub before the scheduler
+                // sees the result (blocking I/O, so outside the state lock):
+                // a success whose outputs are missing or invalid becomes a
+                // failed, retryable attempt.
+                let collects = shared
+                    .lock()
+                    .sched
+                    .job(result.job)
+                    .map(|j| (!j.spec.collect.is_empty(), j.spec.max_output_bytes));
+                match collects {
+                    Some((true, max)) => {
+                        let hub = shared.hub.clone();
+                        let r = result.clone();
+                        let check =
+                            tokio::task::spawn_blocking(move || hub.check_outputs(true, max, &r))
+                                .await
+                                .unwrap_or_else(|e| {
+                                    OutputsCheck::Reject(format!("check failed: {e}"))
+                                });
+                        if let OutputsCheck::Reject(why) = &check {
+                            warn!(worker = id, job = result.job, "outputs rejected: {why}");
+                        }
+                        check.apply(&mut result);
+                    }
+                    _ => OutputsCheck::Ignore.apply(&mut result),
+                }
+                Msg::TaskDone { result }
+            }
+            other => other,
+        };
+        let mut st = shared.lock();
         match msg {
             Msg::Heartbeat { .. } => {}
             Msg::TaskDone { mut result } => {
@@ -692,7 +952,25 @@ async fn serve_worker(
                 };
                 bound_result(&mut result, tail);
                 let size = (result.stdout_tail.len() + result.stderr_tail.len()) as u64;
+                let artifacts = st.sched.job(job).is_some_and(|j| j.spec.uses_artifacts());
+                let decided = result.clone();
                 let outcome = st.sched.complete(id, result);
+                // Lease-fenced publication: only an accepted success
+                // publishes; every other outcome releases the candidates.
+                let mut pubs = Vec::new();
+                if artifacts {
+                    match hub::publication(outcome, &decided) {
+                        Publication::Publish {
+                            job,
+                            lease,
+                            outputs,
+                        } => pubs.push((job, lease, outputs)),
+                        Publication::Release { lease } => {
+                            let hub = shared.hub.clone();
+                            tokio::task::spawn_blocking(move || hub.release_lease(lease));
+                        }
+                    }
+                }
                 if outcome.is_accepted() {
                     *st.output_bytes.entry(job).or_default() += size;
                 }
@@ -719,7 +997,7 @@ async fn serve_worker(
                             done.push(job);
                         }
                     }
-                    persist_ops(&shared, ops, done);
+                    persist_and_publish(&shared, ops, done, pubs);
                 }
                 dispatch(&mut st);
             }
@@ -736,6 +1014,26 @@ async fn serve_worker(
         .worker(id)
         .map(|w| w.inflight.keys().copied().collect())
         .unwrap_or_default();
+    // Its leases are dead: nothing it uploaded can ever be published.
+    let dead: Vec<Lease> = st
+        .sched
+        .worker(id)
+        .map(|w| {
+            w.inflight
+                .iter()
+                .filter(|(k, _)| st.sched.job(k.0).is_some_and(|j| j.spec.uses_artifacts()))
+                .map(|(_, f)| f.lease)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !dead.is_empty() {
+        let hub = shared.hub.clone();
+        tokio::task::spawn_blocking(move || {
+            for l in dead {
+                hub.release_lease(l);
+            }
+        });
+    }
     let requeued = st.sched.remove_worker(id);
     let mut ops = Vec::new();
     let mut done = Vec::new();
@@ -804,13 +1102,34 @@ async fn submit(shared: &Shared, spec: JobSpec, request_id: Option<String>) -> M
             let _ = wait.changed().await;
         }
     }
+    if let Err(message) = validate_artifact_spec(&spec) {
+        return Msg::Error { message };
+    }
     let created = crate::scheduler::now_unix_ms();
+    let reserved = shared.lock().sched.reserve_job(&spec);
+    let (id, tasks) = match reserved {
+        Ok(x) => x,
+        Err(message) => return Msg::Error { message },
+    };
+    // Inputs must all be in the hub; pin them for the job before it exists,
+    // so no blob GC can take them between this check and the first task.
+    if let Some(md) = spec.inputs {
+        let hub = shared.hub.clone();
+        let pinned = tokio::task::spawn_blocking(move || hub.pin_inputs(id, &md))
+            .await
+            .unwrap_or_else(|e| Err(format!("internal error: {e}")));
+        if let Err(message) = pinned {
+            return Msg::Error { message };
+        }
+    }
+    let unpin_inputs = |shared: &Shared| {
+        if spec.inputs.is_some() {
+            let hub = shared.hub.clone();
+            tokio::task::spawn_blocking(move || hub.store.unpin(&hub::job_owner(id)));
+        }
+    };
     let (id, tasks, ack) = {
-        let mut st = shared.lock();
-        let (id, tasks) = match st.sched.reserve_job(&spec) {
-            Ok(x) => x,
-            Err(message) => return Msg::Error { message },
-        };
+        let st = shared.lock();
         let mut ops = match Op::insert_job_spec(id, &spec, created) {
             Ok(op) => vec![
                 op,
@@ -820,9 +1139,11 @@ async fn submit(shared: &Shared, spec: JobSpec, request_id: Option<String>) -> M
                 },
             ],
             Err(e) => {
+                drop(st);
+                unpin_inputs(shared);
                 return Msg::Error {
                     message: format!("cannot encode job: {e:#}"),
-                }
+                };
             }
         };
         if let Some(c) = &claim {
@@ -836,14 +1157,16 @@ async fn submit(shared: &Shared, spec: JobSpec, request_id: Option<String>) -> M
     match ack.await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
+            unpin_inputs(shared);
             return Msg::Error {
                 message: format!("job not saved, nothing was run: {e}"),
-            }
+            };
         }
         Err(_) => {
+            unpin_inputs(shared);
             return Msg::Error {
                 message: "job not saved, nothing was run: storage stopped".into(),
-            }
+            };
         }
     }
     let mut st = shared.lock();
@@ -880,6 +1203,33 @@ impl Drop for KeyClaim<'_> {
         if let Some(Submission::InFlight(_)) = st.submissions.get(&self.rid) {
             st.submissions.remove(&self.rid);
         }
+    }
+}
+
+/// Answers the 1.1 admin requests about the hub store.
+async fn artifact_request(shared: &Shared, req: Msg) -> Msg {
+    let hub = shared.hub.clone();
+    let r = tokio::task::spawn_blocking(move || match req {
+        Msg::ArtifactStatus => hub.stats().map(|stats| Msg::ArtifactStatusReport { stats }),
+        Msg::ArtifactGc { min_idle_secs } => {
+            hub.gc(Duration::from_secs(min_idle_secs))
+                .map(|r| Msg::ArtifactGcReport {
+                    deleted: r.deleted,
+                    freed_bytes: r.freed_bytes,
+                    remaining_bytes: r.remaining_bytes,
+                })
+        }
+        other => Err(anyhow::anyhow!("unsupported request: {other:?}")),
+    })
+    .await;
+    match r {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => Msg::Error {
+            message: format!("{e:#}"),
+        },
+        Err(e) => Msg::Error {
+            message: format!("internal error: {e}"),
+        },
     }
 }
 
@@ -951,6 +1301,7 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) 
             failed_only,
             output,
             limit,
+            offset,
         } => {
             let cap = if output {
                 REPORT_LIMIT_WITH_OUTPUT
@@ -962,7 +1313,10 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) 
             } else {
                 0
             };
-            let resp = match st.sched.task_views(id, failed_only, output, limit) {
+            let resp = match st
+                .sched
+                .task_views_from(id, failed_only, output, offset, limit)
+            {
                 Some((mut job, mut tasks, mut truncated)) => {
                     st.annotate(&mut job);
                     // Cap by bytes as well as rows: escaped output can grow
@@ -1080,6 +1434,9 @@ mod tests {
             timeout_secs: None,
             cwd: None,
             env: vec![],
+            inputs: None,
+            collect: vec![],
+            max_output_bytes: None,
         };
         let mut r = crate::protocol::TaskResult::for_task(&task, "w".repeat(10_000));
         r.stdout_tail = "x".repeat(15 * 1024 * 1024);

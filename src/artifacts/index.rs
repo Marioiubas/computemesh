@@ -179,6 +179,51 @@ impl Index {
         Ok(out)
     }
 
+    /// Owners pinning `d`, sorted.
+    pub(crate) fn owners_of(&self, d: &Digest) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT owner FROM pins WHERE digest = ?1 ORDER BY owner")?;
+        let rows = st.query_map(params![hex(d)], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Distinct owners whose name starts with `prefix`, sorted.
+    pub(crate) fn owners_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT DISTINCT owner FROM pins ORDER BY owner")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let o = row?;
+            if o.starts_with(prefix) {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pins (and touches) every digest in `ds` for `owner` in one
+    /// transaction, so a large manifest costs one commit, not one per blob.
+    pub(crate) fn pin_many(&mut self, ds: &[Digest], owner: &str, now_ms: i64) -> Result<()> {
+        let first = self.next_seq;
+        self.next_seq += ds.len() as i64;
+        let tx = self.conn.transaction()?;
+        for (i, d) in ds.iter().enumerate() {
+            tx.execute(
+                "INSERT OR IGNORE INTO pins (owner, digest, created_ms) VALUES (?1, ?2, ?3)",
+                params![owner, hex(d), now_ms],
+            )?;
+            tx.execute(
+                "UPDATE blobs SET last_access_ms = ?2, access_seq = ?3 WHERE digest = ?1",
+                params![hex(d), now_ms, first + i as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn is_pinned(&self, d: &Digest) -> Result<bool> {
         let v: Option<i64> = self
             .conn

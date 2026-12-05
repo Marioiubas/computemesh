@@ -1,0 +1,1133 @@
+//! The coordinator's artifact hub: the [`BlobStore`] at
+//! `<state_dir>/artifacts`, the server side of data connections, the
+//! authorization rules for them, and the checks behind lease-fenced output
+//! publication.
+//!
+//! Every byte of input and output passes through here (no worker-to-worker
+//! transfer in 1.1), so the coordinator's disk and network are the
+//! bottleneck of a busy mesh; see `docs/TRANSFER_PROTOCOL.md`.
+//!
+//! # Authorization (see also `docs/security-model.md`)
+//!
+//! * **Admin** data connections (admin token) may ask `Missing`, upload any
+//!   blob or manifest (subject to the store's quota and size limits), and
+//!   download a blob only if some job references it, i.e. it is pinned by an
+//!   owner `job:<id>` (a job's inputs and its published outputs are).
+//! * **Worker** data connections (worker token, plus the worker id and
+//!   session secret of a live worker connection) name one lease. On the
+//!   hello *and on every request* the lease must be `Running` on that worker
+//!   (`Scheduler::running_lease`). The worker may then download only the
+//!   task's input manifest and the blobs it lists, and upload only if the
+//!   task collects outputs, within its output budget; everything it uploads
+//!   or asks about is pinned `candidate:<lease>`, which never makes it
+//!   downloadable by anyone.
+//!
+//! [`authorize`] is the pure decision function; the server gathers the
+//! [`Facts`] it needs.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Semaphore;
+use tracing::{debug, warn};
+
+use crate::artifacts::{
+    ArtifactError, BlobStore, CollectLimits, Digest, GcPolicy, GcReport, MAX_MANIFEST_BYTES,
+};
+use crate::protocol::{
+    read_chunk, read_msg, send_msg, write_chunk, ArtifactStats, JobId, Lease, Msg, TaskResult,
+    WorkerId, MAX_CHUNK, MAX_MISSING_DIGESTS,
+};
+
+/// Concurrent data connections the coordinator serves.
+pub const MAX_DATA_CONNS: usize = 64;
+/// How long a data connection waits for a free slot before being refused.
+const DATA_QUEUE_WAIT: Duration = Duration::from_secs(30);
+/// A data connection with no request (or a stream with no chunk) for this
+/// long is closed.
+pub const DATA_IDLE: Duration = Duration::from_secs(60);
+/// Default output limit per task when the job sets none.
+pub fn default_max_output_bytes() -> u64 {
+    CollectLimits::default().max_total_bytes
+}
+/// Upload allowance per lease on top of its output limit, for the manifest.
+const MANIFEST_ALLOWANCE: u64 = 64 * 1024 * 1024;
+
+/// Pin owner of everything a job references (inputs and published outputs).
+pub fn job_owner(job: JobId) -> String {
+    format!("job:{job}")
+}
+
+/// Pin owner of what a worker uploaded for one lease, before publication.
+pub fn candidate_owner(lease: Lease) -> String {
+    format!("candidate:{lease}")
+}
+
+/// Who is on the other end of a data connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    Admin,
+    Worker { worker: WorkerId, lease: Lease },
+}
+
+/// A current lease as seen by the scheduler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseInfo {
+    pub job: JobId,
+    pub slot: usize,
+    pub inputs: Option<Digest>,
+    pub collects: bool,
+    pub max_output_bytes: Option<u64>,
+}
+
+/// What the coordinator knows about leases and worker sessions.
+pub trait Leases: Send + Sync {
+    /// `Some` iff `lease` is `Running` on `worker` right now.
+    fn running(&self, worker: WorkerId, lease: Lease) -> Option<LeaseInfo>;
+}
+
+/// One data operation, as far as authorization is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataOp {
+    Missing,
+    Put { manifest: bool },
+    Get { manifest: bool },
+}
+
+/// Facts about the requested digest and the caller's lease.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// The worker's lease is running (always true for admins).
+    pub lease: Option<LeaseInfo>,
+    /// The digest is pinned by some `job:*` owner.
+    pub job_referenced: bool,
+    /// The digest is the lease's input manifest or listed in it.
+    pub in_lease_inputs: bool,
+    /// The digest *is* the lease's input manifest.
+    pub is_lease_input_manifest: bool,
+}
+
+/// The authorization decision for one request. Pure.
+pub fn authorize(p: &Principal, op: DataOp, f: &Facts) -> Result<(), String> {
+    match p {
+        Principal::Admin => match op {
+            DataOp::Missing | DataOp::Put { .. } => Ok(()),
+            DataOp::Get { .. } if f.job_referenced => Ok(()),
+            DataOp::Get { .. } => {
+                Err("not authorized: blob is not an input or output of any job".into())
+            }
+        },
+        Principal::Worker { lease, .. } => {
+            let Some(l) = &f.lease else {
+                return Err(format!(
+                    "not authorized: lease {lease} is not running on this worker"
+                ));
+            };
+            match op {
+                DataOp::Missing | DataOp::Put { .. } if l.collects => Ok(()),
+                DataOp::Missing | DataOp::Put { .. } => Err(format!(
+                    "not authorized: the task of lease {lease} collects no outputs"
+                )),
+                DataOp::Get { manifest: true } if f.is_lease_input_manifest => Ok(()),
+                DataOp::Get { manifest: false } if f.in_lease_inputs => Ok(()),
+                DataOp::Get { .. } => Err(format!(
+                    "not authorized: blob is not an input of the task of lease {lease}"
+                )),
+            }
+        }
+    }
+}
+
+/// Configuration of the hub.
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    /// Unpinned blobs idle at least this long are deleted by the blob GC
+    /// that runs after job GC.
+    pub gc_min_idle: Duration,
+    /// Abandoned resumable uploads are dropped after this.
+    pub upload_idle: Duration,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            gc_min_idle: Duration::from_secs(3600),
+            upload_idle: Duration::from_secs(600),
+        }
+    }
+}
+
+pub struct Hub {
+    pub store: BlobStore,
+    pub cfg: HubConfig,
+    conns: Arc<Semaphore>,
+    open_conns: AtomicUsize,
+    uploaded_bytes: AtomicU64,
+    uploaded_blobs: AtomicU64,
+    downloaded_bytes: AtomicU64,
+    /// Input manifest digest -> manifest digest plus every blob it lists.
+    input_sets: Mutex<HashMap<Digest, Arc<HashSet<Digest>>>>,
+    /// Bytes uploaded per lease, against its output budget.
+    lease_bytes: Mutex<HashMap<Lease, u64>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| anyhow!("blocking task failed: {e}"))
+}
+
+/// Error text for the client, with the store's quota errors spelled out.
+fn store_err(e: &ArtifactError) -> String {
+    match e {
+        ArtifactError::QuotaExceeded { needed, available } => format!(
+            "coordinator artifact store quota exceeded: need {needed} bytes, {available} \
+             available (free space with `cmesh artifacts gc`, or raise --artifacts-max-bytes)"
+        ),
+        ArtifactError::TooLarge { limit } => format!(
+            "blob exceeds the coordinator's per-blob limit of {limit} bytes \
+             (--artifacts-max-blob-bytes)"
+        ),
+        ArtifactError::DigestMismatch { expected, actual } => {
+            format!("upload rejected: content hashes to {actual}, not the announced {expected}")
+        }
+        other => other.to_string(),
+    }
+}
+
+impl Hub {
+    pub fn new(store: BlobStore, cfg: HubConfig) -> Self {
+        Self {
+            store,
+            cfg,
+            conns: Arc::new(Semaphore::new(MAX_DATA_CONNS)),
+            open_conns: AtomicUsize::new(0),
+            uploaded_bytes: AtomicU64::new(0),
+            uploaded_blobs: AtomicU64::new(0),
+            downloaded_bytes: AtomicU64::new(0),
+            input_sets: Mutex::new(HashMap::new()),
+            lease_bytes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn stats(&self) -> Result<ArtifactStats> {
+        let s = self.store.stats()?;
+        Ok(ArtifactStats {
+            blob_count: s.blob_count,
+            total_bytes: s.total_bytes,
+            max_total_bytes: self.store.config().max_total_bytes,
+            reserved_bytes: s.reserved_bytes,
+            active_uploads: s.active_uploads,
+            uploaded_bytes: self.uploaded_bytes.load(Ordering::Relaxed),
+            uploaded_blobs: self.uploaded_blobs.load(Ordering::Relaxed),
+            downloaded_bytes: self.downloaded_bytes.load(Ordering::Relaxed),
+            data_connections: self.open_conns.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Deletes every unpinned blob idle for at least `min_idle`.
+    pub fn gc(&self, min_idle: Duration) -> Result<GcReport> {
+        Ok(self.store.gc(&GcPolicy {
+            target_bytes: Some(0),
+            min_idle,
+        })?)
+    }
+
+    /// The input manifest digest plus every blob it lists (cached).
+    pub fn input_set(&self, manifest: &Digest) -> Result<Arc<HashSet<Digest>>> {
+        if let Some(s) = lock(&self.input_sets).get(manifest) {
+            return Ok(s.clone());
+        }
+        let m = self.store.get_manifest(manifest)?;
+        let mut set: HashSet<Digest> = m.blob_digests().into_iter().collect();
+        set.insert(*manifest);
+        let set = Arc::new(set);
+        lock(&self.input_sets).insert(*manifest, set.clone());
+        Ok(set)
+    }
+
+    /// Pins a job's inputs (`job:<id>`) and checks every blob is present.
+    /// Blocking. On error nothing stays pinned for the job.
+    pub fn pin_inputs(&self, job: JobId, manifest: &Digest) -> Result<(), String> {
+        let owner = job_owner(job);
+        let r = (|| -> Result<(), String> {
+            self.store
+                .pin(manifest, &owner)
+                .map_err(|e| store_err(&e))?;
+            let m = match self.store.get_manifest(manifest) {
+                Ok(m) => m,
+                Err(ArtifactError::NotFound(_)) => {
+                    return Err(format!(
+                        "input manifest {manifest} is not in the coordinator's artifact \
+                         store; upload the inputs first"
+                    ))
+                }
+                Err(e) => return Err(format!("input manifest {manifest}: {}", store_err(&e))),
+            };
+            self.store
+                .pin_manifest(&m, Some(manifest), &owner)
+                .map_err(|e| store_err(&e))?;
+            let missing = self.store.missing(&m).map_err(|e| store_err(&e))?;
+            if let Some(first) = missing.first() {
+                return Err(format!(
+                    "{} input blob(s) missing from the coordinator's artifact store \
+                     (first: {first}); upload the inputs first",
+                    missing.len()
+                ));
+            }
+            Ok(())
+        })();
+        if r.is_err() {
+            let _ = self.store.unpin(&owner);
+        }
+        r
+    }
+
+    /// Ends a lease's claim on the hub: unpins its candidates and forgets
+    /// its upload budget. Blocking.
+    pub fn release_lease(&self, lease: Lease) {
+        lock(&self.lease_bytes).remove(&lease);
+        if let Err(e) = self.store.unpin(&candidate_owner(lease)) {
+            warn!(lease, "cannot unpin candidates: {e}");
+        }
+    }
+
+    /// Publishes accepted outputs: pins them `job:<id>`, then releases the
+    /// lease's candidates. Blocking.
+    pub fn publish(&self, job: JobId, lease: Lease, outputs: &Digest) -> Result<()> {
+        let m = self.store.get_manifest(outputs)?;
+        self.store
+            .pin_manifest(&m, Some(outputs), &job_owner(job))?;
+        self.release_lease(lease);
+        Ok(())
+    }
+
+    /// Verifies a worker's reported outputs before the scheduler sees the
+    /// result, then fixes the result accordingly (see [`OutputsCheck`]).
+    /// Blocking. Everything the manifest names is pinned
+    /// `candidate:<lease>` first, so nothing checked here can be collected
+    /// before it is published or released.
+    pub fn check_outputs(
+        &self,
+        collects: bool,
+        max_output_bytes: Option<u64>,
+        r: &TaskResult,
+    ) -> OutputsCheck {
+        if !r.success || !collects {
+            return OutputsCheck::Ignore;
+        }
+        let Some(md) = r.outputs else {
+            return OutputsCheck::Reject(
+                "the job collects outputs but the worker reported none".into(),
+            );
+        };
+        let owner = candidate_owner(r.lease);
+        let check = || -> Result<(), String> {
+            self.store.pin(&md, &owner).map_err(|e| store_err(&e))?;
+            let m = self
+                .store
+                .get_manifest(&md)
+                .map_err(|e| format!("output manifest {md}: {}", store_err(&e)))?;
+            self.store
+                .pin_manifest(&m, Some(&md), &owner)
+                .map_err(|e| store_err(&e))?;
+            if let Some(d) = self.store.missing(&m).map_err(|e| store_err(&e))?.first() {
+                return Err(format!("output blob {d} was never uploaded"));
+            }
+            let limit = max_output_bytes.unwrap_or_else(default_max_output_bytes);
+            if m.total_size() > limit {
+                return Err(format!(
+                    "outputs total {} bytes, over the job's limit of {limit}",
+                    m.total_size()
+                ));
+            }
+            Ok(())
+        };
+        match check() {
+            Ok(()) => OutputsCheck::Valid(md),
+            Err(e) => OutputsCheck::Reject(e),
+        }
+    }
+
+    // ------------------------------------------------------------- server
+
+    /// Serves one authenticated data connection until it closes, idles out
+    /// or breaks the protocol. `principal` was authenticated by the caller
+    /// (token, and for workers the session secret).
+    pub async fn serve<R, W>(
+        self: Arc<Self>,
+        leases: Arc<dyn Leases>,
+        principal: Principal,
+        mut rd: R,
+        mut wr: W,
+        welcome: Msg,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let permit =
+            match tokio::time::timeout(DATA_QUEUE_WAIT, self.conns.clone().acquire_owned()).await {
+                Ok(Ok(p)) => p,
+                _ => {
+                    send_msg(
+                        &mut wr,
+                        &Msg::Rejected {
+                            reason: "coordinator busy: too many data connections".into(),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+        let facts_for_lease = |p: &Principal| match p {
+            Principal::Admin => None,
+            Principal::Worker { worker, lease } => leases.running(*worker, *lease),
+        };
+        if let Principal::Worker { lease, .. } = &principal {
+            if facts_for_lease(&principal).is_none() {
+                let reason = format!("lease {lease} is not running on this worker");
+                send_msg(&mut wr, &Msg::Rejected { reason }).await?;
+                return Ok(());
+            }
+        }
+        send_msg(&mut wr, &welcome).await?;
+        self.open_conns.fetch_add(1, Ordering::Relaxed);
+        struct Open<'a>(
+            &'a AtomicUsize,
+            #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit,
+        );
+        impl Drop for Open<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _open = Open(&self.open_conns, permit);
+
+        loop {
+            let req = match tokio::time::timeout(DATA_IDLE, read_msg(&mut rd)).await {
+                Ok(Ok(Some(m))) => m,
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => bail!("data connection idle for {DATA_IDLE:?}"),
+            };
+            let lease = facts_for_lease(&principal);
+            // A worker's lease is re-checked on every request: once it ends
+            // (result accepted, worker evicted, job cancelled), the
+            // connection can do nothing more.
+            let mut facts = Facts {
+                lease: lease.clone(),
+                ..Facts::default()
+            };
+            match req {
+                Msg::Missing { digests } => {
+                    if let Err(e) = authorize(&principal, DataOp::Missing, &facts) {
+                        deny_req(&mut wr, e).await?;
+                        return Ok(());
+                    }
+                    if digests.len() > MAX_MISSING_DIGESTS {
+                        deny_req(
+                            &mut wr,
+                            format!("at most {MAX_MISSING_DIGESTS} digests per request"),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    let store = self.store.clone();
+                    let owner = match &principal {
+                        Principal::Worker { lease, .. } => Some(candidate_owner(*lease)),
+                        Principal::Admin => None,
+                    };
+                    let r = blocking(move || {
+                        // Pin first, then check: what the hub reports as
+                        // present cannot be collected before the worker's
+                        // result is decided.
+                        if let Some(o) = &owner {
+                            store.pin_all(&digests, o)?;
+                        }
+                        store.missing_of(&digests)
+                    })
+                    .await?;
+                    match r {
+                        Ok(missing) => send_msg(&mut wr, &Msg::MissingReply { missing }).await?,
+                        Err(e) => {
+                            deny_req(&mut wr, store_err(&e)).await?;
+                            return Ok(());
+                        }
+                    }
+                }
+                Msg::PutBlob { digest, size } | Msg::PutManifest { digest, size } => {
+                    let manifest = matches!(req, Msg::PutManifest { .. });
+                    if let Err(e) = authorize(&principal, DataOp::Put { manifest }, &facts) {
+                        deny_req(&mut wr, e).await?;
+                        return Ok(());
+                    }
+                    if manifest && size > MAX_MANIFEST_BYTES {
+                        deny_req(
+                            &mut wr,
+                            format!("manifest larger than {MAX_MANIFEST_BYTES} bytes"),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    let owner = match &principal {
+                        Principal::Worker { lease, .. } => {
+                            let l = lease_info(&facts);
+                            let budget = l
+                                .max_output_bytes
+                                .unwrap_or_else(default_max_output_bytes)
+                                .saturating_add(MANIFEST_ALLOWANCE);
+                            let within = {
+                                let mut used = lock(&self.lease_bytes);
+                                let u = used.entry(*lease).or_default();
+                                let ok = u.saturating_add(size) <= budget;
+                                if ok {
+                                    *u += size;
+                                }
+                                ok
+                            };
+                            if !within {
+                                deny_req(
+                                    &mut wr,
+                                    format!(
+                                        "upload over the task's output budget of {budget} bytes"
+                                    ),
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                            Some(candidate_owner(*lease))
+                        }
+                        Principal::Admin => None,
+                    };
+                    self.handle_put(&mut rd, &mut wr, digest, size, manifest, owner)
+                        .await?;
+                }
+                Msg::GetBlob { digest, offset } | Msg::GetManifest { digest, offset } => {
+                    let manifest = matches!(req, Msg::GetManifest { .. });
+                    match &principal {
+                        Principal::Admin => {
+                            let store = self.store.clone();
+                            let owners = blocking(move || store.pin_owners(&digest)).await?;
+                            facts.job_referenced = owners
+                                .map(|o| o.iter().any(|o| o.starts_with("job:")))
+                                .unwrap_or(false);
+                        }
+                        Principal::Worker { .. } => {
+                            if let Some(inputs) = facts.lease.as_ref().and_then(|l| l.inputs) {
+                                facts.is_lease_input_manifest = inputs == digest;
+                                let hub = self.clone();
+                                let set = blocking(move || hub.input_set(&inputs)).await?;
+                                facts.in_lease_inputs =
+                                    set.map(|s| s.contains(&digest)).unwrap_or(false);
+                            }
+                        }
+                    }
+                    if let Err(e) = authorize(&principal, DataOp::Get { manifest }, &facts) {
+                        deny_req(&mut wr, e).await?;
+                        return Ok(());
+                    }
+                    self.handle_get(&mut wr, digest, offset).await?;
+                }
+                other => {
+                    let name = format!("{other:?}");
+                    let name: String = name.chars().take(40).collect();
+                    deny_req(
+                        &mut wr,
+                        format!("unexpected request on a data connection: {name}"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    async fn handle_put<R, W>(
+        &self,
+        rd: &mut R,
+        wr: &mut W,
+        digest: Digest,
+        size: u64,
+        manifest: bool,
+        owner: Option<String>,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let err = |message: String| Msg::Error { message };
+        let store = self.store.clone();
+        let o = owner.clone();
+        // Already here: deduplicated, nothing to send.
+        let present = blocking(move || -> Result<bool, ArtifactError> {
+            match &o {
+                Some(o) => store.pin(&digest, o),
+                None => store.has(&digest),
+            }
+        })
+        .await?;
+        match present {
+            Ok(true) => {
+                if manifest {
+                    if let Err(e) = self.check_manifest(digest).await {
+                        send_msg(wr, &err(e)).await?;
+                        return Ok(());
+                    }
+                }
+                return send_msg(wr, &Msg::Stored { digest, size }).await;
+            }
+            Ok(false) => {}
+            Err(e) => return send_msg(wr, &err(store_err(&e))).await,
+        }
+        let store = self.store.clone();
+        let begun = blocking(move || {
+            let id = store.begin_upload(digest, size)?;
+            Ok::<_, ArtifactError>((id, store.upload_offset(&id)?))
+        })
+        .await?;
+        let (id, mut pos) = match begun {
+            Ok(x) => x,
+            Err(e) => return send_msg(wr, &err(store_err(&e))).await,
+        };
+        send_msg(wr, &Msg::UploadOffset { offset: pos }).await?;
+        let mut buf = Vec::with_capacity(MAX_CHUNK);
+        loop {
+            let more = match tokio::time::timeout(DATA_IDLE, read_chunk(rd, &mut buf)).await {
+                Ok(Ok(m)) => m,
+                // Disconnect or stall: keep the partial upload so the sender
+                // can resume; housekeeping expires abandoned ones.
+                Ok(Err(e)) => return Err(e),
+                Err(_) => bail!("upload stalled for {DATA_IDLE:?}"),
+            };
+            if !more {
+                break;
+            }
+            let n = buf.len() as u64;
+            let store = self.store.clone();
+            let data = std::mem::take(&mut buf);
+            let (r, data) = blocking(move || (store.write_at(&id, pos, &data), data)).await?;
+            buf = data;
+            match r {
+                Ok(p) => {
+                    self.uploaded_bytes
+                        .fetch_add(p.saturating_sub(pos).min(n), Ordering::Relaxed);
+                    pos = p;
+                }
+                Err(e) => {
+                    send_msg(wr, &err(store_err(&e))).await?;
+                    bail!("upload of {digest} rejected: {e}");
+                }
+            }
+        }
+        let store = self.store.clone();
+        let finished = blocking(move || store.finish_upload(&id, owner.as_deref())).await?;
+        if let Err(e) = finished {
+            debug!(%digest, "upload rejected: {e}");
+            return send_msg(wr, &err(store_err(&e))).await;
+        }
+        self.uploaded_blobs.fetch_add(1, Ordering::Relaxed);
+        if manifest {
+            if let Err(e) = self.check_manifest(digest).await {
+                return send_msg(wr, &err(e)).await;
+            }
+        }
+        send_msg(wr, &Msg::Stored { digest, size }).await
+    }
+
+    async fn check_manifest(&self, digest: Digest) -> Result<(), String> {
+        let store = self.store.clone();
+        match blocking(move || store.get_manifest(&digest)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(format!("not a valid manifest: {}", store_err(&e))),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn handle_get<W: AsyncWrite + Unpin>(
+        &self,
+        wr: &mut W,
+        digest: Digest,
+        offset: u64,
+    ) -> Result<()> {
+        let store = self.store.clone();
+        let reader = match blocking(move || store.open_from(&digest, offset)).await? {
+            Ok(r) => r,
+            Err(e) => {
+                return send_msg(
+                    wr,
+                    &Msg::Error {
+                        message: store_err(&e),
+                    },
+                )
+                .await
+            }
+        };
+        let size = reader.len();
+        send_msg(wr, &Msg::Sending { size, offset }).await?;
+        let mut reader = Some(reader);
+        let mut buf = Vec::with_capacity(MAX_CHUNK);
+        loop {
+            let mut r = reader.take().expect("reader present");
+            let mut b = std::mem::take(&mut buf);
+            let (r, b, n) = blocking(move || {
+                use std::io::Read;
+                b.clear();
+                b.resize(MAX_CHUNK, 0);
+                let mut n = 0;
+                while n < b.len() {
+                    match r.read(&mut b[n..]) {
+                        Ok(0) => break,
+                        Ok(k) => n += k,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok((r, b, n))
+            })
+            .await?
+            // A blob that no longer matches its digest: drop the connection
+            // rather than end the stream normally; the receiver verifies.
+            .map_err(|e| anyhow!("reading {digest}: {e}"))?;
+            reader = Some(r);
+            buf = b;
+            write_chunk(wr, &buf[..n]).await?;
+            self.downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            if n == 0 {
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn deny_req<W: AsyncWrite + Unpin>(wr: &mut W, message: String) -> Result<()> {
+    send_msg(wr, &Msg::Error { message }).await
+}
+
+fn lease_info(f: &Facts) -> &LeaseInfo {
+    f.lease
+        .as_ref()
+        .expect("authorized worker request has a lease")
+}
+
+/// Outcome of [`Hub::check_outputs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputsCheck {
+    /// Nothing to publish: the result failed, or the job collects nothing
+    /// (any reported outputs are dropped).
+    Ignore,
+    /// The manifest and every blob are in the hub, within limits.
+    Valid(Digest),
+    /// The result claims success but its outputs are unusable: the attempt
+    /// is turned into a (retryable) failure.
+    Reject(String),
+}
+
+impl OutputsCheck {
+    /// Rewrites `r` to match the check: only a `Valid` result keeps its
+    /// outputs; a `Reject` becomes a failed attempt.
+    pub fn apply(&self, r: &mut TaskResult) {
+        match self {
+            OutputsCheck::Valid(d) => r.outputs = Some(*d),
+            OutputsCheck::Ignore => r.outputs = None,
+            OutputsCheck::Reject(why) => {
+                r.success = false;
+                r.outputs = None;
+                r.error = Some(format!("outputs rejected: {why}"));
+            }
+        }
+    }
+}
+
+/// What to do with a lease's candidates once [`crate::scheduler::Scheduler::complete`]
+/// has decided on its result. Pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Publication {
+    /// Pin these outputs `job:<id>` (after the result is committed), then
+    /// unpin the candidates.
+    Publish {
+        job: JobId,
+        lease: Lease,
+        outputs: Digest,
+    },
+    /// Unpin the candidates: nothing of this lease is ever published.
+    Release { lease: Lease },
+}
+
+pub fn publication(outcome: crate::scheduler::Completion, r: &TaskResult) -> Publication {
+    match (outcome, r.outputs) {
+        (crate::scheduler::Completion::Accepted, Some(outputs)) if r.success => {
+            Publication::Publish {
+                job: r.job,
+                lease: r.lease,
+                outputs,
+            }
+        }
+        _ => Publication::Release { lease: r.lease },
+    }
+}
+
+/// Startup reconciliation of pins with the restored jobs. Blocking.
+///
+/// * `candidate:<lease>` owners whose lease produced a committed, successful
+///   result with outputs (crash between commit and publication) are
+///   published to `job:<id>`; every candidate is then released (no lease of
+///   an earlier incarnation can ever be completed).
+/// * `job:<id>` owners of jobs that no longer exist (deleted while the
+///   coordinator was down, or a submit that never committed) are unpinned.
+///
+/// `published(lease)` returns the job and outputs of a committed successful
+/// result carrying that lease; `job_exists(id)` whether the job is restored.
+pub fn reconcile_pins(
+    store: &BlobStore,
+    published: impl Fn(Lease) -> Option<(JobId, Digest)>,
+    job_exists: impl Fn(JobId) -> bool,
+) -> Result<(usize, usize)> {
+    let mut republished = 0;
+    for owner in store.owners_with_prefix("candidate:")? {
+        if let Some(lease) = owner
+            .strip_prefix("candidate:")
+            .and_then(|s| s.parse().ok())
+        {
+            if let Some((job, md)) = published(lease) {
+                match store.get_manifest(&md) {
+                    Ok(m) => {
+                        store.pin_manifest(&m, Some(&md), &job_owner(job))?;
+                        republished += 1;
+                    }
+                    Err(e) => warn!(job, %md, "published outputs unreadable: {e}"),
+                }
+            }
+        }
+        store.unpin(&owner)?;
+    }
+    let mut dropped = 0;
+    for owner in store.owners_with_prefix("job:")? {
+        let exists = owner
+            .strip_prefix("job:")
+            .and_then(|s| s.parse::<JobId>().ok())
+            .is_some_and(&job_exists);
+        if !exists {
+            store.unpin(&owner)?;
+            dropped += 1;
+        }
+    }
+    Ok((republished, dropped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::Manifest;
+    use crate::scheduler::Completion;
+
+    fn lease() -> LeaseInfo {
+        LeaseInfo {
+            job: 1,
+            slot: 0,
+            inputs: Some(Digest::of_bytes(b"m")),
+            collects: true,
+            max_output_bytes: None,
+        }
+    }
+
+    #[test]
+    fn admin_may_upload_but_only_download_job_artifacts() {
+        let a = Principal::Admin;
+        let none = Facts::default();
+        assert!(authorize(&a, DataOp::Missing, &none).is_ok());
+        assert!(authorize(&a, DataOp::Put { manifest: false }, &none).is_ok());
+        assert!(authorize(&a, DataOp::Put { manifest: true }, &none).is_ok());
+        assert!(authorize(&a, DataOp::Get { manifest: false }, &none).is_err());
+        assert!(authorize(&a, DataOp::Get { manifest: true }, &none).is_err());
+        let referenced = Facts {
+            job_referenced: true,
+            ..Facts::default()
+        };
+        assert!(authorize(&a, DataOp::Get { manifest: false }, &referenced).is_ok());
+        assert!(authorize(&a, DataOp::Get { manifest: true }, &referenced).is_ok());
+    }
+
+    #[test]
+    fn worker_needs_a_running_lease_for_anything() {
+        let w = Principal::Worker {
+            worker: 3,
+            lease: 7,
+        };
+        let dead = Facts {
+            lease: None,
+            job_referenced: true,
+            in_lease_inputs: true,
+            is_lease_input_manifest: true,
+        };
+        for op in [
+            DataOp::Missing,
+            DataOp::Put { manifest: false },
+            DataOp::Get { manifest: false },
+            DataOp::Get { manifest: true },
+        ] {
+            let e = authorize(&w, op, &dead).unwrap_err();
+            assert!(e.contains("lease 7 is not running"), "{e}");
+        }
+    }
+
+    #[test]
+    fn worker_downloads_only_its_inputs() {
+        let w = Principal::Worker {
+            worker: 3,
+            lease: 7,
+        };
+        let mut f = Facts {
+            lease: Some(lease()),
+            // Being referenced by *some* job is not enough for a worker.
+            job_referenced: true,
+            ..Facts::default()
+        };
+        assert!(authorize(&w, DataOp::Get { manifest: false }, &f).is_err());
+        assert!(authorize(&w, DataOp::Get { manifest: true }, &f).is_err());
+        f.in_lease_inputs = true;
+        assert!(authorize(&w, DataOp::Get { manifest: false }, &f).is_ok());
+        // A blob of the input set is not the input manifest.
+        assert!(authorize(&w, DataOp::Get { manifest: true }, &f).is_err());
+        f.is_lease_input_manifest = true;
+        assert!(authorize(&w, DataOp::Get { manifest: true }, &f).is_ok());
+    }
+
+    #[test]
+    fn worker_uploads_only_for_collecting_tasks() {
+        let w = Principal::Worker {
+            worker: 3,
+            lease: 7,
+        };
+        let mut l = lease();
+        let f = Facts {
+            lease: Some(l.clone()),
+            ..Facts::default()
+        };
+        assert!(authorize(&w, DataOp::Put { manifest: false }, &f).is_ok());
+        assert!(authorize(&w, DataOp::Missing, &f).is_ok());
+        l.collects = false;
+        let f = Facts {
+            lease: Some(l),
+            ..Facts::default()
+        };
+        assert!(authorize(&w, DataOp::Put { manifest: true }, &f).is_err());
+        // Nor can it pin candidates through `Missing`.
+        assert!(authorize(&w, DataOp::Missing, &f).is_err());
+    }
+
+    fn result(success: bool, outputs: Option<Digest>) -> TaskResult {
+        TaskResult {
+            job: 4,
+            slot: 0,
+            index: 1,
+            attempt: 1,
+            lease: 99,
+            worker: "w".into(),
+            success,
+            exit_code: Some(0),
+            duration_ms: 1,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            error: None,
+            outputs,
+        }
+    }
+
+    #[test]
+    fn only_accepted_successful_results_publish() {
+        let d = Digest::of_bytes(b"out");
+        assert_eq!(
+            publication(Completion::Accepted, &result(true, Some(d))),
+            Publication::Publish {
+                job: 4,
+                lease: 99,
+                outputs: d
+            }
+        );
+        for (outcome, r) in [
+            (Completion::Stale, result(true, Some(d))),
+            (Completion::Released, result(true, Some(d))),
+            (Completion::Accepted, result(false, Some(d))),
+            (Completion::Accepted, result(true, None)),
+        ] {
+            assert_eq!(
+                publication(outcome, &r),
+                Publication::Release { lease: 99 },
+                "{outcome:?} {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_rewrite_results() {
+        let d = Digest::of_bytes(b"out");
+        let mut r = result(true, Some(d));
+        OutputsCheck::Reject("bad".into()).apply(&mut r);
+        assert!(!r.success && r.outputs.is_none());
+        assert_eq!(r.error.as_deref(), Some("outputs rejected: bad"));
+        let mut r = result(true, Some(d));
+        OutputsCheck::Ignore.apply(&mut r);
+        assert!(r.success && r.outputs.is_none());
+        let mut r = result(true, None);
+        OutputsCheck::Valid(d).apply(&mut r);
+        assert_eq!(r.outputs, Some(d));
+    }
+
+    fn hub() -> (tempfile::TempDir, Hub) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BlobStore::open_dir(
+            tmp.path().join("a"),
+            crate::artifacts::StoreConfig {
+                durable: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (tmp, Hub::new(store, HubConfig::default()))
+    }
+
+    fn put_manifest(store: &BlobStore, files: &[(&str, &[u8])]) -> Digest {
+        let mut entries = Vec::new();
+        for (p, c) in files {
+            let (d, n) = store.put_reader(*c, None, None).unwrap();
+            entries.push(crate::artifacts::Entry {
+                digest: d,
+                executable: false,
+                path: crate::artifacts::RelPath::parse(p).unwrap(),
+                size: n,
+            });
+        }
+        store
+            .put_manifest(&Manifest::new(entries).unwrap(), None)
+            .unwrap()
+    }
+
+    #[test]
+    fn publication_state_machine_against_a_store() {
+        let (_t, h) = hub();
+        let md = put_manifest(&h.store, &[("out/a.png", b"A"), ("out/b.png", b"B")]);
+        let mut r = result(true, Some(md));
+        // Valid outputs: pinned as candidates while the result is decided.
+        let check = h.check_outputs(true, None, &r);
+        assert_eq!(check, OutputsCheck::Valid(md));
+        assert_eq!(h.store.pins(&candidate_owner(99)).unwrap().len(), 3);
+        check.apply(&mut r);
+        // Accepted -> published under job:4, candidates released.
+        match publication(Completion::Accepted, &r) {
+            Publication::Publish {
+                job,
+                lease,
+                outputs,
+            } => h.publish(job, lease, &outputs).unwrap(),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.store.pins(&job_owner(4)).unwrap().len(), 3);
+        assert!(h.store.pins(&candidate_owner(99)).unwrap().is_empty());
+
+        // Stale: candidates released, nothing published.
+        let mut r2 = result(true, Some(md));
+        r2.job = 5;
+        r2.lease = 100;
+        h.check_outputs(true, None, &r2);
+        assert!(!h.store.pins(&candidate_owner(100)).unwrap().is_empty());
+        assert_eq!(
+            publication(Completion::Stale, &r2),
+            Publication::Release { lease: 100 }
+        );
+        h.release_lease(100);
+        assert!(h.store.pins(&candidate_owner(100)).unwrap().is_empty());
+        assert!(h.store.pins(&job_owner(5)).unwrap().is_empty());
+
+        // Missing manifest, missing blob, over limit, no outputs: rejected.
+        let ghost = Digest::of_bytes(b"never uploaded");
+        assert!(matches!(
+            h.check_outputs(true, None, &result(true, Some(ghost))),
+            OutputsCheck::Reject(_)
+        ));
+        let entries = vec![crate::artifacts::Entry {
+            digest: ghost,
+            executable: false,
+            path: crate::artifacts::RelPath::parse("x").unwrap(),
+            size: 1,
+        }];
+        let partial = h
+            .store
+            .put_manifest(&Manifest::new(entries).unwrap(), None)
+            .unwrap();
+        match h.check_outputs(true, None, &result(true, Some(partial))) {
+            OutputsCheck::Reject(e) => assert!(e.contains("never uploaded"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            h.check_outputs(true, Some(1), &result(true, Some(md))),
+            OutputsCheck::Reject(_)
+        ));
+        assert!(matches!(
+            h.check_outputs(true, None, &result(true, None)),
+            OutputsCheck::Reject(_)
+        ));
+        // A blob that is not a manifest.
+        let (junk, _) = h.store.put_reader(&b"{\"x\":1}"[..], None, None).unwrap();
+        assert!(matches!(
+            h.check_outputs(true, None, &result(true, Some(junk))),
+            OutputsCheck::Reject(_)
+        ));
+        // Failed results and jobs without collect publish nothing.
+        assert_eq!(
+            h.check_outputs(true, None, &result(false, Some(md))),
+            OutputsCheck::Ignore
+        );
+        assert_eq!(
+            h.check_outputs(false, None, &result(true, Some(md))),
+            OutputsCheck::Ignore
+        );
+    }
+
+    #[test]
+    fn restart_reconciles_candidates_and_orphan_job_pins() {
+        let (_t, h) = hub();
+        let md = put_manifest(&h.store, &[("a", b"A")]);
+        // Lease 10 was committed with outputs but not yet published; lease 11
+        // was never accepted; job 7 no longer exists.
+        h.store.pin_all(&[md], &candidate_owner(10)).unwrap();
+        h.store.pin_all(&[md], &candidate_owner(11)).unwrap();
+        h.store.pin_all(&[md], &job_owner(7)).unwrap();
+        h.store.pin_all(&[md], &job_owner(2)).unwrap();
+        let (republished, dropped) = reconcile_pins(
+            &h.store,
+            |l| (l == 10).then_some((3, md)),
+            |j| j == 2 || j == 3,
+        )
+        .unwrap();
+        assert_eq!((republished, dropped), (1, 1));
+        assert!(h.store.owners_with_prefix("candidate:").unwrap().is_empty());
+        assert_eq!(
+            h.store.owners_with_prefix("job:").unwrap(),
+            vec!["job:2".to_string(), "job:3".to_string()]
+        );
+        assert_eq!(h.store.pins(&job_owner(3)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn inputs_must_be_complete_to_pin() {
+        let (_t, h) = hub();
+        let md = put_manifest(&h.store, &[("a", b"A")]);
+        h.pin_inputs(1, &md).unwrap();
+        assert_eq!(h.store.pins(&job_owner(1)).unwrap().len(), 2);
+        let ghost = Digest::of_bytes(b"nope");
+        let e = h.pin_inputs(2, &ghost).unwrap_err();
+        assert!(e.contains("upload the inputs first"), "{e}");
+        assert!(h.store.pins(&job_owner(2)).unwrap().is_empty());
+        let set = h.input_set(&md).unwrap();
+        assert!(set.contains(&md) && set.len() == 2);
+    }
+}
