@@ -1,0 +1,7 @@
+# r g b: sky top, sky bottom, ground, then ball colours (cycled per frame)
+24 32 72
+236 160 96
+40 72 40
+250 220 60
+230 80 70
+90 180 240

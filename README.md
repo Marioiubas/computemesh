@@ -271,6 +271,10 @@ Read more:
   tokens, rotation, non-goals.
 - [Benchmarks](docs/benchmarks.md): measured numbers and how to reproduce
   them.
+- [1.1 test report](docs/V1.1_TEST_REPORT.md): what the artifact pipeline
+  was tested and measured on, and what is not verified yet (multi-machine,
+  Windows, power loss). The [render-like example](examples/render-like/)
+  is a runnable portable-workload demo.
 - [Audit of the v0.1 review](docs/AUDIT.md): what 1.0 fixed and why.
 
 ## Failure semantics at a glance

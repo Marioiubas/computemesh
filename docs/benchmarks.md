@@ -157,3 +157,150 @@ machine for the release commit, single run each:
 
 Same order of magnitude as above; the small drop in end-to-end throughput is
 within the run-to-run spread plus the extra commit-before-run step.
+
+## v1.1: artifact pipeline (`benches/artifacts.rs`)
+
+The 1.1 portable-workload path: the content-addressed store, the hub on the
+coordinator, data connections over TLS, worker staging and output
+collection. **Everything runs on localhost in one process** (client,
+coordinator and workers share the CPUs and the SSD), so these numbers
+measure protocol and storage overhead, **not network speed**, and they do
+not show any multi-machine speed-up. Over a real network the link (about
+110 MB/s for gigabit Ethernet) will usually be the limit, not these paths.
+
+Each figure is the **median of 3 runs** with the min..max range, from one
+`cargo bench --bench artifacts` invocation. Test data is pseudo-random,
+generated on the fly in `$TMPDIR` and deleted afterwards. Stores use the
+production defaults (`durable`: fsync before publishing). The full
+report on what was and was not verified is
+[V1.1_TEST_REPORT.md](V1.1_TEST_REPORT.md).
+
+| | |
+|---|---|
+| CPU | Apple M4 (`sysctl -n machdep.cpu.brand_string`), 10 cores (4 performance + 6 efficiency) |
+| Memory | 16 GiB |
+| Disk | internal SSD (APFS), **97% full** (7-9 GiB free) during the runs |
+| OS | macOS 26.5.2 (build 25F84) |
+| Rust | rustc 1.96.0 (ac68faa20 2026-05-25), `cargo bench` release profile |
+| Code | commit `9f2a4e6` plus `benches/artifacts.rs` |
+| Date | 2026-12-05 |
+| Load | other build and test jobs shared the machine: load average 3.0 at the start of the recorded run, 3.3 at the end (up to 14 earlier in the session) |
+
+Treat differences under about 20% as noise: the shared machine and nearly
+full disk make the large-file numbers vary (one exploratory 1 GiB download
+run, not included below, measured 51 MB/s; the recorded range is 137..173
+MB/s).
+
+### Store (local disk, no network)
+
+`hash` = SHA-256 over the file; `ingest` = `put_file` into an empty store
+(read, hash, write, fsync, rename, index); `verify` = re-read and re-hash
+the stored blob. Source files were just written, so likely in the page
+cache. MB/s = 10^6 bytes/s.
+
+| size | hash MB/s | range | ingest MB/s | range | verify MB/s | range |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 MiB | 576 | 425 .. 594 | 46 | 16 .. 66 | 403 | 400 .. 534 |
+| 100 MiB | 563 | 562 .. 568 | 184 | 161 .. 197 | 561 | 556 .. 565 |
+| 1 GiB | 455 | 431 .. 517 | 179 | 139 .. 182 | 351 | 316 .. 436 |
+
+SHA-256 runs at about 0.55 GB/s on one core. Ingest is bounded by writing
+and fsyncing; for a 1 MiB file the fsyncs dominate (about 20 ms per blob).
+
+### Hub over TLS: upload and download, memory
+
+Fresh coordinator per run. Upload = `transfer::upload_inputs` (what
+`cmesh submit --input` does) of one file the hub lacks, hashing excluded.
+Download = `transfer::download_into_store` into an empty local store (what
+a worker does: receive, write, hash, fsync, publish). Peak RSS is
+`getrusage` `ru_maxrss` of the whole process (client + coordinator + hub),
+a high-water mark taken after all runs of each size, smallest first.
+
+| size | upload MB/s | range | download MB/s | range | peak RSS after |
+|---:|---:|---:|---:|---:|---:|
+| (start) | | | | | 6.0 MiB |
+| 10 MiB | 157 | 113 .. 158 | 176 | 163 .. 177 | 11.4 MiB |
+| 100 MiB | 240 | 206 .. 293 | 247 | 205 .. 275 | 11.7 MiB |
+| 1 GiB | 213 | 149 .. 226 | 165 | 137 .. 173 | 12.6 MiB |
+
+Memory stays bounded while streaming: moving 3 x 1 GiB up and 3 x 1 GiB
+down raised the process peak by about 1 MiB over the 10 MiB case. Both
+directions hash on both ends and fsync on the receiving end, all on one
+machine, which is why throughput is below the raw hash rate.
+
+### Deduplication: bytes uploaded on resubmit
+
+Each step hashes the inputs and uploads what the hub lacks, then submits a
+job using them; fresh coordinator per run. Byte counts were identical in
+all 3 runs. `client` = file bytes sent; `hub` = bytes received (including
+the input manifest).
+
+| step | client bytes sent | hub bytes received | hash ms | upload ms |
+|---|---:|---:|---:|---:|
+| 50 files x 2 MiB, first submit | 104,857,600 | 104,864,675 | 189 | 927 |
+| same 50 files, resubmit unchanged | **0** | **0** | 193 | 2 |
+| 1 of the 50 files rewritten | **2,097,152** | 2,104,227 | 187 | 34 |
+| one 100 MiB file, first submit | 104,857,600 | 104,857,763 | 186 | 396 |
+| same 100 MiB file, 1 byte changed | **104,857,600** | 104,857,763 | 187 | 422 |
+
+* As designed: an unchanged resubmit sends nothing, one changed 2 MiB file
+  sends 2 MiB, and **one changed byte in a 100 MiB file re-sends all
+  100 MiB** (deduplication is per whole file; see
+  [ARTIFACT_STORE.md](ARTIFACT_STORE.md#what-deduplication-buys-and-what-it-does-not)).
+* Every resubmit still re-hashes every input (about 190 ms per 100 MiB
+  here): there is no stat cache yet.
+* Many small files upload more slowly than one large file of the same total
+  (927 ms vs 396 ms for 100 MiB): blobs go one at a time over one
+  connection, each with a request round trip and a durable publish (fsync)
+  on the hub, about 11 ms per file here.
+
+### End to end: cold vs warm worker cache
+
+16 tasks on 2 in-process workers x 4 slots, fresh coordinator and empty
+worker caches per run. Every task gets the same 20 MiB input staged into
+its own workspace, reads all of it (`cksum`) and writes a distinct 1 MiB
+output collected with `out/*.bin`. Job time = submit until finished and
+durable, with the input already uploaded.
+
+| measurement | median | range |
+|---|---:|---:|
+| upload the 20 MiB input (hub cold) | 64 ms | 63 .. 65 ms |
+| job, cold worker caches | 976 ms | 945 .. 1003 ms |
+| job, warm worker caches (second job, same input) | 532 ms | 491 .. 536 ms |
+| `fetch_job`: 16 x 1 MiB outputs | 98 ms | 94 .. 101 ms |
+
+Bytes the hub sent to workers: 41,943,366 for the cold job (the 20 MiB
+input once per worker, plus the manifest), **0** for the warm job; the warm
+submit re-uploaded 0 bytes; the fetch transferred 16,777,216 bytes. The
+warm job still pays for staging a 20 MiB copy per task (an APFS clone on
+macOS), collecting and uploading 16 MiB of outputs, and process start-up.
+
+### Interrupted upload, then resume
+
+A 100 MiB blob is uploaded with `DataConn::put`; the first attempt's source
+stops after 50 MiB and the connection is dropped. A new connection asks
+again and the hub answers with the offset it holds.
+
+| resume | hub resume offset | bytes sent twice | resume time |
+|---|---|---|---:|
+| immediately (3 runs) | 50 MiB once, 49 MiB twice | 0, 1 MiB, 1 MiB | 167 .. 178 ms |
+| after 1 s (3 runs) | 50 MiB every time | 0 | 203 .. 208 ms |
+
+An immediate resume can race the hub still writing the last chunk of the
+dropped connection; the client then re-sends at most one 1 MiB chunk, which
+the store compares byte-for-byte with what it already has. Nothing was lost
+or corrupted in any run, and the blob was published every time. In the
+runs that re-sent a chunk the hub's `uploaded_bytes` statistic shows
+101 MiB for the 100 MiB blob (it counts the bytes received, including the
+retransmitted chunk).
+
+### Reproduce
+
+```bash
+cargo bench --bench artifacts                    # all sections, 3 runs each; needs ~3 GiB free in $TMPDIR
+cargo bench --bench artifacts -- dedup resume    # or: store, hub, e2e
+CMESH_BENCH_RUNS=5 cargo bench --bench artifacts
+```
+
+Unix only (tasks run through `sh -c`). The memory column uses `getrusage`
+and shows `n/a` elsewhere.

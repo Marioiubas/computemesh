@@ -61,6 +61,10 @@ harness = false
 name = "e2e"
 harness = false
 
+[[bench]]
+name = "artifacts"
+harness = false
+
 [profile.release]
 lto = "thin"
 strip = true

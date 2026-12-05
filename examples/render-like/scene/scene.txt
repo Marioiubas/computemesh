@@ -1,0 +1,6 @@
+# A tiny "scene": image size, animation length and the ball.
+width 160
+height 90
+frames 24
+radius 13
+bounce 28
