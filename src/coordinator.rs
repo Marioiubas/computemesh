@@ -329,9 +329,9 @@ async fn serve_worker(
             Msg::Heartbeat { .. } => {}
             Msg::TaskDone { result } => {
                 let (job, index, ok) = (result.job, result.index, result.success);
-                if st.sched.complete(id, result) {
+                if st.sched.complete(id, result).is_accepted() {
                     debug!(worker = id, job, index, ok, "task finished");
-                    if let Some(j) = st.sched.jobs.get(&job) {
+                    if let Some(j) = st.sched.job(job) {
                         if j.is_finished() {
                             let v = j.view();
                             info!(
@@ -376,8 +376,7 @@ fn handle_client(shared: &Shared, req: Msg) -> Msg {
         Msg::Status => {
             let mut workers: Vec<WorkerView> = st
                 .sched
-                .workers
-                .values()
+                .workers()
                 .map(|w| {
                     let c = st.conns.get(&w.id);
                     WorkerView {
@@ -393,7 +392,7 @@ fn handle_client(shared: &Shared, req: Msg) -> Msg {
                 })
                 .collect();
             workers.sort_by_key(|w| w.id);
-            let jobs = st.sched.jobs.values().map(|j| j.view()).collect();
+            let jobs = st.sched.jobs().map(|j| j.view()).collect();
             Msg::StatusReport { workers, jobs }
         }
         Msg::JobQuery {
@@ -425,13 +424,17 @@ fn handle_client(shared: &Shared, req: Msg) -> Msg {
             }
         }
         Msg::CancelJob { id } => {
-            if st.sched.cancel(id) {
-                info!(job = id, "job cancelled");
-                Msg::Ok
-            } else {
-                Msg::Error {
-                    message: format!("no job {id}"),
+            // TODO(integration): send each abort to its worker as Msg::Abort.
+            // Until then the processes run to completion; their resources are
+            // released when their results arrive.
+            match st.sched.cancel(id) {
+                Some(aborts) => {
+                    info!(job = id, running = aborts.len(), "job cancelled");
+                    Msg::Ok
                 }
+                None => Msg::Error {
+                    message: format!("no job {id}"),
+                },
             }
         }
         other => Msg::Error {

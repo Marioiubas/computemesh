@@ -234,6 +234,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 step,
                 cpus,
                 min_mem_mb: min_mem,
+                mem_mb: 0,
                 require_tags,
                 max_attempts: attempts,
                 timeout_secs: timeout,

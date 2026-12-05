@@ -1,19 +1,72 @@
 //! Pure scheduling state machine. No I/O lives here, so every rule (placement,
-//! retries, requeue-on-worker-loss) is unit-testable and deterministic.
+//! resource accounting, leases, retries, requeue-on-worker-loss,
+//! cancellation, retention) is unit-testable and deterministic.
+//!
+//! # Queues
+//!
+//! Every [`Job`] owns the FIFO of its pending task slots, and the scheduler
+//! keeps the ordered set of job ids that have pending work (older jobs, i.e.
+//! lower ids, first). [`Scheduler::schedule`] therefore never walks tasks
+//! that cannot be placed: it costs
+//! `O(jobs_with_pending + (assignments + jobs_with_pending) * workers)` and
+//! returns at once when no worker has a free slot, independent of how many
+//! tasks are queued.
+//!
+//! # Resources
+//!
+//! A running task holds `cpus` slots and `mem_mb` MiB on its worker from the
+//! moment it is assigned until its result is accepted or its worker is
+//! removed. The memory reservation is scheduler bookkeeping only: nothing
+//! stops a task from using more memory than it declared.
+//!
+//! # Leases
+//!
+//! Every assignment gets a fresh [`Lease`] (fencing token) from a counter
+//! that only grows. A result is applied only if it comes from the worker that
+//! holds the task *and* carries the current lease, so duplicated or delayed
+//! results of an earlier run can never overwrite a newer one, even when the
+//! same worker ran both.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Bound;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
-    JobId, JobSpec, JobView, NodeInfo, TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId,
-    MAX_TASKS_PER_JOB,
+    JobId, JobSpec, JobView, Lease, Msg, NodeInfo, TaskResult, TaskSpec, TaskStatus, TaskView,
+    WorkerId, MAX_TASKS_PER_JOB,
 };
 
 /// A task is abandoned after its worker vanishes this many times. Guards
 /// against a command that reliably crashes the machine running it.
 pub const MAX_LOSSES: u32 = 5;
 
-#[derive(Debug)]
+/// Milliseconds since the UNIX epoch, as stored in [`Job::created_unix_ms`].
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Best-effort monotonic instant for a wall-clock timestamp in the past.
+fn instant_from_unix_ms(ms: u64) -> Instant {
+    let now = Instant::now();
+    let ago = Duration::from_millis(now_unix_ms().saturating_sub(ms));
+    now.checked_sub(ago).unwrap_or(now)
+}
+
+fn status_idx(s: TaskStatus) -> usize {
+    match s {
+        TaskStatus::Pending => 0,
+        TaskStatus::Running => 1,
+        TaskStatus::Succeeded => 2,
+        TaskStatus::Failed => 3,
+        TaskStatus::Cancelled => 4,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Task {
     pub index: i64,
     pub status: TaskStatus,
@@ -21,7 +74,47 @@ pub struct Task {
     pub attempts: u32,
     /// Times the task was lost because its worker disconnected.
     pub losses: u32,
+    /// Worker currently holding resources for this task: set while the task
+    /// is `Running`, and while a `Cancelled` task's process is still alive
+    /// (until its result arrives or its worker is removed).
     pub worker: Option<WorkerId>,
+    /// Lease of the most recent assignment (`0` = never assigned).
+    pub lease: Lease,
+    /// Last accepted result (boxed: most tasks of a huge queue have none).
+    pub last: Option<Box<TaskResult>>,
+}
+
+impl Task {
+    fn new(index: i64) -> Self {
+        Task {
+            index,
+            status: TaskStatus::Pending,
+            attempts: 0,
+            losses: 0,
+            worker: None,
+            lease: 0,
+            last: None,
+        }
+    }
+
+    /// True for a task that never left its initial state. Storage only needs
+    /// to persist the others (see [`Job::snapshot_tasks`]).
+    pub fn is_initial(&self) -> bool {
+        self.status == TaskStatus::Pending
+            && self.attempts == 0
+            && self.losses == 0
+            && self.last.is_none()
+    }
+}
+
+/// A task that has left its initial state, as persisted by a storage layer
+/// and fed back through [`Scheduler::restore_job`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoredTask {
+    pub slot: usize,
+    pub status: TaskStatus,
+    pub attempts: u32,
+    pub losses: u32,
     pub last: Option<TaskResult>,
 }
 
@@ -31,34 +124,129 @@ pub struct Job {
     pub spec: JobSpec,
     pub tasks: Vec<Task>,
     pub created: Instant,
+    pub created_unix_ms: u64,
     pub finished_at: Option<Instant>,
+    pub finished_unix_ms: Option<u64>,
     /// Set by [`Scheduler::cancel`]: nothing of this job is ever requeued.
     pub cancelled: bool,
+    /// Pending task slots in dispatch order. Invariant: contains exactly the
+    /// slots whose status is `Pending`, each once.
+    pending: VecDeque<usize>,
+    /// Task count per status (indexed by `status_idx`).
+    counts: [usize; 5],
+    /// Tasks whose `worker` is set (resources still reserved).
+    held: usize,
 }
 
 impl Job {
+    fn new(id: JobId, spec: JobSpec, tasks: Vec<Task>, created_unix_ms: u64) -> Self {
+        let mut counts = [0; 5];
+        let mut pending = VecDeque::new();
+        for (slot, t) in tasks.iter().enumerate() {
+            counts[status_idx(t.status)] += 1;
+            if t.status == TaskStatus::Pending {
+                pending.push_back(slot);
+            }
+        }
+        let mut job = Job {
+            id,
+            spec,
+            tasks,
+            created: instant_from_unix_ms(created_unix_ms),
+            created_unix_ms,
+            finished_at: None,
+            finished_unix_ms: None,
+            cancelled: false,
+            pending,
+            counts,
+            held: 0,
+        };
+        job.mark_finished_if_done();
+        job
+    }
+
+    pub fn count(&self, s: TaskStatus) -> usize {
+        self.counts[status_idx(s)]
+    }
+
     pub fn view(&self) -> JobView {
-        let count = |s| self.tasks.iter().filter(|t| t.status == s).count();
-        let finished = self.is_finished();
         let end = self.finished_at.unwrap_or_else(Instant::now);
         JobView {
             id: self.id,
             name: self.spec.name.clone(),
             total: self.tasks.len(),
-            pending: count(TaskStatus::Pending),
-            running: count(TaskStatus::Running),
-            succeeded: count(TaskStatus::Succeeded),
-            failed: count(TaskStatus::Failed),
-            elapsed_ms: end.duration_since(self.created).as_millis() as u64,
-            finished,
+            pending: self.count(TaskStatus::Pending),
+            running: self.count(TaskStatus::Running),
+            succeeded: self.count(TaskStatus::Succeeded),
+            failed: self.count(TaskStatus::Failed),
+            cancelled: self.count(TaskStatus::Cancelled),
+            elapsed_ms: end.saturating_duration_since(self.created).as_millis() as u64,
+            finished: self.is_finished(),
         }
     }
 
+    /// Every task is Succeeded, Failed or Cancelled. O(1).
     pub fn is_finished(&self) -> bool {
+        self.count(TaskStatus::Pending) == 0 && self.count(TaskStatus::Running) == 0
+    }
+
+    /// Some task (typically a cancelled one whose process is being aborted)
+    /// still holds resources on a worker. Such a job is never garbage
+    /// collected.
+    pub fn holds_resources(&self) -> bool {
+        self.held > 0
+    }
+
+    /// Number of queued (pending) tasks.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Tasks that have left their initial state, in the form
+    /// [`Scheduler::restore_job`] accepts.
+    pub fn snapshot_tasks(&self) -> Vec<RestoredTask> {
         self.tasks
             .iter()
-            .all(|t| matches!(t.status, TaskStatus::Succeeded | TaskStatus::Failed))
+            .enumerate()
+            .filter(|(_, t)| !t.is_initial())
+            .map(|(slot, t)| RestoredTask {
+                slot,
+                status: t.status,
+                attempts: t.attempts,
+                losses: t.losses,
+                last: t.last.as_deref().cloned(),
+            })
+            .collect()
     }
+
+    fn set_status(&mut self, slot: usize, s: TaskStatus) {
+        let t = &mut self.tasks[slot];
+        self.counts[status_idx(t.status)] -= 1;
+        self.counts[status_idx(s)] += 1;
+        t.status = s;
+    }
+
+    /// Releases the task's hold on its worker (bookkeeping on the job side).
+    fn unhold(&mut self, slot: usize) {
+        if self.tasks[slot].worker.take().is_some() {
+            self.held -= 1;
+        }
+    }
+
+    fn mark_finished_if_done(&mut self) {
+        if self.finished_at.is_none() && self.is_finished() {
+            self.finished_at = Some(Instant::now());
+            self.finished_unix_ms = Some(now_unix_ms());
+        }
+    }
+}
+
+/// Resources one in-flight assignment holds on its worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlight {
+    pub lease: Lease,
+    pub cpus: u32,
+    pub mem_mb: u64,
 }
 
 #[derive(Debug)]
@@ -66,21 +254,51 @@ pub struct Worker {
     pub id: WorkerId,
     pub info: NodeInfo,
     pub busy_slots: u32,
-    pub inflight: HashSet<(JobId, usize)>,
+    /// Sum of `mem_mb` reservations of the tasks in `inflight`.
+    pub reserved_mem_mb: u64,
+    pub inflight: HashMap<(JobId, usize), InFlight>,
     pub completed: u64,
     pub failed: u64,
 }
 
 impl Worker {
-    fn free_slots(&self) -> u32 {
+    pub fn free_slots(&self) -> u32 {
         self.info.slots.saturating_sub(self.busy_slots)
+    }
+
+    /// Memory not reserved by running tasks. A worker with unknown memory
+    /// (`info.mem_mb == 0`) has none, so it only takes `mem_mb == 0` tasks.
+    pub fn free_mem_mb(&self) -> u64 {
+        self.info.mem_mb.saturating_sub(self.reserved_mem_mb)
     }
 
     /// Can this worker *ever* run tasks of `spec` (ignoring current load)?
     pub fn eligible(&self, spec: &JobSpec) -> bool {
         self.info.slots >= spec.cpus.max(1)
             && (spec.min_mem_mb == 0 || self.info.mem_mb >= spec.min_mem_mb)
+            && (spec.mem_mb == 0 || self.info.mem_mb >= spec.mem_mb)
             && spec.require_tags.iter().all(|t| self.info.tags.contains(t))
+    }
+
+    /// Can this worker run one more task of `spec` right now?
+    fn fits_now(&self, spec: &JobSpec) -> bool {
+        self.free_slots() >= spec.cpus.max(1)
+            && (spec.mem_mb == 0 || self.free_mem_mb() >= spec.mem_mb)
+            && self.eligible(spec)
+    }
+
+    fn reserve(&mut self, key: (JobId, usize), f: InFlight) {
+        self.busy_slots += f.cpus;
+        self.reserved_mem_mb += f.mem_mb;
+        let prev = self.inflight.insert(key, f);
+        debug_assert!(prev.is_none(), "task reserved twice on one worker");
+    }
+
+    fn release(&mut self, key: (JobId, usize)) -> Option<InFlight> {
+        let f = self.inflight.remove(&key)?;
+        self.busy_slots = self.busy_slots.saturating_sub(f.cpus);
+        self.reserved_mem_mb = self.reserved_mem_mb.saturating_sub(f.mem_mb);
+        Some(f)
     }
 }
 
@@ -91,234 +309,483 @@ pub struct Assignment {
     pub task: TaskSpec,
 }
 
-#[derive(Default)]
+/// Tell a worker to kill the process running assignment `lease`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Abort {
+    pub job: JobId,
+    pub slot: usize,
+    pub lease: Lease,
+}
+
+impl From<Abort> for Msg {
+    fn from(a: Abort) -> Msg {
+        Msg::Abort {
+            job: a.job,
+            slot: a.slot,
+            lease: a.lease,
+        }
+    }
+}
+
+/// What [`Scheduler::complete`] did with a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    /// The result was applied to a running task.
+    Accepted,
+    /// The task had been cancelled while running: its resources were freed
+    /// and the result stored, but the status stays `Cancelled`.
+    Released,
+    /// Ignored: unknown task, wrong worker, wrong lease, or not in flight.
+    Stale,
+}
+
+impl Completion {
+    pub fn is_accepted(self) -> bool {
+        self == Completion::Accepted
+    }
+}
+
+#[derive(Debug)]
 pub struct Scheduler {
-    pub workers: HashMap<WorkerId, Worker>,
-    pub jobs: BTreeMap<JobId, Job>,
-    queue: VecDeque<(JobId, usize)>,
+    workers: HashMap<WorkerId, Worker>,
+    jobs: BTreeMap<JobId, Job>,
+    /// Jobs with a non-empty pending queue, oldest (lowest id) first.
+    ready: BTreeSet<JobId>,
     next_job: JobId,
+    next_lease: Lease,
+    /// Pending-queue elements examined by `schedule` (cost probe for tests
+    /// and metrics; never reset).
+    queue_touches: u64,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn validate(spec: &JobSpec) -> Result<Vec<i64>, String> {
+    // Count first: materialising a huge range would exhaust memory.
+    let count = spec.task_count();
+    if count == 0 {
+        return Err("job has no tasks (check --range / --step)".into());
+    }
+    if count > MAX_TASKS_PER_JOB {
+        return Err(format!(
+            "job too large: {count} tasks (limit is {MAX_TASKS_PER_JOB})"
+        ));
+    }
+    if spec.command.trim().is_empty() {
+        return Err("command is empty".into());
+    }
+    Ok(spec.indices())
 }
 
 impl Scheduler {
     pub fn new() -> Self {
+        Self::with_seeds(1, 1)
+    }
+
+    /// A scheduler whose next job id and next lease start at the given
+    /// values, so a restarted coordinator never reuses either. Zero is
+    /// bumped to one.
+    pub fn with_seeds(next_job: JobId, next_lease: Lease) -> Self {
         Self {
-            next_job: 1,
-            ..Default::default()
+            workers: HashMap::new(),
+            jobs: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            next_job: next_job.max(1),
+            next_lease: next_lease.max(1),
+            queue_touches: 0,
         }
     }
 
+    /// Id the next submitted job will get.
+    pub fn next_job_id(&self) -> JobId {
+        self.next_job
+    }
+
+    /// Lease the next assignment will get.
+    pub fn next_lease(&self) -> Lease {
+        self.next_lease
+    }
+
+    /// Total pending-queue elements `schedule` has examined so far.
+    pub fn queue_touches(&self) -> u64 {
+        self.queue_touches
+    }
+
+    pub fn workers(&self) -> impl Iterator<Item = &Worker> {
+        self.workers.values()
+    }
+
+    pub fn worker(&self, id: WorkerId) -> Option<&Worker> {
+        self.workers.get(&id)
+    }
+
+    /// Jobs in id order.
+    pub fn jobs(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.values()
+    }
+
+    pub fn job(&self, id: JobId) -> Option<&Job> {
+        self.jobs.get(&id)
+    }
+
     pub fn add_worker(&mut self, id: WorkerId, info: NodeInfo) {
+        // Replacing a live worker must not leak its reservations.
+        self.remove_worker(id);
         self.workers.insert(
             id,
             Worker {
                 id,
                 info,
                 busy_slots: 0,
-                inflight: HashSet::new(),
+                reserved_mem_mb: 0,
+                inflight: HashMap::new(),
                 completed: 0,
                 failed: 0,
             },
         );
     }
 
-    /// Removes a worker and puts everything it was running back in the queue.
-    /// Returns the number of tasks requeued.
+    /// Removes a worker, frees everything it held and puts its running tasks
+    /// back at the front of their jobs' queues (cancelled tasks stay
+    /// cancelled). Returns the number of tasks requeued.
     pub fn remove_worker(&mut self, id: WorkerId) -> usize {
         let Some(w) = self.workers.remove(&id) else {
             return 0;
         };
+        let mut held: Vec<_> = w.inflight.into_iter().collect();
+        // Highest slot first, so after the push_fronts lost work keeps its
+        // relative order. Sorting also keeps the outcome deterministic.
+        held.sort_unstable_by_key(|&(key, _)| Reverse(key));
         let mut requeued = 0;
-        for (job_id, slot) in w.inflight {
+        for ((job_id, slot), f) in held {
             let Some(job) = self.jobs.get_mut(&job_id) else {
                 continue;
             };
-            let task = &mut job.tasks[slot];
-            if task.status != TaskStatus::Running || task.worker != Some(id) {
+            let t = &job.tasks[slot];
+            if t.worker != Some(id) || t.lease != f.lease {
+                debug_assert!(false, "worker inflight out of sync with task");
                 continue;
             }
-            task.worker = None;
-            task.losses += 1;
-            if task.losses >= MAX_LOSSES || job.cancelled {
-                task.status = TaskStatus::Failed;
-                if job.is_finished() && job.finished_at.is_none() {
-                    job.finished_at = Some(Instant::now());
+            job.unhold(slot);
+            if job.tasks[slot].status == TaskStatus::Running {
+                job.tasks[slot].losses += 1;
+                if job.tasks[slot].losses >= MAX_LOSSES {
+                    job.set_status(slot, TaskStatus::Failed);
+                } else if job.cancelled {
+                    job.set_status(slot, TaskStatus::Cancelled);
+                } else {
+                    job.set_status(slot, TaskStatus::Pending);
+                    // Lost work goes to the front: it has already waited once.
+                    job.pending.push_front(slot);
+                    self.ready.insert(job_id);
+                    requeued += 1;
                 }
-            } else {
-                task.status = TaskStatus::Pending;
-                // Lost work goes to the front: it has already waited once.
-                self.queue.push_front((job_id, slot));
-                requeued += 1;
             }
+            job.mark_finished_if_done();
         }
         requeued
     }
 
     pub fn submit(&mut self, spec: JobSpec) -> Result<(JobId, usize), String> {
-        // Count first: materialising a huge range would exhaust memory.
-        let count = spec.task_count();
-        if count == 0 {
-            return Err("job has no tasks (check --range / --step)".into());
-        }
-        if count > MAX_TASKS_PER_JOB {
-            return Err(format!(
-                "job too large: {count} tasks (limit is {MAX_TASKS_PER_JOB})"
-            ));
-        }
-        let indices = spec.indices();
-        if indices.len() > 1_000_000 {
-            return Err("job too large (limit is 1,000,000 tasks)".into());
-        }
-        if spec.command.trim().is_empty() {
-            return Err("command is empty".into());
-        }
+        let indices = validate(&spec)?;
         let id = self.next_job;
         self.next_job += 1;
         let n = indices.len();
-        let tasks = indices
-            .into_iter()
-            .map(|index| Task {
-                index,
-                status: TaskStatus::Pending,
-                attempts: 0,
-                losses: 0,
-                worker: None,
-                last: None,
-            })
-            .collect();
-        self.queue.extend((0..n).map(|slot| (id, slot)));
-        self.jobs.insert(
-            id,
-            Job {
-                id,
-                spec,
-                tasks,
-                created: Instant::now(),
-                finished_at: None,
-                cancelled: false,
-            },
-        );
+        let tasks = indices.into_iter().map(Task::new).collect();
+        self.jobs
+            .insert(id, Job::new(id, spec, tasks, now_unix_ms()));
+        self.ready.insert(id);
         Ok((id, n))
     }
 
-    /// Marks every pending task of a job as failed and drops its queue
-    /// entries. Tasks already running finish and keep their result, but are
-    /// never retried or requeued.
-    pub fn cancel(&mut self, id: JobId) -> bool {
-        let Some(job) = self.jobs.get_mut(&id) else {
-            return false;
-        };
+    /// Cancels a job: pending tasks become `Cancelled` and leave the queue,
+    /// running tasks become `Cancelled` too and are returned as aborts for
+    /// the coordinator to send. Their resources stay reserved until their
+    /// result arrives or their worker is removed. A cancelled job never
+    /// requeues anything. Calling it again re-reports the aborts that are
+    /// still outstanding. `None` if the job does not exist.
+    pub fn cancel(&mut self, id: JobId) -> Option<Vec<(WorkerId, Abort)>> {
+        let job = self.jobs.get_mut(&id)?;
         job.cancelled = true;
-        for t in &mut job.tasks {
-            if t.status == TaskStatus::Pending {
-                t.status = TaskStatus::Failed;
+        while let Some(slot) = job.pending.pop_front() {
+            job.set_status(slot, TaskStatus::Cancelled);
+        }
+        self.ready.remove(&id);
+        let mut aborts = Vec::new();
+        if job.held > 0 {
+            for slot in 0..job.tasks.len() {
+                let t = &job.tasks[slot];
+                let Some(w) = t.worker else { continue };
+                let lease = t.lease;
+                if t.status == TaskStatus::Running {
+                    job.set_status(slot, TaskStatus::Cancelled);
+                }
+                aborts.push((
+                    w,
+                    Abort {
+                        job: id,
+                        slot,
+                        lease,
+                    },
+                ));
             }
         }
-        self.queue.retain(|(j, _)| *j != id);
-        if job.is_finished() && job.finished_at.is_none() {
-            job.finished_at = Some(Instant::now());
-        }
-        true
+        job.mark_finished_if_done();
+        Some(aborts)
     }
 
-    /// Records a result. Returns false if it was stale (the task had already
-    /// been reassigned, e.g. after a heartbeat timeout).
-    pub fn complete(&mut self, from: WorkerId, r: TaskResult) -> bool {
+    /// Records a result. It is applied only if the task is in flight on
+    /// `from` under exactly `r.lease`; anything else (late result from an
+    /// evicted worker, duplicate of an earlier attempt, forged lease) is
+    /// [`Completion::Stale`] and changes nothing.
+    pub fn complete(&mut self, from: WorkerId, r: TaskResult) -> Completion {
+        let key = (r.job, r.slot);
+        let Some(w) = self.workers.get_mut(&from) else {
+            return Completion::Stale;
+        };
+        match w.inflight.get(&key) {
+            Some(f) if f.lease == r.lease => {}
+            _ => return Completion::Stale,
+        }
         let Some(job) = self.jobs.get_mut(&r.job) else {
-            return false;
+            return Completion::Stale;
         };
-        let Some(task) = job.tasks.get_mut(r.slot) else {
-            return false;
+        let Some(task) = job.tasks.get(r.slot) else {
+            return Completion::Stale;
         };
-        let worker = self.workers.get_mut(&from);
-        let owned = task.worker == Some(from) && task.status == TaskStatus::Running;
-        if let Some(w) = worker {
-            if w.inflight.remove(&(r.job, r.slot)) {
-                w.busy_slots = w.busy_slots.saturating_sub(job.spec.cpus.max(1));
-            }
-            if owned {
-                if r.success {
-                    w.completed += 1;
-                } else {
-                    w.failed += 1;
-                }
-            }
+        if task.worker != Some(from)
+            || task.lease != r.lease
+            || !matches!(task.status, TaskStatus::Running | TaskStatus::Cancelled)
+        {
+            debug_assert!(false, "worker inflight out of sync with task");
+            return Completion::Stale;
         }
-        if !owned {
-            return false;
+        let slot = r.slot;
+        w.release(key);
+        job.unhold(slot);
+        if job.tasks[slot].status == TaskStatus::Cancelled {
+            job.tasks[slot].last = Some(Box::new(r));
+            return Completion::Released;
         }
-        task.worker = None;
         if r.success {
-            task.status = TaskStatus::Succeeded;
+            w.completed += 1;
+            job.set_status(slot, TaskStatus::Succeeded);
         } else {
-            task.attempts += 1;
-            if task.attempts >= job.spec.max_attempts.max(1) || job.cancelled {
-                task.status = TaskStatus::Failed;
+            w.failed += 1;
+            job.tasks[slot].attempts += 1;
+            if job.cancelled {
+                job.set_status(slot, TaskStatus::Cancelled);
+            } else if job.tasks[slot].attempts >= job.spec.max_attempts.max(1) {
+                job.set_status(slot, TaskStatus::Failed);
             } else {
-                task.status = TaskStatus::Pending;
-                self.queue.push_back((r.job, r.slot));
+                job.set_status(slot, TaskStatus::Pending);
+                job.pending.push_back(slot);
+                self.ready.insert(r.job);
             }
         }
-        task.last = Some(r);
-        if job.is_finished() && job.finished_at.is_none() {
-            job.finished_at = Some(Instant::now());
-        }
-        true
+        job.tasks[slot].last = Some(Box::new(r));
+        job.mark_finished_if_done();
+        Completion::Accepted
     }
 
     /// Assigns as many queued tasks as current capacity allows.
     ///
-    /// Placement is "least loaded eligible worker": among workers that satisfy
-    /// the job's CPU/memory/tag requirements and have enough free slots, pick
-    /// the one with the most free slots (ties broken by lowest id so runs are
-    /// reproducible). Tasks nobody can take right now stay queued in order.
+    /// Jobs are visited oldest first; within a job, tasks go in queue order.
+    /// Placement is "least loaded eligible worker": among workers that
+    /// satisfy the job's tag/memory requirements and have enough free slots
+    /// and unreserved memory right now, pick the one with the most free
+    /// slots (ties broken by lowest id, so runs are reproducible).
+    ///
+    /// All tasks of a job have identical requirements, so when a job's head
+    /// task fits no worker the rest of that job is skipped for this round and
+    /// the next job is tried. This is a deliberate, mild priority inversion:
+    /// a younger job with small tasks can take capacity that an older job
+    /// with big tasks (many cpus or much memory) is waiting for, and the big
+    /// job only runs once enough capacity frees up at a moment when nothing
+    /// smaller grabs it first.
+    ///
+    /// Cost is `O(jobs_with_pending + (assignments + jobs_with_pending) *
+    /// workers)` and it returns immediately when no worker has a free slot;
+    /// queue length does not matter.
     pub fn schedule(&mut self) -> Vec<Assignment> {
         let mut out = Vec::new();
-        let mut deferred = VecDeque::new();
-        while let Some((job_id, slot)) = self.queue.pop_front() {
+        let mut free: u64 = self.workers.values().map(|w| w.free_slots() as u64).sum();
+        let mut cursor = Bound::Unbounded;
+        while free > 0 {
+            let Some(&job_id) = self.ready.range((cursor, Bound::Unbounded)).next() else {
+                break;
+            };
+            cursor = Bound::Excluded(job_id);
             let Some(job) = self.jobs.get_mut(&job_id) else {
+                self.ready.remove(&job_id);
                 continue;
             };
-            if job.tasks[slot].status != TaskStatus::Pending {
-                continue;
-            }
             let need = job.spec.cpus.max(1);
-            let best = self
-                .workers
-                .values()
-                .filter(|w| w.eligible(&job.spec) && w.free_slots() >= need)
-                .max_by_key(|w| (w.free_slots(), std::cmp::Reverse(w.id)))
-                .map(|w| w.id);
-            let Some(wid) = best else {
-                deferred.push_back((job_id, slot));
-                continue;
-            };
-            let w = self.workers.get_mut(&wid).expect("worker exists");
-            w.busy_slots += need;
-            w.inflight.insert((job_id, slot));
-            let task = &mut job.tasks[slot];
-            task.status = TaskStatus::Running;
-            task.worker = Some(wid);
-            let spec = &job.spec;
-            out.push(Assignment {
-                worker: wid,
-                task: TaskSpec {
-                    job: job_id,
-                    slot,
-                    index: task.index,
-                    attempt: task.attempts + task.losses + 1,
-                    command: spec.render(job_id, task.index),
-                    cpus: need,
-                    timeout_secs: spec.timeout_secs,
-                    cwd: spec.cwd.clone(),
-                    env: spec.env.clone(),
-                },
-            });
+            while free > 0 {
+                let Some(&slot) = job.pending.front() else {
+                    break;
+                };
+                self.queue_touches += 1;
+                let best = self
+                    .workers
+                    .values()
+                    .filter(|w| w.fits_now(&job.spec))
+                    .max_by_key(|w| (w.free_slots(), Reverse(w.id)))
+                    .map(|w| w.id);
+                let Some(wid) = best else {
+                    break;
+                };
+                job.pending.pop_front();
+                let lease = self.next_lease;
+                self.next_lease += 1;
+                let w = self.workers.get_mut(&wid).expect("worker exists");
+                w.reserve(
+                    (job_id, slot),
+                    InFlight {
+                        lease,
+                        cpus: need,
+                        mem_mb: job.spec.mem_mb,
+                    },
+                );
+                free -= need as u64;
+                job.set_status(slot, TaskStatus::Running);
+                job.held += 1;
+                let task = &mut job.tasks[slot];
+                task.worker = Some(wid);
+                task.lease = lease;
+                let spec = &job.spec;
+                out.push(Assignment {
+                    worker: wid,
+                    task: TaskSpec {
+                        job: job_id,
+                        slot,
+                        index: task.index,
+                        attempt: task.attempts + task.losses + 1,
+                        lease,
+                        command: spec.render(job_id, task.index),
+                        cpus: need,
+                        timeout_secs: spec.timeout_secs,
+                        cwd: spec.cwd.clone(),
+                        env: spec.env.clone(),
+                    },
+                });
+            }
+            if job.pending.is_empty() {
+                self.ready.remove(&job_id);
+            }
         }
-        self.queue = deferred;
         out
     }
 
-    /// Pending tasks of jobs that no connected worker could ever run.
+    /// Drops finished jobs: every finished job whose finish is older than
+    /// `max_age`, then the oldest remaining finished jobs beyond
+    /// `max_finished_jobs`. Jobs still holding worker resources (a cancelled
+    /// task whose result has not arrived) are kept until released. Returns
+    /// the removed ids, oldest first.
+    ///
+    /// Ages use the wall-clock `finished_unix_ms`, so they survive a
+    /// restart (see [`Self::set_finished_unix_ms`]).
+    pub fn gc(&mut self, max_finished_jobs: usize, max_age: Duration) -> Vec<JobId> {
+        let now = now_unix_ms();
+        let max_age_ms = u64::try_from(max_age.as_millis()).unwrap_or(u64::MAX);
+        let mut done: Vec<(u64, JobId)> = self
+            .jobs
+            .values()
+            .filter(|j| j.is_finished() && !j.holds_resources())
+            .map(|j| (j.finished_unix_ms.unwrap_or(now), j.id))
+            .collect();
+        done.sort_unstable();
+        let excess = done.len().saturating_sub(max_finished_jobs);
+        let removed: Vec<JobId> = done
+            .into_iter()
+            .enumerate()
+            .filter(|&(i, (at, _))| i < excess || now.saturating_sub(at) > max_age_ms)
+            .map(|(_, (_, id))| id)
+            .collect();
+        for id in &removed {
+            self.jobs.remove(id);
+            self.ready.remove(id);
+        }
+        removed
+    }
+
+    /// Re-creates a job from storage. `tasks` lists only tasks that left the
+    /// initial state; every other task starts `Pending` with its index from
+    /// `spec`. Restored `Running` tasks become `Pending` (their worker is
+    /// gone; this does not count as a loss), and in a cancelled job every
+    /// unfinished task becomes `Cancelled`. Bumps the next job id and next
+    /// lease past anything restored. A job that is already finished gets
+    /// "now" as its finish time; use [`Self::set_finished_unix_ms`] to
+    /// restore the original.
+    pub fn restore_job(
+        &mut self,
+        id: JobId,
+        spec: JobSpec,
+        created_unix_ms: u64,
+        cancelled: bool,
+        tasks: Vec<RestoredTask>,
+    ) -> Result<(), String> {
+        if self.jobs.contains_key(&id) {
+            return Err(format!("job {id} already exists"));
+        }
+        let indices = validate(&spec)?;
+        let mut all: Vec<Task> = indices.into_iter().map(Task::new).collect();
+        let mut seen = vec![false; all.len()];
+        let mut max_lease = 0;
+        for rt in tasks {
+            let Some(t) = all.get_mut(rt.slot) else {
+                return Err(format!("job {id}: task slot {} out of range", rt.slot));
+            };
+            if std::mem::replace(&mut seen[rt.slot], true) {
+                return Err(format!("job {id}: task slot {} listed twice", rt.slot));
+            }
+            t.status = match rt.status {
+                TaskStatus::Running | TaskStatus::Pending if cancelled => TaskStatus::Cancelled,
+                TaskStatus::Running => TaskStatus::Pending,
+                s => s,
+            };
+            t.attempts = rt.attempts;
+            t.losses = rt.losses;
+            if let Some(r) = &rt.last {
+                max_lease = max_lease.max(r.lease);
+            }
+            t.last = rt.last.map(Box::new);
+        }
+        if cancelled {
+            for t in all.iter_mut().filter(|t| t.status == TaskStatus::Pending) {
+                t.status = TaskStatus::Cancelled;
+            }
+        }
+        let mut job = Job::new(id, spec, all, created_unix_ms);
+        job.cancelled = cancelled;
+        if !job.pending.is_empty() {
+            self.ready.insert(id);
+        }
+        self.jobs.insert(id, job);
+        self.next_job = self.next_job.max(id.saturating_add(1));
+        self.next_lease = self.next_lease.max(max_lease.saturating_add(1));
+        Ok(())
+    }
+
+    /// Overrides the finish time of a finished job (used after
+    /// [`Self::restore_job`] so retention ages survive a restart). Returns
+    /// false if the job does not exist or is not finished.
+    pub fn set_finished_unix_ms(&mut self, id: JobId, finished_unix_ms: u64) -> bool {
+        match self.jobs.get_mut(&id) {
+            Some(job) if job.is_finished() => {
+                job.finished_unix_ms = Some(finished_unix_ms);
+                job.finished_at = Some(instant_from_unix_ms(finished_unix_ms));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Unfinished jobs that no connected worker could ever run.
     pub fn unschedulable_jobs(&self) -> Vec<JobId> {
         if self.workers.is_empty() {
             return Vec::new();
@@ -360,7 +827,7 @@ impl Scheduler {
                     .map(|w| w.info.name.clone())
                     .or_else(|| t.last.as_ref().map(|r| r.worker.clone())),
                 last: t.last.as_ref().map(|r| {
-                    let mut r = r.clone();
+                    let mut r = TaskResult::clone(r);
                     if !output {
                         r.stdout_tail.clear();
                         r.stderr_tail.clear();
@@ -377,6 +844,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn node(name: &str, slots: u32, mem_mb: u64, tags: &[&str]) -> NodeInfo {
         NodeInfo {
@@ -399,6 +867,7 @@ mod tests {
             step: 1,
             cpus: 1,
             min_mem_mb: 0,
+            mem_mb: 0,
             require_tags: vec![],
             max_attempts: 2,
             timeout_secs: None,
@@ -413,6 +882,7 @@ mod tests {
             slot: a.task.slot,
             index: a.task.index,
             attempt: a.task.attempt,
+            lease: a.task.lease,
             worker: format!("w{}", a.worker),
             success,
             exit_code: Some(if success { 0 } else { 1 }),
@@ -420,6 +890,82 @@ mod tests {
             stdout_tail: String::new(),
             stderr_tail: String::new(),
             error: None,
+        }
+    }
+
+    fn accept(s: &mut Scheduler, a: &Assignment, success: bool) {
+        assert_eq!(
+            s.complete(a.worker, result(a, success)),
+            Completion::Accepted
+        );
+    }
+
+    /// Checks every structural invariant of the scheduler. Used by the unit
+    /// tests and after every step of the property tests.
+    fn check_invariants(s: &Scheduler) {
+        for w in s.workers.values() {
+            let cpus: u32 = w.inflight.values().map(|f| f.cpus).sum();
+            let mem: u64 = w.inflight.values().map(|f| f.mem_mb).sum();
+            assert_eq!(w.busy_slots, cpus, "worker {} busy_slots", w.id);
+            assert_eq!(w.reserved_mem_mb, mem, "worker {} reserved mem", w.id);
+            assert!(w.busy_slots <= w.info.slots, "worker {} over slots", w.id);
+            assert!(
+                w.reserved_mem_mb <= w.info.mem_mb,
+                "worker {} over mem",
+                w.id
+            );
+            for (&(jid, slot), f) in &w.inflight {
+                let job = s.jobs.get(&jid).expect("inflight task's job exists");
+                let t = &job.tasks[slot];
+                assert_eq!(t.worker, Some(w.id));
+                assert_eq!(t.lease, f.lease);
+                assert!(matches!(
+                    t.status,
+                    TaskStatus::Running | TaskStatus::Cancelled
+                ));
+                assert_eq!(f.cpus, job.spec.cpus.max(1));
+                assert_eq!(f.mem_mb, job.spec.mem_mb);
+            }
+        }
+        for job in s.jobs.values() {
+            let mut counts = [0usize; 5];
+            let mut held = 0;
+            for (slot, t) in job.tasks.iter().enumerate() {
+                counts[status_idx(t.status)] += 1;
+                if let Some(wid) = t.worker {
+                    held += 1;
+                    let holders = s
+                        .workers
+                        .values()
+                        .filter(|w| w.inflight.contains_key(&(job.id, slot)))
+                        .count();
+                    assert_eq!(holders, 1, "task held by exactly one worker");
+                    let w = s.workers.get(&wid).expect("holding worker exists");
+                    assert_eq!(w.inflight[&(job.id, slot)].lease, t.lease);
+                } else {
+                    assert_ne!(t.status, TaskStatus::Running, "running task without worker");
+                }
+                if t.status == TaskStatus::Running {
+                    assert!(t.worker.is_some());
+                }
+            }
+            assert_eq!(counts, job.counts, "job {} status counts", job.id);
+            assert_eq!(held, job.held, "job {} held count", job.id);
+            let mut queued = HashSet::new();
+            for &slot in &job.pending {
+                assert!(queued.insert(slot), "slot queued twice");
+                assert_eq!(job.tasks[slot].status, TaskStatus::Pending);
+            }
+            assert_eq!(queued.len(), job.count(TaskStatus::Pending));
+            assert_eq!(s.ready.contains(&job.id), !job.pending.is_empty());
+            assert_eq!(job.finished_at.is_some(), job.is_finished());
+            assert_eq!(job.finished_unix_ms.is_some(), job.is_finished());
+            if job.cancelled {
+                assert!(job.pending.is_empty(), "cancelled job has queued work");
+            }
+        }
+        for id in &s.ready {
+            assert!(s.jobs.contains_key(id));
         }
     }
 
@@ -434,8 +980,9 @@ mod tests {
         assert_eq!(a.iter().filter(|x| x.worker == 1).count(), 2);
         assert_eq!(a.iter().filter(|x| x.worker == 2).count(), 4);
         assert!(s.schedule().is_empty(), "no capacity left");
-        assert!(s.complete(a[0].worker, result(&a[0], true)));
+        accept(&mut s, &a[0], true);
         assert_eq!(s.schedule().len(), 1, "freed slot is reused");
+        check_invariants(&s);
     }
 
     #[test]
@@ -446,11 +993,13 @@ mod tests {
         for _ in 0..3 {
             let a = s.schedule();
             assert_eq!(a.len(), 1);
-            assert!(s.complete(1, result(&a[0], true)));
+            accept(&mut s, &a[0], true);
         }
         let v = s.jobs[&1].view();
         assert!(v.finished);
         assert_eq!(v.succeeded, 3);
+        assert!(s.jobs[&1].finished_unix_ms.unwrap() >= s.jobs[&1].created_unix_ms);
+        check_invariants(&s);
     }
 
     #[test]
@@ -459,13 +1008,15 @@ mod tests {
         s.add_worker(1, node("a", 1, 0, &[]));
         s.submit(job(1)).unwrap();
         let a1 = s.schedule();
-        s.complete(1, result(&a1[0], false));
+        accept(&mut s, &a1[0], false);
         let a2 = s.schedule();
         assert_eq!(a2[0].task.attempt, 2);
-        s.complete(1, result(&a2[0], false));
+        assert_ne!(a2[0].task.lease, a1[0].task.lease);
+        accept(&mut s, &a2[0], false);
         assert!(s.schedule().is_empty());
         let v = s.jobs[&1].view();
         assert_eq!((v.failed, v.finished), (1, true));
+        check_invariants(&s);
     }
 
     #[test]
@@ -476,18 +1027,22 @@ mod tests {
         let a = s.schedule();
         assert_eq!(a.len(), 2);
         assert_eq!(s.remove_worker(1), 2);
+        check_invariants(&s);
         s.add_worker(2, node("b", 2, 0, &[]));
         let b = s.schedule();
         assert_eq!(b.len(), 2);
         assert!(b.iter().all(|x| x.worker == 2));
+        // Lost work keeps its order at the front of the queue.
+        assert_eq!((b[0].task.slot, b[1].task.slot), (0, 1));
         // A late result from the dead worker must be ignored.
-        assert!(!s.complete(1, result(&a[0], true)));
+        assert_eq!(s.complete(1, result(&a[0], true)), Completion::Stale);
         for x in &b {
-            assert!(s.complete(2, result(x, true)));
+            accept(&mut s, x, true);
         }
         let t = &s.jobs[&1].tasks[0];
         assert_eq!((t.attempts, t.losses), (0, 1));
         assert!(s.jobs[&1].view().finished);
+        check_invariants(&s);
     }
 
     #[test]
@@ -500,6 +1055,7 @@ mod tests {
             s.remove_worker(i);
         }
         assert_eq!(s.jobs[&1].tasks[0].status, TaskStatus::Failed);
+        check_invariants(&s);
     }
 
     #[test]
@@ -519,6 +1075,14 @@ mod tests {
         let (id, _) = s.submit(big).unwrap();
         assert!(s.schedule().is_empty());
         assert_eq!(s.unschedulable_jobs(), vec![id]);
+
+        // A per-task reservation larger than any machine is unschedulable too.
+        let mut fat = job(1);
+        fat.mem_mb = 100_000;
+        let (fat_id, _) = s.submit(fat).unwrap();
+        assert!(s.schedule().is_empty());
+        assert_eq!(s.unschedulable_jobs(), vec![id, fat_id]);
+        check_invariants(&s);
     }
 
     #[test]
@@ -529,6 +1093,134 @@ mod tests {
         j.cpus = 4;
         s.submit(j).unwrap();
         assert_eq!(s.schedule().len(), 2);
+        assert_eq!(s.workers[&1].busy_slots, 8);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn memory_reservation_blocks_overcommit_and_frees_on_completion() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 8, 16_000, &[]));
+        let mut j = job(8);
+        j.mem_mb = 8_000;
+        s.submit(j).unwrap();
+        let a = s.schedule();
+        assert_eq!(a.len(), 2, "16 GB fits two 8 GB tasks, not eight");
+        assert_eq!(s.workers[&1].reserved_mem_mb, 16_000);
+        assert_eq!(s.workers[&1].busy_slots, 2);
+        assert!(s.schedule().is_empty());
+        accept(&mut s, &a[0], true);
+        assert_eq!(s.workers[&1].reserved_mem_mb, 8_000);
+        let b = s.schedule();
+        assert_eq!(b.len(), 1);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn memory_reservation_freed_on_worker_removal() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 4, 4_000, &[]));
+        s.add_worker(2, node("b", 4, 4_000, &[]));
+        let mut j = job(4);
+        j.mem_mb = 3_000;
+        s.submit(j).unwrap();
+        let a = s.schedule();
+        assert_eq!(a.len(), 2, "one 3 GB task per 4 GB machine");
+        assert_eq!(s.remove_worker(1), 1);
+        check_invariants(&s);
+        s.add_worker(3, node("c", 4, 4_000, &[]));
+        let b = s.schedule();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].worker, 3);
+        assert_eq!(s.workers[&3].reserved_mem_mb, 3_000);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn unknown_memory_worker_only_takes_tasks_without_reservation() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("mystery", 4, 0, &[]));
+        let mut j = job(2);
+        j.mem_mb = 1;
+        let (needs_mem, _) = s.submit(j).unwrap();
+        assert!(s.schedule().is_empty());
+        assert_eq!(s.unschedulable_jobs(), vec![needs_mem]);
+        s.submit(job(2)).unwrap();
+        assert_eq!(s.schedule().len(), 2);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn head_that_fits_nowhere_skips_to_next_job() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 4, 8_000, &[]));
+        let mut big = job(2);
+        big.mem_mb = 6_000;
+        let (big_id, _) = s.submit(big).unwrap();
+        let mut small = job(3);
+        small.mem_mb = 1_000;
+        let (small_id, _) = s.submit(small).unwrap();
+        let a = s.schedule();
+        // Big job's second task doesn't fit (2 GB left), so the younger
+        // small job takes the rest: the documented priority inversion.
+        let per_job = |id| a.iter().filter(|x| x.task.job == id).count();
+        assert_eq!((per_job(big_id), per_job(small_id)), (1, 2));
+        assert_eq!(s.workers[&1].reserved_mem_mb, 8_000);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn lease_mismatch_is_rejected_even_from_the_same_worker() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 1, 1_000, &[]));
+        let mut j = job(1);
+        j.max_attempts = 3;
+        j.mem_mb = 500;
+        s.submit(j).unwrap();
+        let first = s.schedule().remove(0);
+        accept(&mut s, &first, false);
+        let second = s.schedule().remove(0);
+        assert_eq!(
+            (second.worker, second.task.slot),
+            (1, 0),
+            "same worker, same task"
+        );
+        assert!(second.task.lease > first.task.lease);
+
+        // A duplicate of the first run's result (same worker, old lease)...
+        assert_eq!(s.complete(1, result(&first, true)), Completion::Stale);
+        // ...or a lease that was never issued must change nothing.
+        let mut forged = result(&second, true);
+        forged.lease += 1_000;
+        assert_eq!(s.complete(1, forged), Completion::Stale);
+        let t = &s.jobs[&1].tasks[0];
+        assert_eq!((t.status, t.attempts), (TaskStatus::Running, 1));
+        assert_eq!(s.workers[&1].busy_slots, 1, "resources still held");
+        assert_eq!(s.workers[&1].reserved_mem_mb, 500);
+        // The right lease from the wrong worker is rejected too.
+        s.add_worker(2, node("b", 1, 1_000, &[]));
+        assert_eq!(s.complete(2, result(&second, true)), Completion::Stale);
+        check_invariants(&s);
+
+        accept(&mut s, &second, true);
+        assert_eq!(s.jobs[&1].tasks[0].status, TaskStatus::Succeeded);
+        // Replaying the accepted result is stale.
+        assert_eq!(s.complete(1, result(&second, true)), Completion::Stale);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn leases_are_unique_and_seedable() {
+        let mut s = Scheduler::with_seeds(10, 500);
+        assert_eq!((s.next_job_id(), s.next_lease()), (10, 500));
+        s.add_worker(1, node("a", 4, 0, &[]));
+        let (id, _) = s.submit(job(4)).unwrap();
+        assert_eq!(id, 10);
+        let leases: Vec<_> = s.schedule().iter().map(|a| a.task.lease).collect();
+        assert_eq!(leases, vec![500, 501, 502, 503]);
+        assert_eq!((s.next_job_id(), s.next_lease()), (11, 504));
+        let z = Scheduler::with_seeds(0, 0);
+        assert_eq!((z.next_job_id(), z.next_lease()), (1, 1));
     }
 
     #[test]
@@ -537,29 +1229,71 @@ mod tests {
         s.add_worker(1, node("a", 1, 0, &[]));
         s.submit(job(5)).unwrap();
         let a = s.schedule();
-        assert!(s.cancel(1));
+        let aborts = s.cancel(1).unwrap();
+        assert_eq!(
+            aborts,
+            vec![(
+                1,
+                Abort {
+                    job: 1,
+                    slot: a[0].task.slot,
+                    lease: a[0].task.lease
+                }
+            )]
+        );
         assert!(s.schedule().is_empty());
-        s.complete(1, result(&a[0], true));
         let v = s.jobs[&1].view();
-        assert_eq!((v.succeeded, v.failed, v.finished), (1, 4, true));
+        assert_eq!(
+            (v.cancelled, v.pending, v.running, v.finished),
+            (5, 0, 0, true)
+        );
+        check_invariants(&s);
+        // The aborted run still reports in; resources are freed, status stays.
+        assert_eq!(s.complete(1, result(&a[0], true)), Completion::Released);
+        let v = s.jobs[&1].view();
+        assert_eq!((v.succeeded, v.cancelled, v.finished), (0, 5, true));
+        assert_eq!(s.workers[&1].busy_slots, 0);
+        assert!(s.jobs[&1].tasks[0].last.is_some());
+        assert!(s.cancel(99).is_none());
+        check_invariants(&s);
     }
 
     #[test]
-    fn cancel_stops_retries_and_requeues_of_running_tasks() {
+    fn cancel_returns_aborts_and_never_requeues() {
         let mut s = Scheduler::new();
-        s.add_worker(1, node("a", 2, 0, &[]));
-        s.submit(job(2)).unwrap();
+        s.add_worker(1, node("a", 2, 4_000, &[]));
+        let mut j = job(2);
+        j.mem_mb = 1_000;
+        s.submit(j).unwrap();
         let a = s.schedule();
         assert_eq!(a.len(), 2);
-        s.cancel(1);
+        let aborts = s.cancel(1).unwrap();
+        assert_eq!(aborts.len(), 2);
+        for (x, (w, ab)) in a.iter().zip(&aborts) {
+            assert_eq!(
+                (*w, ab.slot, ab.lease),
+                (x.worker, x.task.slot, x.task.lease)
+            );
+            assert!(matches!(Msg::from(*ab), Msg::Abort { .. }));
+        }
+        // Resources stay reserved until the processes actually stop.
+        assert_eq!(s.workers[&1].busy_slots, 2);
+        assert_eq!(s.workers[&1].reserved_mem_mb, 2_000);
+        // Cancelling again re-reports what is still outstanding.
+        assert_eq!(s.cancel(1).unwrap(), aborts);
+
         // A failure after cancel must not be retried...
-        assert!(s.complete(1, result(&a[0], false)));
+        assert_eq!(s.complete(1, result(&a[0], false)), Completion::Released);
+        assert_eq!(s.workers[&1].reserved_mem_mb, 1_000);
+        assert_eq!(s.cancel(1).unwrap(), aborts[1..].to_vec());
         // ...and losing the worker must not requeue the other task.
-        s.remove_worker(1);
-        s.add_worker(2, node("b", 2, 0, &[]));
+        assert_eq!(s.remove_worker(1), 0);
+        s.add_worker(2, node("b", 2, 4_000, &[]));
         assert!(s.schedule().is_empty());
         let v = s.jobs[&1].view();
-        assert_eq!((v.failed, v.finished), (2, true));
+        assert_eq!((v.cancelled, v.failed, v.finished), (2, 0, true));
+        assert!(s.cancel(1).unwrap().is_empty());
+        check_invariants(&s);
     }
 
     #[test]
@@ -600,5 +1334,408 @@ mod tests {
         j.end = 3;
         j.command = "  ".into();
         assert!(s.submit(j).is_err());
+    }
+
+    /// Runs 1,000 complete+schedule rounds on one 4-slot worker with
+    /// `queued` tasks waiting, returning the queue elements touched and the
+    /// wall time of those rounds.
+    fn completion_rounds(queued: i64) -> (u64, Duration) {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 4, 0, &[]));
+        s.submit(job(queued + 4)).unwrap();
+        let mut running = s.schedule();
+        assert_eq!(running.len(), 4);
+        let before = s.queue_touches();
+        let start = Instant::now();
+        for _ in 0..1_000 {
+            let a = running.remove(0);
+            accept(&mut s, &a, true);
+            let next = s.schedule();
+            assert_eq!(next.len(), 1);
+            running.extend(next);
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(s.jobs[&1].pending_len() as i64, queued - 1_000);
+        (s.queue_touches() - before, elapsed)
+    }
+
+    /// Regression: `schedule()` used to pop and re-push the whole global
+    /// queue on every call (~15 ms per completion with 1,000,000 pending).
+    #[test]
+    fn scheduling_cost_does_not_grow_with_queue_length() {
+        let (small, _) = completion_rounds(2_000);
+        let (big, elapsed) = completion_rounds(MAX_TASKS_PER_JOB as i64 - 4);
+        eprintln!("1,000 completions, ~1M pending: {big} queue touches, {elapsed:?}");
+        assert_eq!(small, 1_000, "one queue element per assignment");
+        assert_eq!(big, small, "cost must not depend on queue length");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "1,000 completions with ~1M pending took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn schedule_without_free_slots_touches_no_queue() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 2, 0, &[]));
+        for _ in 0..50 {
+            s.submit(job(1_000)).unwrap();
+        }
+        assert_eq!(s.schedule().len(), 2);
+        let before = s.queue_touches();
+        for _ in 0..100 {
+            assert!(s.schedule().is_empty());
+        }
+        assert_eq!(s.queue_touches(), before);
+    }
+
+    #[test]
+    fn gc_removes_oldest_beyond_count_and_by_age() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 1, 0, &[]));
+        let ids: Vec<JobId> = (0..4).map(|_| s.submit(job(1)).unwrap().0).collect();
+        for _ in 0..4 {
+            let a = s.schedule().remove(0);
+            accept(&mut s, &a, true);
+        }
+        let (running, _) = s.submit(job(1)).unwrap();
+        s.schedule();
+        let hour = Duration::from_secs(3600);
+        // Unfinished jobs are never collected; finished ones beyond the
+        // limit go oldest first.
+        assert_eq!(s.gc(2, hour), vec![ids[0], ids[1]]);
+        assert!(s.gc(2, hour).is_empty());
+        // Age: job ids[2] finished two hours ago.
+        let two_hours_ago = now_unix_ms() - 2 * 3_600_000;
+        assert!(s.set_finished_unix_ms(ids[2], two_hours_ago));
+        assert!(!s.set_finished_unix_ms(running, two_hours_ago));
+        assert_eq!(s.gc(10, hour), vec![ids[2]]);
+        assert_eq!(s.gc(0, hour), vec![ids[3]]);
+        assert!(s.job(running).is_some());
+
+        // A cancelled job whose task still holds a worker is kept until the
+        // worker lets go of it.
+        s.cancel(running).unwrap();
+        assert!(s.job(running).unwrap().is_finished());
+        assert!(s.gc(0, Duration::ZERO).is_empty());
+        s.remove_worker(1);
+        assert_eq!(s.gc(0, hour), vec![running]);
+        assert_eq!(s.jobs().count(), 0);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn restore_rebuilds_state_and_bumps_counters() {
+        let mut s = Scheduler::new();
+        let r = |slot: usize, lease: Lease, success: bool| TaskResult {
+            job: 7,
+            slot,
+            index: slot as i64 + 1,
+            attempt: 1,
+            lease,
+            worker: "w".into(),
+            success,
+            exit_code: Some(0),
+            duration_ms: 1,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            error: None,
+        };
+        let tasks = vec![
+            RestoredTask {
+                slot: 0,
+                status: TaskStatus::Succeeded,
+                attempts: 0,
+                losses: 0,
+                last: Some(r(0, 41, true)),
+            },
+            RestoredTask {
+                slot: 1,
+                status: TaskStatus::Failed,
+                attempts: 2,
+                losses: 0,
+                last: Some(r(1, 40, false)),
+            },
+            RestoredTask {
+                slot: 2,
+                status: TaskStatus::Running,
+                attempts: 1,
+                losses: 1,
+                last: Some(r(2, 39, false)),
+            },
+            RestoredTask {
+                slot: 3,
+                status: TaskStatus::Pending,
+                attempts: 1,
+                losses: 0,
+                last: None,
+            },
+        ];
+        let created = now_unix_ms() - 5_000;
+        s.restore_job(7, job(6), created, false, tasks.clone())
+            .unwrap();
+        let j = s.job(7).unwrap();
+        assert_eq!(j.created_unix_ms, created);
+        assert!(j.view().elapsed_ms >= 4_000);
+        let v = j.view();
+        assert_eq!((v.succeeded, v.failed, v.pending, v.running), (1, 1, 4, 0));
+        assert_eq!(j.tasks[2].status, TaskStatus::Pending, "running -> pending");
+        assert_eq!((j.tasks[2].attempts, j.tasks[2].losses), (1, 1));
+        assert_eq!((s.next_job_id(), s.next_lease()), (8, 42));
+        // Snapshot round-trips (with Running already turned into Pending).
+        let snap = j.snapshot_tasks();
+        assert_eq!(snap.len(), 4);
+        assert_eq!(snap[2].status, TaskStatus::Pending);
+        check_invariants(&s);
+
+        s.add_worker(1, node("a", 8, 0, &[]));
+        let a = s.schedule();
+        assert_eq!(
+            a.iter().map(|x| x.task.slot).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
+        assert!(a.iter().all(|x| x.task.lease >= 42));
+        assert_eq!(a[0].task.attempt, 3);
+        let (next, _) = s.submit(job(1)).unwrap();
+        assert_eq!(next, 8);
+        check_invariants(&s);
+
+        // Cancelled job: nothing becomes runnable; finished immediately.
+        s.restore_job(3, job(3), created, true, tasks[2..3].to_vec())
+            .unwrap();
+        let j = s.job(3).unwrap();
+        assert!(j.cancelled && j.is_finished());
+        assert_eq!(j.view().cancelled, 3);
+        assert!(s.set_finished_unix_ms(3, created + 1));
+        assert_eq!(s.job(3).unwrap().finished_unix_ms, Some(created + 1));
+        assert_eq!(s.next_job_id(), 9, "older ids don't move the counter back");
+        check_invariants(&s);
+
+        // Errors.
+        assert!(s.restore_job(7, job(6), created, false, vec![]).is_err());
+        let bad = RestoredTask {
+            slot: 9,
+            ..tasks[0].clone()
+        };
+        assert!(s
+            .restore_job(20, job(3), created, false, vec![bad])
+            .is_err());
+        let dup = vec![tasks[0].clone(), tasks[0].clone()];
+        assert!(s.restore_job(21, job(3), created, false, dup).is_err());
+        assert!(s.job(20).is_none() && s.job(21).is_none());
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone, Copy)]
+        enum LeaseMode {
+            Right,
+            Stale,
+            Forged,
+            OtherWorker,
+        }
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            AddWorker {
+                slots: u32,
+                mem: u64,
+                gpu: bool,
+            },
+            RemoveWorker(usize),
+            Submit {
+                n: i64,
+                cpus: u32,
+                mem: u64,
+                gpu: bool,
+                attempts: u32,
+            },
+            Schedule,
+            Complete {
+                pick: usize,
+                success: bool,
+                mode: LeaseMode,
+            },
+            Cancel(usize),
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            let mem = prop_oneof![Just(0u64), Just(1_000), Just(4_000)];
+            let task_mem = prop_oneof![Just(0u64), Just(500), Just(2_000)];
+            let mode = prop_oneof![
+                5 => Just(LeaseMode::Right),
+                1 => Just(LeaseMode::Stale),
+                1 => Just(LeaseMode::Forged),
+                1 => Just(LeaseMode::OtherWorker),
+            ];
+            prop_oneof![
+                2 => (1u32..=4, mem, any::<bool>())
+                    .prop_map(|(slots, mem, gpu)| Op::AddWorker { slots, mem, gpu }),
+                1 => any::<usize>().prop_map(Op::RemoveWorker),
+                2 => (1i64..=6, 1u32..=3, task_mem, any::<bool>(), 1u32..=3).prop_map(
+                    |(n, cpus, mem, gpu, attempts)| Op::Submit { n, cpus, mem, gpu, attempts }
+                ),
+                4 => Just(Op::Schedule),
+                6 => (any::<usize>(), any::<bool>(), mode)
+                    .prop_map(|(pick, success, mode)| Op::Complete { pick, success, mode }),
+                1 => any::<usize>().prop_map(Op::Cancel),
+            ]
+        }
+
+        struct Harness {
+            s: Scheduler,
+            next_worker: WorkerId,
+            live: Vec<WorkerId>,
+            jobs: Vec<JobId>,
+            issued: Vec<Assignment>,
+            leases: HashSet<Lease>,
+        }
+
+        impl Harness {
+            fn schedule(&mut self) -> Vec<Assignment> {
+                let out = self.s.schedule();
+                for a in &out {
+                    assert!(self.leases.insert(a.task.lease), "lease reused");
+                    assert!(self.s.workers.contains_key(&a.worker));
+                }
+                self.issued.extend(out.iter().cloned());
+                out
+            }
+
+            fn apply(&mut self, op: Op) {
+                match op {
+                    Op::AddWorker { slots, mem, gpu } => {
+                        let id = self.next_worker;
+                        self.next_worker += 1;
+                        let tags: &[&str] = if gpu { &["gpu"] } else { &[] };
+                        self.s.add_worker(id, node("w", slots, mem, tags));
+                        self.live.push(id);
+                    }
+                    Op::RemoveWorker(i) => {
+                        if !self.live.is_empty() {
+                            let id = self.live.remove(i % self.live.len());
+                            self.s.remove_worker(id);
+                        }
+                    }
+                    Op::Submit {
+                        n,
+                        cpus,
+                        mem,
+                        gpu,
+                        attempts,
+                    } => {
+                        let mut j = job(n);
+                        j.cpus = cpus;
+                        j.mem_mb = mem;
+                        j.max_attempts = attempts;
+                        if gpu {
+                            j.require_tags = vec!["gpu".into()];
+                        }
+                        self.jobs.push(self.s.submit(j).unwrap().0);
+                    }
+                    Op::Schedule => {
+                        self.schedule();
+                    }
+                    Op::Complete {
+                        pick,
+                        success,
+                        mode,
+                    } => {
+                        if self.issued.is_empty() {
+                            return;
+                        }
+                        let a = self.issued[pick % self.issued.len()].clone();
+                        let mut r = result(&a, success);
+                        let mut from = a.worker;
+                        match mode {
+                            LeaseMode::Right => {}
+                            LeaseMode::Stale => r.lease -= 1,
+                            LeaseMode::Forged => r.lease += 1_000_000,
+                            LeaseMode::OtherWorker => from = a.worker + 1_000,
+                        }
+                        let t = &self.s.jobs[&a.task.job].tasks[a.task.slot];
+                        let holds = t.worker == Some(a.worker) && t.lease == a.task.lease;
+                        let expected = match (mode, holds, t.status) {
+                            (LeaseMode::Right, true, TaskStatus::Running) => Completion::Accepted,
+                            (LeaseMode::Right, true, TaskStatus::Cancelled) => Completion::Released,
+                            _ => Completion::Stale,
+                        };
+                        let busy_before = self.s.workers.get(&a.worker).map(|w| w.busy_slots);
+                        assert_eq!(self.s.complete(from, r), expected);
+                        if expected == Completion::Stale {
+                            let busy_after = self.s.workers.get(&a.worker).map(|w| w.busy_slots);
+                            assert_eq!(busy_before, busy_after, "stale result freed resources");
+                        }
+                    }
+                    Op::Cancel(i) => {
+                        if self.jobs.is_empty() {
+                            return;
+                        }
+                        let id = self.jobs[i % self.jobs.len()];
+                        let aborts = self.s.cancel(id).unwrap();
+                        for (w, ab) in aborts {
+                            let t = &self.s.jobs[&id].tasks[ab.slot];
+                            assert_eq!(t.status, TaskStatus::Cancelled);
+                            assert_eq!((t.worker, t.lease), (Some(w), ab.lease));
+                        }
+                        assert_eq!(self.s.jobs[&id].pending_len(), 0);
+                    }
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(400))]
+
+            #[test]
+            fn invariants_hold_and_everything_drains(ops in proptest::collection::vec(op(), 1..150)) {
+                let mut h = Harness {
+                    s: Scheduler::new(),
+                    next_worker: 1,
+                    live: Vec::new(),
+                    jobs: Vec::new(),
+                    issued: Vec::new(),
+                    leases: HashSet::new(),
+                };
+                for op in ops {
+                    h.apply(op);
+                    check_invariants(&h.s);
+                }
+
+                // Events stop. Every outstanding run reports success, and a
+                // worker able to run any task joins (none leave any more).
+                let issued = std::mem::take(&mut h.issued);
+                for a in &issued {
+                    h.s.complete(a.worker, result(a, true));
+                    check_invariants(&h.s);
+                }
+                h.apply(Op::AddWorker { slots: 4, mem: 4_000, gpu: true });
+                let mut rounds = 0;
+                loop {
+                    let batch = h.schedule();
+                    check_invariants(&h.s);
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for a in &batch {
+                        accept(&mut h.s, a, true);
+                    }
+                    check_invariants(&h.s);
+                    rounds += 1;
+                    prop_assert!(rounds < 10_000, "did not drain");
+                }
+                for j in h.s.jobs.values() {
+                    prop_assert!(j.is_finished(), "job {} not finished: {:?}", j.id, j.view());
+                    prop_assert!(!j.holds_resources());
+                }
+                for w in h.s.workers.values() {
+                    prop_assert_eq!(w.busy_slots, 0);
+                    prop_assert_eq!(w.reserved_mem_mb, 0);
+                }
+                prop_assert!(h.s.ready.is_empty());
+            }
+        }
     }
 }
