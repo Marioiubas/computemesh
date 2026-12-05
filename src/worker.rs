@@ -138,7 +138,7 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
         }
     }));
 
-    // Dropping the JoinSet aborts the task futures, and the process-group
+    // Dropping the JoinSet aborts the task futures, and the process-tree
     // guard then kills the child processes, so a lost connection never leaves
     // orphans running work the coordinator has already handed to someone else.
     let mut running: JoinSet<TaskResult> = JoinSet::new();
@@ -261,11 +261,24 @@ pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
         cmd.current_dir(dir);
     }
 
-    // Each task gets its own process group so a timeout or lost connection
-    // kills everything the command started (e.g. `sh -c "blender ..."`), not
-    // just the shell.
+    // Each task gets its own process group (Unix) or Job Object (Windows) so
+    // a timeout, abort or lost connection kills everything the command
+    // started (e.g. `sh -c "blender ..."`), not just the shell.
     #[cfg(unix)]
     cmd.process_group(0);
+    // Windows: start suspended so the shell cannot create a process before
+    // it is in the job; `TreeGuard::confine` assigns it, then resumes it.
+    #[cfg(windows)]
+    let job = match crate::winjob::Job::new() {
+        Ok(j) => j,
+        Err(e) => {
+            result.error = Some(format!("failed to start: cannot create job object: {e}"));
+            result.duration_ms = start.elapsed().as_millis() as u64;
+            return result;
+        }
+    };
+    #[cfg(windows)]
+    cmd.creation_flags(crate::winjob::CREATE_SUSPENDED);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -275,7 +288,23 @@ pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
             return result;
         }
     };
-    let mut group = GroupGuard(child.id());
+    #[cfg(not(windows))]
+    let mut group = TreeGuard::new(child.id());
+    #[cfg(windows)]
+    let mut group = match TreeGuard::confine(&child, job) {
+        Ok(g) => g,
+        Err(e) => {
+            // Never run a task unconfined: its descendants could not be
+            // killed. If assignment worked, dropping the guard already
+            // killed it; otherwise kill the (still suspended) shell here.
+            let _ = child.kill().await;
+            result.error = Some(format!(
+                "failed to start: cannot confine task to a job object: {e}"
+            ));
+            result.duration_ms = start.elapsed().as_millis() as u64;
+            return result;
+        }
+    };
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
 
@@ -319,20 +348,71 @@ pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
     result
 }
 
-/// Kills a task's whole process group when dropped, unless disarmed after the
-/// task exited normally.
-struct GroupGuard(Option<u32>);
+/// Kills a task's whole process tree when dropped (timeout, abort, lost
+/// connection), unless disarmed after the task exited normally.
+///
+/// Unix: the task's process group, killed with `killpg(SIGKILL)`.
+/// Windows: the task's Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`),
+/// killed by closing its handle; the kernel also closes it if the worker
+/// process dies.
+///
+/// After a normal exit the guard is disarmed on both platforms, so
+/// background processes a task deliberately leaves running survive it.
+/// Killing them would change the documented 1.0 failure semantics, and on
+/// Unix the group leader has already been reaped, so a late `killpg` could
+/// in principle hit a reused process group id.
+struct TreeGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<crate::winjob::Job>,
+}
 
-impl GroupGuard {
+impl TreeGuard {
+    #[cfg(not(windows))]
+    fn new(pid: Option<u32>) -> Self {
+        #[cfg(not(unix))]
+        let _ = pid;
+        Self {
+            #[cfg(unix)]
+            pgid: pid,
+        }
+    }
+
+    /// Puts a child spawned with `CREATE_SUSPENDED` in `job`, then lets it
+    /// run. On error the child is still suspended or already killed (the
+    /// guard is dropped, closing the job), never running unconfined.
+    #[cfg(windows)]
+    fn confine(child: &tokio::process::Child, job: crate::winjob::Job) -> std::io::Result<Self> {
+        let not_running = || std::io::Error::other("process exited before it was resumed");
+        let handle = child.raw_handle().ok_or_else(not_running)?;
+        let pid = child.id().ok_or_else(not_running)?;
+        job.assign(handle)?;
+        // From here on, dropping the guard (also on the error path below)
+        // kills the child through the job.
+        let guard = Self { job: Some(job) };
+        crate::winjob::resume_process(pid)?;
+        Ok(guard)
+    }
+
     fn disarm(&mut self) {
-        self.0 = None;
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.release();
+        }
     }
 }
 
-impl Drop for GroupGuard {
+impl Drop for TreeGuard {
     fn drop(&mut self) {
+        // Windows: dropping the `job` field closes the handle, which kills
+        // the tree. Nothing else to do here.
         #[cfg(unix)]
-        if let Some(pid) = self.0.take() {
+        if let Some(pid) = self.pgid.take() {
             // SAFETY: killpg only sends a signal; a stale pgid is harmless
             // (ESRCH) and the guard is disarmed once the task exits normally.
             unsafe {
@@ -450,6 +530,36 @@ mod tests {
         assert!(r.success);
         assert!(r.stdout_tail.len() <= OUTPUT_TAIL);
         assert!(r.stdout_tail.trim_end().ends_with("END"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_captures_output_env_and_exit_code() {
+        // Runs suspended, is assigned to a job and resumed: the whole
+        // `confine` path, plus the `release` path on normal exit.
+        let r = run_task(
+            task(
+                "echo %GREETING% %CMESH_TASK_INDEX%& echo oops 1>&2& exit /b 3",
+                None,
+            ),
+            "w".into(),
+        )
+        .await;
+        assert_eq!(r.error, None);
+        assert!(!r.success);
+        assert_eq!(r.exit_code, Some(3));
+        assert_eq!(r.stdout_tail.trim(), "hi 7");
+        assert_eq!(r.stderr_tail.trim(), "oops");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_timeout_kills_task() {
+        let t0 = Instant::now();
+        let r = run_task(task("ping -n 30 127.0.0.1 >nul", Some(1)), "w".into()).await;
+        assert!(!r.success);
+        assert!(r.error.unwrap().contains("timed out"));
+        assert!(t0.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

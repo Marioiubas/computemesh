@@ -6,6 +6,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html): within
 1.x the CLI, the wire protocol (see [docs/protocol.md](docs/protocol.md)) and
 the failure semantics only change in backward-compatible ways.
 
+## [1.0.1] - Unreleased
+
+### Fixed
+
+- **Windows process-tree cleanup.** Each task now runs in its own Job
+  Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so a timeout, cancel,
+  lost connection or worker crash kills every process the task started
+  (for example `blender.exe` under `cmd /C`), not just the shell. The shell
+  is created suspended and assigned to the job before it runs, so no
+  descendant can start outside the job. If the job cannot be set up the
+  attempt fails with `failed to start: …` instead of running unconfined.
+  As on Unix, a task that exits normally does not have its background
+  processes killed. See
+  [docs/failure-semantics.md](docs/failure-semantics.md#process-trees).
+
+### Changed
+
+- Windows CI runs the full test suite, including new end-to-end tests
+  (`tests/windows.rs`) for timeout, cancel and disconnect cleanup.
+- New Windows-only dependency: `windows-sys` 0.61 (already used by tokio).
+
 ## [1.0.0] - 2026-12-05
 
 The first stable release. Every change below addresses a finding of

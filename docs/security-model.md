@@ -150,8 +150,14 @@ ComputeMesh 1.0 deliberately does **not** provide:
 * **Per-worker identity.** Workers share one token; a worker cannot be
   revoked individually and is not authenticated by certificate.
 * **Post-quantum key exchange** (see above).
-* **Process-tree cleanup on Windows.** Only the `cmd` shell is killed on
-  timeout or cancel; Job Objects are on the [roadmap](../ROADMAP.md).
+* **Containment of a hostile task.** The worker kills a task's process
+  tree on timeout, cancel and disconnect (a process group on Unix, a Job
+  Object on Windows, see
+  [failure-semantics.md](failure-semantics.md#process-trees)). This is
+  cleanup, not a sandbox: on Unix a descendant can leave the group with
+  `setsid`, on either platform a task can ask another service (a scheduled
+  task, `systemd-run`, a launch agent) to start processes for it, and after
+  a normal exit background processes are left running by design.
 * **Protection from a malicious worker.** A worker can return false results
   for tasks it is assigned. If results matter, verify them, or don't let
   machines you don't trust join.
