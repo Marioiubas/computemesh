@@ -156,7 +156,10 @@ State lives in `<state-dir>/state.db` (SQLite, WAL mode).
   loses its own batch.
 * **Acknowledgements.** `Submit` and `CancelJob` are answered only after
   their batch commits. Task completions are not acknowledged to anyone; a
-  crash can lose the last few, and those tasks run again.
+  crash can lose the last few, and those tasks run again. The batch holding
+  a job's finish mark is sent acknowledged, and only when it commits does
+  the job report `durable` (1.0.1+); batches commit in queue order, so the
+  job's earlier results are on disk by then.
 * **Durability level.** Default `synchronous=NORMAL`: committed data
   survives a process crash or kill; the last transactions can be lost on
   power loss or kernel crash, but the database is never corrupted.
@@ -167,7 +170,8 @@ State lives in `<state-dir>/state.db` (SQLite, WAL mode).
 
 What is persisted: job specs, creation time, cancel and finish marks; task
 status, attempts, losses and the last result (exit code, duration, error,
-stdout/stderr tails); the restart epoch and the next job id.
+stdout/stderr tails); the restart epoch and the next job id; submission
+idempotency keys (schema v2, deleted with their job).
 
 What is **not** persisted: worker registrations and their counters,
 in-flight assignments (persisted as pending), individual leases, and

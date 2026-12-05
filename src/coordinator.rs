@@ -13,14 +13,14 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::persist::{self, Ack, FinishMarks, Persister};
 use crate::protocol::{
-    generate_token, read_msg, read_msg_max, send_msg, token_eq, Msg, NodeInfo, WorkerId,
-    WorkerView, MAX_HELLO_FRAME, PROTOCOL_VERSION,
+    features, generate_token, read_msg, read_msg_max, send_msg, token_eq, JobId, JobSpec, JobView,
+    Msg, NodeInfo, WorkerId, WorkerView, MAX_HELLO_FRAME, MAX_REQUEST_ID, PROTOCOL_VERSION,
 };
 use crate::scheduler::{Completion, Scheduler};
 use crate::storage::{Op, OpenOptions, Storage};
@@ -161,7 +161,26 @@ struct State {
     conns: HashMap<WorkerId, Conn>,
     finished: FinishMarks,
     /// Output bytes stored per job (since this coordinator started).
-    output_bytes: HashMap<crate::protocol::JobId, u64>,
+    output_bytes: HashMap<JobId, u64>,
+    /// Submission idempotency keys: committed ones (mirroring the
+    /// `submissions` table) and ones whose commit is in flight.
+    submissions: HashMap<String, Submission>,
+}
+
+enum Submission {
+    /// A submit with this key is being committed. Its sender is dropped when
+    /// that attempt ends (either way), which wakes everyone waiting here.
+    InFlight(watch::Receiver<()>),
+    /// Committed as this job.
+    Done { id: JobId, tasks: usize },
+}
+
+impl State {
+    /// Fills in the fields of a view that the scheduler doesn't know about.
+    fn annotate(&self, v: &mut JobView) {
+        v.durable = v.finished && self.finished.is_durable(v.id);
+        v.blocked_reasons = self.sched.job_blocked_reasons(v.id);
+    }
 }
 
 struct Shared {
@@ -181,6 +200,52 @@ impl Shared {
     /// the scheduler leaves it consistent at each step.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Queues `ops` for storage. Call with the state lock held, so ops reach the
+/// database in transition order. If they carry the finish mark of the jobs
+/// in `finished`, they are sent acknowledged and those jobs are reported as
+/// `durable` once the commit succeeds.
+fn persist_ops(shared: &Arc<Shared>, ops: Vec<Op>, finished: Vec<JobId>) {
+    if finished.is_empty() {
+        shared.persister.send(ops);
+        return;
+    }
+    let ack = shared.persister.send_acked(ops);
+    let shared = shared.clone();
+    tokio::spawn(async move { settle_durable(&shared, ack, &finished).await });
+}
+
+/// Waits for the commit of a batch holding the finish marks of `finished`
+/// and flags them durable if it succeeded. Returns the commit outcome.
+async fn settle_durable(shared: &Shared, ack: Ack, finished: &[JobId]) -> Result<(), String> {
+    let r = match ack.await {
+        Ok(r) => r,
+        Err(_) => Err("storage stopped".into()),
+    };
+    match &r {
+        Ok(()) => {
+            let mut st = shared.lock();
+            for &id in finished {
+                st.finished.mark_durable(id);
+            }
+        }
+        Err(e) if !finished.is_empty() => error!(
+            jobs = ?finished,
+            "finish of jobs not committed; they stay non-durable until the \
+             coordinator restarts with working storage: {e}"
+        ),
+        Err(_) => {}
+    }
+    r
+}
+
+/// Handshake reply, announcing this coordinator's optional features.
+fn welcome(id: u64) -> Msg {
+    Msg::Welcome {
+        id,
+        features: features::ALL.iter().map(|f| f.to_string()).collect(),
     }
 }
 
@@ -207,6 +272,13 @@ impl Coordinator {
         )?;
         let epoch = storage.bump_epoch()?;
         let (sched, finished) = persist::restore(&storage, epoch)?;
+        let mut submissions = HashMap::new();
+        for (rid, id) in storage.load_submissions()? {
+            if let Some(j) = sched.job(id) {
+                let tasks = j.tasks.len();
+                submissions.insert(rid, Submission::Done { id, tasks });
+            }
+        }
         let restored = sched.jobs().count();
         let unfinished = sched.jobs().filter(|j| !j.is_finished()).count();
         let persister = Persister::spawn(storage)?;
@@ -225,6 +297,7 @@ impl Coordinator {
                     conns: HashMap::new(),
                     finished,
                     output_bytes: HashMap::new(),
+                    submissions,
                 }),
                 persister,
                 handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
@@ -262,8 +335,27 @@ impl Coordinator {
         let mut tasks = JoinSet::new();
         tasks.spawn(housekeeping(self.shared.clone()));
         {
-            // Restored work can run as soon as workers reconnect.
             let mut st = self.shared.lock();
+            // A restored job can be finished without a finish mark on disk
+            // (e.g. a cancelled job whose running tasks were still being
+            // aborted at the crash). Write the mark now so it can become
+            // durable.
+            let mut ops = Vec::new();
+            let mut done = Vec::new();
+            {
+                let State {
+                    sched, finished, ..
+                } = &mut *st;
+                for j in sched.jobs() {
+                    if finished.check(j, &mut ops) {
+                        done.push(j.id);
+                    }
+                }
+            }
+            if !ops.is_empty() {
+                persist_ops(&self.shared, ops, done);
+            }
+            // Restored work can run as soon as workers reconnect.
             dispatch(&mut st);
         }
         loop {
@@ -326,11 +418,17 @@ async fn housekeeping(shared: Arc<Shared>) {
             if !removed.is_empty() {
                 info!(jobs = removed.len(), "expired finished jobs");
                 let mut ops = Vec::with_capacity(removed.len());
-                for id in removed {
+                for &id in &removed {
                     st.finished.forget(id);
                     st.output_bytes.remove(&id);
                     ops.push(Op::DeleteJob { id });
                 }
+                // Their idempotency keys go too (the table cascades).
+                let gone: std::collections::HashSet<JobId> = removed.into_iter().collect();
+                st.submissions.retain(|_, s| match s {
+                    Submission::Done { id, .. } => !gone.contains(id),
+                    Submission::InFlight(_) => true,
+                });
                 shared.persister.send(ops);
             }
         }
@@ -477,10 +575,10 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
     match role {
         Role::Worker(info) => serve_worker(shared, rd, wr, addr, info).await,
         Role::Admin => {
-            send_msg(&mut wr, &Msg::Welcome { id: 0 }).await?;
+            send_msg(&mut wr, &welcome(0)).await?;
             while let Some(req) = read_msg(&mut rd).await? {
-                if let Msg::Submit { job } = req {
-                    let resp = submit(&shared, job).await;
+                if let Msg::Submit { job, request_id } = req {
+                    let resp = submit(&shared, job, request_id).await;
                     send_msg(&mut wr, &resp).await?;
                     continue;
                 }
@@ -488,13 +586,10 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
                 let resp = match ack {
                     None => resp,
                     // Only acknowledge once the change is durable.
-                    Some(ack) => match ack.await {
-                        Ok(Ok(())) => resp,
-                        Ok(Err(e)) => Msg::Error {
+                    Some((ack, finished)) => match settle_durable(&shared, ack, &finished).await {
+                        Ok(()) => resp,
+                        Err(e) => Msg::Error {
                             message: format!("accepted but not persisted: {e}"),
-                        },
-                        Err(_) => Msg::Error {
-                            message: "accepted but not persisted: storage stopped".into(),
                         },
                     },
                 };
@@ -517,7 +612,7 @@ async fn serve_worker(
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let kill = Arc::new(Notify::new());
 
-    send_msg(&mut wr, &Msg::Welcome { id }).await?;
+    send_msg(&mut wr, &welcome(id)).await?;
     // The writer also pings the worker, so a worker on a half-open
     // connection notices it was dropped and stops running orphaned tasks.
     // A worker that stops reading trips the write deadline and is dropped.
@@ -604,6 +699,7 @@ async fn serve_worker(
                 debug!(worker = id, job, index, ok, ?outcome, "result");
                 if !matches!(outcome, Completion::Stale) {
                     let mut ops = Vec::new();
+                    let mut done = Vec::new();
                     let State {
                         sched, finished, ..
                     } = &mut *st;
@@ -619,9 +715,11 @@ async fn serve_worker(
                                 "job finished"
                             );
                         }
-                        finished.check(j, &mut ops);
+                        if finished.check(j, &mut ops) {
+                            done.push(job);
+                        }
                     }
-                    shared.persister.send(ops);
+                    persist_ops(&shared, ops, done);
                 }
                 dispatch(&mut st);
             }
@@ -640,6 +738,7 @@ async fn serve_worker(
         .unwrap_or_default();
     let requeued = st.sched.remove_worker(id);
     let mut ops = Vec::new();
+    let mut done = Vec::new();
     {
         let State {
             sched, finished, ..
@@ -647,11 +746,13 @@ async fn serve_worker(
         for (job, slot) in held {
             if let Some(j) = sched.job(job) {
                 ops.push(persist::task_op(j, slot));
-                finished.check(j, &mut ops);
+                if finished.check(j, &mut ops) {
+                    done.push(job);
+                }
             }
         }
     }
-    shared.persister.send(ops);
+    persist_ops(&shared, ops, done);
     info!(worker = id, requeued, "worker left");
     dispatch(&mut st);
     Ok(())
@@ -660,7 +761,49 @@ async fn serve_worker(
 /// Persists a submission and only then makes it runnable, so a client that is
 /// told "accepted" can rely on the job surviving a crash, and a client that is
 /// told "failed" can rely on nothing having run.
-async fn submit(shared: &Shared, spec: crate::protocol::JobSpec) -> Msg {
+///
+/// With a `request_id`, the submission is idempotent: the key is committed in
+/// the same transaction as the job, a repeat of a committed key returns that
+/// job, and a repeat that arrives while the first attempt is still being
+/// committed waits for its outcome (so two concurrent submits with one key
+/// create one job).
+async fn submit(shared: &Shared, spec: JobSpec, request_id: Option<String>) -> Msg {
+    let mut claim = None;
+    if let Some(rid) = request_id {
+        if rid.is_empty() || rid.len() > MAX_REQUEST_ID {
+            return Msg::Error {
+                message: format!("request id must be 1 to {MAX_REQUEST_ID} bytes long"),
+            };
+        }
+        loop {
+            let mut wait = {
+                let mut st = shared.lock();
+                match st.submissions.get(&rid) {
+                    Some(Submission::Done { id, tasks }) => {
+                        info!(job = id, request_id = %rid, "duplicate submit, returning existing job");
+                        return Msg::Submitted {
+                            id: *id,
+                            tasks: *tasks,
+                        };
+                    }
+                    Some(Submission::InFlight(rx)) => rx.clone(),
+                    None => {
+                        let (tx, rx) = watch::channel(());
+                        st.submissions.insert(rid.clone(), Submission::InFlight(rx));
+                        claim = Some(KeyClaim {
+                            shared,
+                            rid: rid.clone(),
+                            _wake: tx,
+                        });
+                        break;
+                    }
+                }
+            };
+            // Resolves when the other attempt ends (its sender is dropped);
+            // then look again.
+            let _ = wait.changed().await;
+        }
+    }
     let created = crate::scheduler::now_unix_ms();
     let (id, tasks, ack) = {
         let mut st = shared.lock();
@@ -668,7 +811,7 @@ async fn submit(shared: &Shared, spec: crate::protocol::JobSpec) -> Msg {
             Ok(x) => x,
             Err(message) => return Msg::Error { message },
         };
-        let ops = match Op::insert_job_spec(id, &spec, created) {
+        let mut ops = match Op::insert_job_spec(id, &spec, created) {
             Ok(op) => vec![
                 op,
                 Op::SetMeta {
@@ -682,6 +825,12 @@ async fn submit(shared: &Shared, spec: crate::protocol::JobSpec) -> Msg {
                 }
             }
         };
+        if let Some(c) = &claim {
+            ops.push(Op::InsertSubmission {
+                request_id: c.rid.clone(),
+                job_id: id,
+            });
+        }
         (id, tasks, shared.persister.send_acked(ops))
     };
     match ack.await {
@@ -705,12 +854,38 @@ async fn submit(shared: &Shared, spec: crate::protocol::JobSpec) -> Msg {
             message: format!("internal error creating job {id}: {e}"),
         };
     }
+    if let Some(c) = &claim {
+        st.submissions
+            .insert(c.rid.clone(), Submission::Done { id, tasks });
+    }
     info!(job = id, %name, tasks, "job submitted");
     dispatch(&mut st);
+    drop(st);
+    drop(claim);
     Msg::Submitted { id, tasks }
 }
 
-fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
+/// Exclusive right to commit a submission under one idempotency key. On drop
+/// it removes the key's `InFlight` entry if the attempt did not end in
+/// `Done` (so a retry can try again), and wakes every waiter.
+struct KeyClaim<'a> {
+    shared: &'a Shared,
+    rid: String,
+    _wake: watch::Sender<()>,
+}
+
+impl Drop for KeyClaim<'_> {
+    fn drop(&mut self) {
+        let mut st = self.shared.lock();
+        if let Some(Submission::InFlight(_)) = st.submissions.get(&self.rid) {
+            st.submissions.remove(&self.rid);
+        }
+    }
+}
+
+/// Answers one admin request. A returned ack must be awaited (with
+/// [`settle_durable`] for the jobs listed beside it) before replying.
+fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) {
     let mut st = shared.lock();
     match req {
         Msg::Submit { .. } => unreachable!("handled by submit()"),
@@ -758,6 +933,7 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
                 st.sched.unschedulable_jobs().into_iter().collect();
             for j in &mut jobs {
                 j.no_eligible_worker = stuck.contains(&j.id);
+                st.annotate(j);
             }
             let jobs_omitted = total - jobs.len();
             (
@@ -787,7 +963,8 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
                 0
             };
             let resp = match st.sched.task_views(id, failed_only, output, limit) {
-                Some((job, mut tasks, mut truncated)) => {
+                Some((mut job, mut tasks, mut truncated)) => {
+                    st.annotate(&mut job);
                     // Cap by bytes as well as rows: escaped output can grow
                     // several-fold in JSON.
                     let mut bytes = 0;
@@ -819,14 +996,17 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<Ack>) {
                     }
                 }
                 let mut ops = vec![Op::MarkCancelled { id }];
+                let mut done = Vec::new();
                 let State {
                     sched, finished, ..
                 } = &mut *st;
                 if let Some(j) = sched.job(id) {
-                    finished.check(j, &mut ops);
+                    if finished.check(j, &mut ops) {
+                        done.push(id);
+                    }
                 }
                 let ack = shared.persister.send_acked(ops);
-                (Msg::Ok, Some(ack))
+                (Msg::Ok, Some((ack, done)))
             }
             None => (
                 Msg::Error {

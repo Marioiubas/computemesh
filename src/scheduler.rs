@@ -33,8 +33,8 @@ use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
-    JobId, JobSpec, JobView, Lease, Msg, NodeInfo, TaskResult, TaskSpec, TaskStatus, TaskView,
-    WorkerId, MAX_TASKS_PER_JOB,
+    is_reserved_env, JobId, JobSpec, JobView, Lease, Msg, NodeInfo, TaskResult, TaskSpec,
+    TaskStatus, TaskView, WorkerId, MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
 };
 
 /// A task is abandoned after its worker vanishes this many times. Guards
@@ -183,6 +183,8 @@ impl Job {
             elapsed_ms: end.saturating_duration_since(self.created).as_millis() as u64,
             finished: self.is_finished(),
             no_eligible_worker: false,
+            durable: false,
+            blocked_reasons: Vec::new(),
         }
     }
 
@@ -275,10 +277,7 @@ impl Worker {
 
     /// Can this worker *ever* run tasks of `spec` (ignoring current load)?
     pub fn eligible(&self, spec: &JobSpec) -> bool {
-        self.info.slots >= spec.cpus.max(1)
-            && (spec.min_mem_mb == 0 || self.info.mem_mb >= spec.min_mem_mb)
-            && (spec.mem_mb == 0 || self.info.mem_mb >= spec.mem_mb)
-            && spec.require_tags.iter().all(|t| self.info.tags.contains(t))
+        node_eligible(&self.info, spec)
     }
 
     /// Can this worker run one more task of `spec` right now?
@@ -380,6 +379,93 @@ fn validate(spec: &JobSpec) -> Result<Vec<i64>, String> {
         return Err("command is empty".into());
     }
     Ok(spec.indices())
+}
+
+/// Checks that apply to *new* submissions only. Kept out of [`validate`] so a
+/// job a 1.0.0 coordinator accepted still restores from its database.
+fn validate_new(spec: &JobSpec) -> Result<Vec<i64>, String> {
+    if let Some((k, _)) = spec.env.iter().find(|(k, _)| is_reserved_env(k)) {
+        return Err(format!(
+            "environment variable {k:?} is reserved: names starting with \
+             {RESERVED_ENV_PREFIX} are set by ComputeMesh itself and cannot be \
+             passed with --env"
+        ));
+    }
+    validate(spec)
+}
+
+/// Can a machine advertising `n` *ever* run tasks of `spec` (ignoring load)?
+fn node_eligible(n: &NodeInfo, spec: &JobSpec) -> bool {
+    n.slots >= spec.cpus.max(1)
+        && (spec.min_mem_mb == 0 || n.mem_mb >= spec.min_mem_mb)
+        && (spec.mem_mb == 0 || n.mem_mb >= spec.mem_mb)
+        && spec.require_tags.iter().all(|t| n.tags.contains(t))
+}
+
+/// Why no worker in `workers` could ever run a task of `spec`, as readable
+/// reasons. Pure: depends only on its arguments. Empty if some worker is
+/// eligible (see [`Worker::eligible`]).
+///
+/// Each requirement is checked against the best any worker offers, so
+/// every unsatisfiable requirement gets its own reason. If each one is met
+/// by *some* worker but no single worker meets them all, one combined
+/// reason is returned.
+pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
+    if workers.is_empty() {
+        return vec!["no workers connected".into()];
+    }
+    if workers.iter().any(|n| node_eligible(n, spec)) {
+        return Vec::new();
+    }
+    let mut reasons = Vec::new();
+    for tag in &spec.require_tags {
+        if !workers.iter().any(|n| n.tags.contains(tag)) {
+            reasons.push(format!("requires tag {tag}: no connected worker has it"));
+        }
+    }
+    let max_slots = workers.iter().map(|n| n.slots).max().unwrap_or(0);
+    let cpus = spec.cpus.max(1);
+    if cpus > max_slots {
+        reasons.push(format!(
+            "needs {cpus} cpus per task: largest worker has {max_slots} slots"
+        ));
+    }
+    let max_mem = workers.iter().map(|n| n.mem_mb).max().unwrap_or(0);
+    if spec.mem_mb > max_mem {
+        reasons.push(format!(
+            "needs {} MiB per task: largest worker offers {max_mem}{}",
+            spec.mem_mb,
+            if max_mem == 0 {
+                " (no worker reports its memory)"
+            } else {
+                ""
+            }
+        ));
+    }
+    if spec.min_mem_mb > max_mem {
+        reasons.push(format!(
+            "needs a worker with at least {} MiB of memory: largest worker offers {max_mem}",
+            spec.min_mem_mb
+        ));
+    }
+    if reasons.is_empty() {
+        // Every requirement is met somewhere, just not all on one machine.
+        let mut want = vec![format!("{cpus} cpus")];
+        if spec.mem_mb > 0 {
+            want.push(format!("{} MiB per task", spec.mem_mb));
+        }
+        if spec.min_mem_mb > 0 {
+            want.push(format!("{} MiB total memory", spec.min_mem_mb));
+        }
+        for t in &spec.require_tags {
+            want.push(format!("tag {t}"));
+        }
+        reasons.push(format!(
+            "no single connected worker has all of: {}",
+            want.join(", ")
+        ));
+    }
+    reasons
 }
 
 impl Scheduler {
@@ -497,14 +583,14 @@ impl Scheduler {
     /// submission is durable. A reserved id that is never used is simply
     /// skipped.
     pub fn reserve_job(&mut self, spec: &JobSpec) -> Result<(JobId, usize), String> {
-        let n = validate(spec)?.len();
+        let n = validate_new(spec)?.len();
         let id = self.next_job;
         self.next_job += 1;
         Ok((id, n))
     }
 
     pub fn submit(&mut self, spec: JobSpec) -> Result<(JobId, usize), String> {
-        let indices = validate(&spec)?;
+        let indices = validate_new(&spec)?;
         let id = self.next_job;
         self.next_job += 1;
         let n = indices.len();
@@ -811,6 +897,20 @@ impl Scheduler {
             .collect()
     }
 
+    /// Why job `id` cannot make progress right now (see [`blocked_reasons`]).
+    /// Empty for finished or unknown jobs, for jobs some connected worker
+    /// can run, and for jobs with nothing queued.
+    pub fn job_blocked_reasons(&self, id: JobId) -> Vec<String> {
+        let Some(job) = self.jobs.get(&id) else {
+            return Vec::new();
+        };
+        if job.is_finished() || job.pending.is_empty() {
+            return Vec::new();
+        }
+        let infos: Vec<&NodeInfo> = self.workers.values().map(|w| &w.info).collect();
+        blocked_reasons(&job.spec, &infos)
+    }
+
     /// Job summary plus up to `limit` tasks. Output tails are stripped
     /// unless `output` is set. The bool is true when tasks were left out.
     pub fn task_views(
@@ -1069,6 +1169,136 @@ mod tests {
         }
         assert_eq!(s.jobs[&1].tasks[0].status, TaskStatus::Failed);
         check_invariants(&s);
+    }
+
+    #[test]
+    fn blocked_reason_no_workers() {
+        assert_eq!(blocked_reasons(&job(1), &[]), vec!["no workers connected"]);
+        // Through the scheduler: a queued job with zero workers is reported
+        // (`unschedulable_jobs` stays silent in that case, as in 1.0).
+        let mut s = Scheduler::new();
+        let (id, _) = s.submit(job(2)).unwrap();
+        assert!(s.unschedulable_jobs().is_empty());
+        assert_eq!(s.job_blocked_reasons(id), vec!["no workers connected"]);
+        s.add_worker(1, node("a", 1, 0, &[]));
+        assert!(s.job_blocked_reasons(id).is_empty());
+    }
+
+    #[test]
+    fn blocked_reason_missing_tag() {
+        let a = node("a", 4, 8000, &["blender"]);
+        let mut spec = job(1);
+        spec.require_tags = vec!["gpu".into(), "blender".into(), "cuda".into()];
+        assert_eq!(
+            blocked_reasons(&spec, &[&a]),
+            vec![
+                "requires tag gpu: no connected worker has it",
+                "requires tag cuda: no connected worker has it"
+            ]
+        );
+    }
+
+    #[test]
+    fn blocked_reason_mem_per_task() {
+        let a = node("a", 4, 8000, &[]);
+        let b = node("b", 4, 4000, &[]);
+        let mut spec = job(1);
+        spec.mem_mb = 12000;
+        assert_eq!(
+            blocked_reasons(&spec, &[&a, &b]),
+            vec!["needs 12000 MiB per task: largest worker offers 8000"]
+        );
+        let unknown = node("u", 4, 0, &[]);
+        spec.mem_mb = 1;
+        assert_eq!(
+            blocked_reasons(&spec, &[&unknown]),
+            vec!["needs 1 MiB per task: largest worker offers 0 (no worker reports its memory)"]
+        );
+    }
+
+    #[test]
+    fn blocked_reason_min_mem() {
+        let a = node("a", 4, 8000, &[]);
+        let mut spec = job(1);
+        spec.min_mem_mb = 64000;
+        assert_eq!(
+            blocked_reasons(&spec, &[&a]),
+            vec!["needs a worker with at least 64000 MiB of memory: largest worker offers 8000"]
+        );
+    }
+
+    #[test]
+    fn blocked_reason_cpus() {
+        let a = node("a", 4, 8000, &[]);
+        let b = node("b", 2, 8000, &[]);
+        let mut spec = job(1);
+        spec.cpus = 8;
+        assert_eq!(
+            blocked_reasons(&spec, &[&a, &b]),
+            vec!["needs 8 cpus per task: largest worker has 4 slots"]
+        );
+    }
+
+    #[test]
+    fn blocked_reasons_combined_and_none() {
+        let gpu_small = node("g", 2, 4000, &["gpu"]);
+        let big = node("b", 16, 64000, &[]);
+        let mut spec = job(1);
+        spec.cpus = 8;
+        spec.require_tags = vec!["gpu".into()];
+        // Each requirement is met by some machine, but not by the same one.
+        assert_eq!(
+            blocked_reasons(&spec, &[&gpu_small, &big]),
+            vec!["no single connected worker has all of: 8 cpus, tag gpu"]
+        );
+        // Several unsatisfiable requirements: one reason each.
+        spec.mem_mb = 100_000;
+        spec.require_tags = vec!["tpu".into()];
+        assert_eq!(blocked_reasons(&spec, &[&gpu_small]).len(), 3);
+        // Runnable somewhere: no reasons.
+        assert!(blocked_reasons(&job(1), &[&gpu_small]).is_empty());
+    }
+
+    #[test]
+    fn blocked_reasons_agree_with_eligibility() {
+        // Whatever the requirements, "no reasons" <=> some worker is eligible.
+        let workers = [
+            node("a", 2, 4000, &["gpu"]),
+            node("b", 8, 0, &[]),
+            node("c", 16, 32000, &["blender"]),
+        ];
+        for cpus in [1, 2, 8, 17] {
+            for mem in [0, 4000, 32001] {
+                for min_mem in [0, 32000, 40000] {
+                    for tags in [vec![], vec!["gpu"], vec!["gpu", "blender"]] {
+                        let mut spec = job(1);
+                        spec.cpus = cpus;
+                        spec.mem_mb = mem;
+                        spec.min_mem_mb = min_mem;
+                        spec.require_tags = tags.iter().map(|t| t.to_string()).collect();
+                        let refs: Vec<&NodeInfo> = workers.iter().collect();
+                        let any = workers.iter().any(|w| node_eligible(w, &spec));
+                        assert_eq!(blocked_reasons(&spec, &refs).is_empty(), any, "{spec:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_env_is_rejected_at_submit_but_restores() {
+        let mut s = Scheduler::new();
+        let mut spec = job(1);
+        spec.env = vec![("CMESH_ADMIN_TOKEN".into(), "x".into())];
+        let err = s.reserve_job(&spec).unwrap_err();
+        assert!(
+            err.contains("CMESH_ADMIN_TOKEN") && err.contains("reserved"),
+            "{err}"
+        );
+        assert!(s.submit(spec.clone()).is_err());
+        // A job that a 1.0.0 coordinator already accepted still restores
+        // (the worker drops the variable when it runs the task).
+        s.restore_job(7, spec, 0, false, Vec::new()).unwrap();
     }
 
     #[test]

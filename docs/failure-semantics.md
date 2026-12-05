@@ -9,9 +9,26 @@ Good: `render -f {i} -o out/frame_{i}.png` (rerun overwrites the same file),
 Bad: `echo result >> shared.log`, incrementing a counter, sending an email,
 `mv` of an input that a second run will no longer find.
 
-The recorded outcome of a task, on the other hand, is exactly-once: the
-coordinator accepts one result per task, from the run that currently owns
-it (see [Leases](#leases-and-fencing)).
+The recorded outcome of a task is **not** exactly-once either. What does
+hold:
+
+* **While a coordinator keeps running**, it records one outcome per
+  assignment: only the result of the run that holds the task's current
+  lease is applied, and a stale or duplicate result never overwrites it
+  (see [Leases](#leases-and-fencing)).
+* **Across a coordinator crash**, results are committed to disk in the
+  background, shortly after they are accepted. A result that was accepted
+  (and possibly already shown by `cmesh status` or `cmesh job`) but not yet
+  committed is lost in a crash: its task runs again after the restart and
+  the new run's result is recorded instead, which can differ.
+* **Once a job reports `durable`**, its finish and every result before it
+  are committed, and a coordinator crash no longer changes them. `cmesh
+  wait` and `cmesh submit --wait` wait for this (since 1.0.1), not just for
+  `finished`. "Committed" means it survives a crash or kill of the
+  coordinator *process*; surviving power loss also needs `cmesh coordinator
+  --durable-fsync` (see below).
+
+So treat an outcome you saw before `durable` as provisional.
 
 ## Timing parameters
 
@@ -102,8 +119,25 @@ deadline and dropped.
 The client sees an error or a closed connection, not `submitted job N`. The
 job may or may not have been committed: if the crash happened before the
 commit, it is gone; if it happened between commit and reply, it exists and
-will run after restart. Check with `cmesh status` before resubmitting, or
-accept that a resubmit can create a duplicate job.
+will run after restart.
+
+Since 1.0.1 a submit can carry an idempotency key (`cmesh submit
+--request-id <ID>`, up to 128 bytes). The key is committed in the same
+transaction as the job, so resubmitting with the same key is safe: if the
+first attempt was committed you get that job back (`submitted job N`, same
+N), otherwise a new job is created. Two concurrent submits with one key
+create one job. The spec of a repeat is not compared with the original.
+
+`cmesh submit` always sends a key: yours, or a random one per invocation.
+If the connection fails after the request was sent, it reconnects and
+retries **once** with the same key (it does not retry against a 1.0.0
+coordinator, which ignores keys). If the coordinator is still down after
+that, the command fails; rerun it with an explicit `--request-id` to be
+safe, or check `cmesh status` first.
+
+A key is remembered as long as the job it created is retained: when the job
+is deleted by retention (`--finished-ttl-hours`, `--max-finished-jobs`), the
+key is deleted with it and can create a new job again.
 
 ### The coordinator crashes after acknowledging a submit
 
@@ -118,7 +152,9 @@ loss). Workers lose their connection, **kill their running tasks**, and
 reconnect with backoff; the work is then redone. Results that completed
 before the crash are kept, except possibly the last few completions before
 the crash: completions are committed in the background, so a result that
-was accepted but not yet written makes its task run again.
+was accepted but not yet written makes its task run again, and the rerun's
+result replaces the one that was briefly visible. A job that was reported
+`durable` before the crash is restored exactly as reported.
 
 Cancellation is acknowledged only after it is committed, so a cancelled job
 stays cancelled after a restart.
@@ -143,13 +179,21 @@ The coordinator keeps running from memory. Each failed batch is logged.
   the commit succeeded. If the commit fails the client gets
   `error: job not saved, nothing was run: …` and no task of it ever runs.
   If the coordinator crashes after the commit but before the reply, the job
-  exists and will run, but the client saw an error; resubmitting creates a
-  second job (there is no idempotency key in 1.0).
+  exists and will run, but the client saw an error; resubmitting with the
+  same `--request-id` returns that job instead of creating a second one
+  (1.0.1+, see above).
 * A `cancel` takes effect immediately and is then committed; if that commit
   fails the client gets `error: accepted but not persisted: …` and the
   cancel does not survive a restart.
 * A failed task-state write is logged; that task's progress is lost if the
   coordinator restarts.
+* If a job's finish mark fails to commit, the job shows `finished` but
+  never `durable`, so `cmesh wait` keeps waiting (it prints that it is
+  waiting for the commit) instead of reporting an outcome a restart could
+  still change. After the storage is fixed and the coordinator restarted,
+  tasks whose results were not written rerun, and the finish mark is
+  written again (the coordinator does this at start for every restored job
+  that is finished but unmarked), so the job becomes durable.
 * One bad batch does not discard others: a failed group commit is retried
   batch by batch.
 
@@ -178,10 +222,13 @@ up the state directory if that matters to you (see
   abort and disconnect, but not after a task exits normally. A task that
   leaves a daemon running and holding its stdout open keeps the task
   "running" until the timeout.
-* **Unplaceable jobs wait silently.** A job whose `--require`, `--min-mem`,
-  `--mem` or `--cpus` no connected worker can satisfy stays pending until
-  such a worker joins. Neither `submit` nor `status` warns about it in 1.0;
-  if a job shows 0 running with idle slots, check its requirements.
+* **Unplaceable jobs wait.** A job whose `--require`, `--min-mem`, `--mem`
+  or `--cpus` no connected worker can satisfy stays pending until such a
+  worker joins; `submit` accepts it. `cmesh status`, `cmesh job` and the
+  `--wait` progress say why (1.0.1+), e.g. `waiting: no workers
+  connected`, `waiting: requires tag gpu: no connected worker has it`,
+  `waiting: needs 12000 MiB per task: largest worker offers 8000`.
+  Reasons describe *connected* workers only, and are computed when you ask.
 * **Finished jobs expire** after `--finished-ttl-hours` (168) or beyond
   `--max-finished-jobs` (1,000), whichever comes first. Read results before
   then.

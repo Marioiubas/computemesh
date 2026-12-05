@@ -15,6 +15,9 @@
 //!   attempts and losses, and the integrator recomputes its index from the
 //!   spec. The last result is stored as opaque JSON text.
 //! * `meta`: small key/value table (restart epoch, id counters, …).
+//! * `submissions` (schema v2, 1.0.1): idempotency key → job id. Deleted
+//!   with its job (`ON DELETE CASCADE`), so a key is remembered exactly as
+//!   long as the job it created is retained.
 //!
 //! # Durability
 //!
@@ -65,6 +68,13 @@ const MIGRATIONS: &[&str] = &[
          key   TEXT PRIMARY KEY,
          value TEXT NOT NULL
      );",
+    // v2 (1.0.1): idempotency keys of submissions. A key lives exactly as
+    // long as its job: deleting the job (retention GC) deletes the key.
+    "CREATE TABLE submissions (
+         request_id TEXT    PRIMARY KEY,
+         job_id     INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE
+     ) WITHOUT ROWID;
+     CREATE INDEX submissions_by_job ON submissions(job_id);",
 ];
 
 /// Schema version this build creates and understands.
@@ -157,6 +167,10 @@ pub enum Op {
     },
     /// Insert or replace a `meta` entry.
     SetMeta { key: String, value: String },
+    /// Record the idempotency key of a submission. Fails if the key is
+    /// already taken or the job does not exist; put it in the same batch as
+    /// the job's [`Op::InsertJob`] so both commit or neither does.
+    InsertSubmission { request_id: String, job_id: u64 },
 }
 
 /// A job row plus its (sparse) task rows, as returned by [`Storage::load_all`].
@@ -405,6 +419,19 @@ impl Storage {
         Ok(jobs)
     }
 
+    /// Every recorded submission idempotency key with its job id.
+    pub fn load_submissions(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT request_id, job_id FROM submissions ORDER BY job_id")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push((r.get(0)?, to_u64(r.get(1)?, "job id")?));
+        }
+        Ok(out)
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -568,6 +595,10 @@ fn apply_one(tx: &Transaction<'_>, op: &Op) -> Result<()> {
             ])?;
         }
         Op::SetMeta { key, value } => set_meta_tx(tx, key, value)?,
+        Op::InsertSubmission { request_id, job_id } => {
+            tx.prepare_cached("INSERT INTO submissions (request_id, job_id) VALUES (?1, ?2)")?
+                .execute(params![request_id, to_i64(*job_id, "job id")?])?;
+        }
     }
     Ok(())
 }
@@ -650,6 +681,55 @@ mod tests {
             assert_eq!(s.load_all().unwrap()[0].id, 7);
             assert_eq!(s.get_meta("k").unwrap().as_deref(), Some("v"));
         }
+    }
+
+    #[test]
+    fn a_1_0_0_database_migrates_to_v2() {
+        let (_d, path) = tmp();
+        {
+            // Exactly what ComputeMesh 1.0.0 creates: schema v1 only.
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute(
+                "INSERT INTO jobs (id, spec_json, created_ms) VALUES (3, '{}', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut s = Storage::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.load_all().unwrap()[0].id, 3, "1.0.0 jobs survive");
+        assert!(s.load_submissions().unwrap().is_empty());
+        s.apply(&[Op::InsertSubmission {
+            request_id: "r".into(),
+            job_id: 3,
+        }])
+        .unwrap();
+        assert_eq!(s.load_submissions().unwrap(), vec![("r".to_string(), 3)]);
+    }
+
+    #[test]
+    fn submissions_are_unique_and_expire_with_their_job() {
+        let (_d, path) = tmp();
+        let mut s = Storage::open(&path).unwrap();
+        let sub = |id: &str, job_id| Op::InsertSubmission {
+            request_id: id.into(),
+            job_id,
+        };
+        s.apply(&[Op::insert_job_spec(1, &"a", 0).unwrap(), sub("k1", 1)])
+            .unwrap();
+        // Same key again: the whole batch (including the job) is rolled back.
+        assert!(s
+            .apply(&[Op::insert_job_spec(2, &"b", 0).unwrap(), sub("k1", 2)])
+            .is_err());
+        assert_eq!(s.load_all().unwrap().len(), 1);
+        // A key cannot point at a job that does not exist.
+        assert!(s.apply(&[sub("k2", 99)]).is_err());
+        s.apply(&[Op::insert_job_spec(2, &"b", 0).unwrap(), sub("k2", 2)])
+            .unwrap();
+        s.delete_job(1).unwrap();
+        assert_eq!(s.load_submissions().unwrap(), vec![("k2".to_string(), 2)]);
     }
 
     #[test]

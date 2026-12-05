@@ -59,10 +59,34 @@ as an admin token (or the reverse), is rejected with `invalid token`.
 Practical advice:
 
 * Pass tokens through the environment variables rather than `-t`:
-  command-line arguments are visible to other local users in `ps`.
+  command-line arguments are visible to other local users in `ps`. Workers
+  do not pass `CMESH_*` variables on to tasks (see below).
 * Give the worker token to machines and the admin token only to people.
 * The coordinator prints both tokens on every start, so don't run it where
   its stdout is logged somewhere less protected than the state directory.
+
+## What tasks can see of the worker's environment
+
+A task inherits the environment of the `cmesh worker` process that runs it,
+**except every variable whose name starts with `CMESH_`** (ASCII case
+ignored), which the worker removes since 1.0.1. That covers
+`CMESH_WORKER_TOKEN`, `CMESH_ADMIN_TOKEN`, `CMESH_FINGERPRINT`,
+`CMESH_COORDINATOR` and anything added later. The only `CMESH_*` variables
+a task sees are the four ComputeMesh sets on purpose: `CMESH_JOB`,
+`CMESH_TASK_INDEX`, `CMESH_ATTEMPT` and `CMESH_CPUS`.
+
+Before 1.0.1 this was not the case: a worker started from a shell that had
+exported `CMESH_ADMIN_TOKEN` (as the quick start suggests for the CLI) handed
+the admin token, and with it command execution on every machine, to every
+task it ran, including third-party scripts. If you ran 1.0.0 workers that
+way, rotate the credentials (`cmesh coordinator --rotate-credentials`).
+
+A job cannot put the tokens back either: `--env` / `JobSpec.env` keys
+starting with `CMESH_` are rejected at submit (`environment variable … is
+reserved`), and a 1.0.1 worker drops such keys if an older coordinator sends
+them. Other secrets in the worker's environment (cloud credentials, SSH
+agent sockets, …) are still inherited: start workers with only the
+environment their tasks should have.
 
 ## Rotation and revocation
 

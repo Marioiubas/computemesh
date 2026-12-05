@@ -6,6 +6,66 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html): within
 1.x the CLI, the wire protocol (see [docs/protocol.md](docs/protocol.md)) and
 the failure semantics only change in backward-compatible ways.
 
+## [1.0.1] - Unreleased
+
+Fixes for the confirmed findings of the review of 1.0.0. Protocol version
+stays 2 and every protocol change is an optional field, so 1.0.0 and 1.0.1
+workers, CLIs and coordinators interoperate in any combination.
+
+### Security
+
+- **Worker credentials no longer leak into tasks.** `run_task` passed the
+  worker's whole environment to every task, so `CMESH_WORKER_TOKEN`,
+  `CMESH_ADMIN_TOKEN` (which the quick start tells users to export) and the
+  other `CMESH_*` variables reached every command. Workers now remove every
+  `CMESH_*` variable (ASCII case ignored) except `CMESH_JOB`,
+  `CMESH_TASK_INDEX`, `CMESH_ATTEMPT` and `CMESH_CPUS`, which they set
+  themselves. Job `env` entries starting with `CMESH_` are rejected at
+  submit, and dropped by the worker if an older coordinator sends them.
+  **If you ran 1.0.0 workers from a shell that exported the admin token,
+  rotate the credentials** (`cmesh coordinator --rotate-credentials`).
+
+### Fixed
+
+- **"Exactly-once recorded outcome" was false** across a coordinator crash:
+  an accepted but not yet committed result is replaced by a rerun's result.
+  docs/failure-semantics.md now states what does hold.
+- **Completion is now observably durable.** `JobView.durable` is true once a
+  job's finish mark is committed (jobs restored from disk as finished are
+  durable). `cmesh wait` and `cmesh submit --wait` wait for `finished &&
+  durable`; against a 1.0.0 coordinator they fall back to `finished`. At
+  start the coordinator writes the finish mark of any restored job that is
+  finished but unmarked.
+- **Stuck jobs explain themselves.** `cmesh status`, `cmesh job` and the
+  `--wait` progress print why a job cannot be placed (`no workers
+  connected`, `requires tag gpu: no connected worker has it`, `needs 12000
+  MiB per task: largest worker offers 8000`, `needs 8 cpus per task:
+  largest worker has 4 slots`, …). 1.0.0 said nothing when no worker was
+  connected and gave no reason otherwise.
+- **MSRV**: `rust-version` said 1.80, but the locked dependencies (rcgen
+  0.14.11, proptest 1.12, time 0.3.55) need **1.88**. Now 1.88, checked by a
+  new `msrv` CI job.
+
+### Added
+
+- **Idempotent submissions**: `cmesh submit --request-id <ID>` (≤ 128
+  bytes). A repeated key returns the already committed job instead of
+  creating a duplicate, also after a coordinator restart and for concurrent
+  submits. Keys are stored with the job and expire with it. Without
+  `--request-id` the CLI uses a random key per invocation and retries once
+  with it if the connection fails after sending.
+- Protocol (all optional, `#[serde(default)]`): `welcome.features`
+  (`durable_completion`, `idempotent_submit`, `blocked_reasons`),
+  `submit.request_id`, `JobView.durable`, `JobView.blocked_reasons`. No new
+  message types.
+- Database schema v2: `submissions(request_id, job_id)` table with
+  `ON DELETE CASCADE`. 1.0.0 databases migrate in place on first start; a
+  migrated database can no longer be opened by 1.0.0.
+- Release workflow (`.github/workflows/release.yml`): on a `v*` tag, builds
+  `cmesh` for x86_64 Linux, Apple silicon and Intel macOS and x86_64
+  Windows, and attaches the archives with SHA-256 checksums to a **draft**
+  GitHub Release. It never publishes.
+
 ## [1.0.0] - 2026-12-05
 
 The first stable release. Every change below addresses a finding of

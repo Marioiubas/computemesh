@@ -24,6 +24,39 @@ pub const MAX_HELLO_FRAME: usize = 64 * 1024;
 /// Upper bound on tasks per job.
 pub const MAX_TASKS_PER_JOB: u64 = 1_000_000;
 
+/// Longest accepted [`Msg::Submit`] `request_id`, in bytes.
+pub const MAX_REQUEST_ID: usize = 128;
+
+/// Prefix of the environment variables reserved for ComputeMesh. Workers
+/// strip every inherited variable with this prefix from task environments
+/// (so `CMESH_WORKER_TOKEN` or `CMESH_ADMIN_TOKEN` never reach a task), and
+/// the coordinator rejects job `env` entries that use it.
+pub const RESERVED_ENV_PREFIX: &str = "CMESH_";
+
+/// Is `key` a variable name reserved for ComputeMesh (`CMESH_*`)? ASCII case
+/// is ignored because Windows environment names are case-insensitive.
+pub fn is_reserved_env(key: &str) -> bool {
+    let p = RESERVED_ENV_PREFIX.as_bytes();
+    key.len() >= p.len() && key.as_bytes()[..p.len()].eq_ignore_ascii_case(p)
+}
+
+/// Optional capabilities a coordinator announces in `Welcome.features`. A
+/// 1.0.0 coordinator sends none (the field is absent), so a client must fall
+/// back to 1.0 behaviour when a feature is missing.
+pub mod features {
+    /// `JobView.durable` is maintained: it becomes true once the job's
+    /// finish mark is committed to storage.
+    pub const DURABLE_COMPLETION: &str = "durable_completion";
+    /// `Submit.request_id` is honoured: a repeated id returns the job that
+    /// was already committed instead of creating a duplicate.
+    pub const IDEMPOTENT_SUBMIT: &str = "idempotent_submit";
+    /// `JobView.blocked_reasons` is filled in.
+    pub const BLOCKED_REASONS: &str = "blocked_reasons";
+
+    /// Everything this build's coordinator supports.
+    pub const ALL: &[&str] = &[DURABLE_COMPLETION, IDEMPOTENT_SUBMIT, BLOCKED_REASONS];
+}
+
 pub type JobId = u64;
 pub type WorkerId = u64;
 /// Fencing token identifying one assignment of one task. Unique for the
@@ -225,6 +258,19 @@ pub struct JobView {
     /// (cpus, memory, tags), so it cannot make progress until one joins.
     #[serde(default)]
     pub no_eligible_worker: bool,
+    /// The job is finished **and** its finish mark has been committed to the
+    /// coordinator's database (after every result of the job that was
+    /// written), so the recorded outcome survives a coordinator crash.
+    /// Always false from a 1.0.0 coordinator, which lacks the
+    /// `durable_completion` feature.
+    #[serde(default)]
+    pub durable: bool,
+    /// Why this unfinished job cannot be placed right now, one readable
+    /// reason each (e.g. `no workers connected`, `requires tag gpu: no
+    /// connected worker has it`). Empty when nothing blocks it, and always
+    /// empty from a 1.0.0 coordinator.
+    #[serde(default)]
+    pub blocked_reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +298,10 @@ pub enum Msg {
     },
     Welcome {
         id: u64,
+        /// Optional coordinator capabilities (see [`features`]). Absent from
+        /// a 1.0.0 coordinator; ignored by 1.0.0 peers.
+        #[serde(default)]
+        features: Vec<String>,
     },
     Rejected {
         reason: String,
@@ -279,6 +329,12 @@ pub enum Msg {
     // ---- client <-> coordinator -----------------------------------------
     Submit {
         job: JobSpec,
+        /// Idempotency key, at most [`MAX_REQUEST_ID`] bytes. If a job with
+        /// this key was already committed, the coordinator answers with that
+        /// job's `Submitted` instead of creating another one. Ignored by a
+        /// 1.0.0 coordinator (check for the `idempotent_submit` feature).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     Submitted {
         id: JobId,
@@ -435,6 +491,93 @@ mod tests {
         match serde_json::from_str::<Msg>(&m).unwrap() {
             Msg::Abort { job, slot, lease } => assert_eq!((job, slot, lease), (1, 2, 3)),
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The 1.0.0 shapes of the messages that gained optional fields in 1.0.1.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum V100 {
+        Welcome { id: u64 },
+        Submit { job: JobSpec },
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct V100JobView {
+        id: JobId,
+        finished: bool,
+        #[serde(default)]
+        no_eligible_worker: bool,
+    }
+
+    #[test]
+    fn new_optional_fields_interoperate_with_1_0_0() {
+        // 1.0.0 coordinator -> 1.0.1 client: missing fields default.
+        match serde_json::from_str::<Msg>(r#"{"type":"welcome","id":3}"#).unwrap() {
+            Msg::Welcome { id, features } => assert_eq!((id, features.len()), (3, 0)),
+            other => panic!("unexpected {other:?}"),
+        }
+        let v: JobView = serde_json::from_str(
+            r#"{"id":1,"name":"n","total":1,"pending":0,"running":0,"succeeded":1,
+                "failed":0,"elapsed_ms":5,"finished":true}"#,
+        )
+        .unwrap();
+        assert!(!v.durable && v.blocked_reasons.is_empty());
+
+        // 1.0.1 coordinator -> 1.0.0 peer: unknown fields are ignored.
+        let welcome = serde_json::to_string(&Msg::Welcome {
+            id: 9,
+            features: features::ALL.iter().map(|s| s.to_string()).collect(),
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<V100>(&welcome).unwrap(),
+            V100::Welcome { id: 9 }
+        ));
+        let submit = serde_json::to_string(&Msg::Submit {
+            job: spec(1, 2, 1),
+            request_id: Some("r-1".into()),
+        })
+        .unwrap();
+        match serde_json::from_str::<V100>(&submit).unwrap() {
+            V100::Submit { job } => assert_eq!(job, spec(1, 2, 1)),
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut view: JobView = serde_json::from_str(
+            r#"{"id":1,"name":"n","total":1,"pending":1,"running":0,"succeeded":0,
+                "failed":0,"elapsed_ms":5,"finished":false}"#,
+        )
+        .unwrap();
+        view.blocked_reasons = vec!["no workers connected".into()];
+        view.durable = true;
+        let old: V100JobView =
+            serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
+        assert_eq!(
+            (old.id, old.finished, old.no_eligible_worker),
+            (1, false, false)
+        );
+
+        // A submit without a request id serialises exactly as 1.0.0 did.
+        let plain = serde_json::to_string(&Msg::Submit {
+            job: spec(1, 2, 1),
+            request_id: None,
+        })
+        .unwrap();
+        assert!(!plain.contains("request_id"));
+    }
+
+    #[test]
+    fn reserved_env_names() {
+        for k in [
+            "CMESH_ADMIN_TOKEN",
+            "CMESH_",
+            "cmesh_worker_token",
+            "Cmesh_X",
+        ] {
+            assert!(is_reserved_env(k), "{k}");
+        }
+        for k in ["CMESH", "PATH", "MY_CMESH_X", "", "ÇMESH_X"] {
+            assert!(!is_reserved_env(k), "{k}");
         }
     }
 

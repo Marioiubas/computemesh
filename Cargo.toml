@@ -2,7 +2,10 @@
 name = "computemesh"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.80"
+# Real floor of the locked dependency graph: rcgen 0.14.11 (a normal
+# dependency), proptest 1.12 and time 0.3.55 declare 1.88. Checked in CI by
+# the `msrv` job.
+rust-version = "1.88"
 description = "Turn the computers you own into a personal compute cluster: a hardware-aware, fault-tolerant job scheduler."
 license = "MIT OR Apache-2.0"
 readme = "README.md"

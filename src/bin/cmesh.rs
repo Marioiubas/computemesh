@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use computemesh::client::Client;
+use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
-use computemesh::protocol::{JobSpec, JobView};
+use computemesh::protocol::{features, generate_token, JobSpec, JobView, MAX_REQUEST_ID};
 use computemesh::transport::parse_fingerprint;
 use computemesh::worker::{self, WorkerConfig};
 
@@ -142,6 +142,13 @@ enum Cmd {
         /// Block until the job finishes, showing progress.
         #[arg(short, long)]
         wait: bool,
+        /// Idempotency key (up to 128 bytes). Submitting again with the same
+        /// key returns the existing job instead of creating a duplicate, for
+        /// as long as that job is retained. Default: a random key per
+        /// invocation, used to retry once safely if the connection fails
+        /// after the request was sent.
+        #[arg(long)]
+        request_id: Option<String>,
         /// Command template; `{i}` is the task index, `{job}` the job id.
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
@@ -286,6 +293,7 @@ async fn run(cli: Cli) -> Result<i32> {
             cwd,
             env,
             wait,
+            request_id,
             command,
         } => {
             let (start, end) = parse_range(&range)?;
@@ -312,8 +320,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 cwd,
                 env,
             };
-            let mut client = connect(&conn).await?;
-            let (id, tasks) = client.submit(job).await?;
+            if let Some(r) = &request_id {
+                if r.is_empty() || r.len() > MAX_REQUEST_ID {
+                    bail!("--request-id must be 1 to {MAX_REQUEST_ID} bytes long");
+                }
+            }
+            let (mut client, id, tasks) = submit_job(&conn, job, request_id).await?;
             println!("submitted job {id} ({tasks} tasks)");
             if wait {
                 return wait_job(&mut client, id).await;
@@ -376,9 +388,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         j.failed,
                         fmt_ms(j.elapsed_ms)
                     );
-                    if j.no_eligible_worker {
-                        println!("       ^ waiting: no connected worker meets this job's --cpus/--mem/--min-mem/--require");
-                    }
+                    print_blocked(j, "       ^ ");
                 }
             }
             Ok(0)
@@ -393,6 +403,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let mut client = connect(&conn).await?;
             let (job, tasks, truncated) = client.job_tasks(id, failed, output, limit).await?;
             print_summary(&job);
+            print_blocked(&job, "  ");
             for t in &tasks {
                 let (code, ms) = t
                     .last
@@ -454,10 +465,49 @@ async fn run(cli: Cli) -> Result<i32> {
     }
 }
 
+/// Submits `job` under an idempotency key (the given one, or a random one).
+/// If the connection fails after the request may have reached the
+/// coordinator, reconnects and retries **once** with the same key: the
+/// coordinator then returns the job if the first attempt was committed,
+/// instead of creating a second one. Not retried against a 1.0.0
+/// coordinator, which ignores the key.
+async fn submit_job(
+    conn: &Conn,
+    job: JobSpec,
+    request_id: Option<String>,
+) -> Result<(Client, u64, usize)> {
+    let explicit = request_id.is_some();
+    let rid = request_id.unwrap_or_else(|| format!("cli-{}", generate_token()));
+    let mut client = connect(conn).await?;
+    let idempotent = client.supports(features::IDEMPOTENT_SUBMIT);
+    if explicit && !idempotent {
+        eprintln!("warning: this coordinator predates 1.0.1 and ignores --request-id");
+    }
+    match client.submit_with_id(job.clone(), Some(rid.clone())).await {
+        Ok((id, tasks)) => Ok((client, id, tasks)),
+        Err(e) if idempotent && e.downcast_ref::<ServerError>().is_none() => {
+            eprintln!("warning: submit interrupted ({e:#}); retrying with request id {rid}");
+            let mut client = connect(conn).await?;
+            let (id, tasks) = client.submit_with_id(job, Some(rid)).await?;
+            Ok((client, id, tasks))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn wait_job(client: &mut Client, id: u64) -> Result<i32> {
     use std::io::Write;
+    let mut shown_reasons: Vec<String> = Vec::new();
+    let mut said_committing = false;
     loop {
         let job = client.job(id).await?;
+        if job.blocked_reasons != shown_reasons {
+            if !job.blocked_reasons.is_empty() {
+                println!();
+                print_blocked(&job, "");
+            }
+            shown_reasons = job.blocked_reasons.clone();
+        }
         print!(
             "\r{} {}/{} done, {} running, {} failed, {}   ",
             bar(&job, 30),
@@ -468,12 +518,32 @@ async fn wait_job(client: &mut Client, id: u64) -> Result<i32> {
             fmt_ms(job.elapsed_ms)
         );
         std::io::stdout().flush().ok();
-        if job.finished {
+        // With a 1.0.1+ coordinator, wait until the outcome is committed
+        // (`durable`), so it survives a coordinator crash.
+        if client.is_complete(&job) {
             println!();
             print_summary(&job);
             return Ok(if job.failed > 0 { 2 } else { 0 });
         }
+        if job.finished && !said_committing {
+            println!("\nfinished; waiting for the coordinator to commit the outcome to disk…");
+            said_committing = true;
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Why a job is not making progress: the coordinator's reasons, or the
+/// generic 1.0.0 flag when talking to an older coordinator.
+fn print_blocked(job: &JobView, prefix: &str) {
+    if !job.blocked_reasons.is_empty() {
+        for r in &job.blocked_reasons {
+            println!("{prefix}waiting: {r}");
+        }
+    } else if job.no_eligible_worker {
+        println!(
+            "{prefix}waiting: no connected worker meets this job's --cpus/--mem/--min-mem/--require"
+        );
     }
 }
 

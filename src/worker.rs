@@ -13,7 +13,8 @@ use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
-    read_msg, send_msg, JobId, Lease, Msg, NodeInfo, TaskResult, TaskSpec, PROTOCOL_VERSION,
+    is_reserved_env, read_msg, send_msg, JobId, Lease, Msg, NodeInfo, TaskResult, TaskSpec,
+    PROTOCOL_VERSION,
 };
 use crate::transport::{self, TransportError};
 use crate::util::AbortOnDrop;
@@ -109,7 +110,7 @@ async fn session(cfg: &WorkerConfig) -> Result<SessionEnd> {
     )
     .await?;
     let id = match tokio::time::timeout(Duration::from_secs(10), read_msg(&mut rd)).await {
-        Ok(Ok(Some(Msg::Welcome { id }))) => id,
+        Ok(Ok(Some(Msg::Welcome { id, .. }))) => id,
         Ok(Ok(Some(Msg::Rejected { reason }))) => return Ok(SessionEnd::Rejected(reason)),
         Ok(other) => return Err(anyhow!("unexpected handshake reply: {other:?}")),
         Err(_) => return Err(anyhow!("coordinator did not answer the handshake")),
@@ -241,6 +242,31 @@ async fn read_tail<R: AsyncRead + Unpin>(mut r: R) -> String {
     String::from_utf8_lossy(&keep).into_owned()
 }
 
+/// Sets a task's environment: the worker's own environment **minus every
+/// `CMESH_*` variable** (so `CMESH_WORKER_TOKEN`, `CMESH_ADMIN_TOKEN` and
+/// friends never reach a task), then the job's `env` (minus any `CMESH_*`
+/// key, which a 1.0.1 coordinator already rejects at submit), then the four
+/// variables ComputeMesh sets deliberately.
+fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
+    for (k, _) in std::env::vars_os() {
+        // Lossy is fine: only the ASCII prefix matters.
+        if is_reserved_env(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+    for (k, v) in &task.env {
+        if is_reserved_env(k) {
+            warn!(job = task.job, key = %k, "ignoring reserved variable in job env");
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env("CMESH_JOB", task.job.to_string())
+        .env("CMESH_TASK_INDEX", task.index.to_string())
+        .env("CMESH_ATTEMPT", task.attempt.to_string())
+        .env("CMESH_CPUS", task.cpus.to_string());
+}
+
 pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
     let start = Instant::now();
     let mut result = TaskResult::for_task(&task, worker);
@@ -249,14 +275,8 @@ pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("CMESH_JOB", task.job.to_string())
-        .env("CMESH_TASK_INDEX", task.index.to_string())
-        .env("CMESH_ATTEMPT", task.attempt.to_string())
-        .env("CMESH_CPUS", task.cpus.to_string());
-    for (k, v) in &task.env {
-        cmd.env(k, v);
-    }
+        .kill_on_drop(true);
+    apply_task_env(&mut cmd, &task);
     if let Some(dir) = &task.cwd {
         cmd.current_dir(dir);
     }
@@ -450,6 +470,90 @@ mod tests {
         assert!(r.success);
         assert!(r.stdout_tail.len() <= OUTPUT_TAIL);
         assert!(r.stdout_tail.trim_end().ends_with("END"));
+    }
+
+    const ENV_CHILD: &str = "CMESH_TEST_ENV_SCRUB_CHILD";
+
+    /// Child half of `tasks_never_see_worker_credentials`: runs a task that
+    /// dumps its environment, with the secrets set in *this* process's
+    /// environment (as `cmesh worker` started from a shell that exported
+    /// them would have). Does nothing in a normal test run.
+    #[tokio::test]
+    async fn env_scrub_child_helper() {
+        if std::env::var_os(ENV_CHILD).is_none() {
+            return;
+        }
+        // Filtered so the dump fits in the 8 KiB output tail.
+        let dump = if cfg!(windows) {
+            r#"set | findstr /I "CMESH UNRELATED GREETING SECRET INJECTED 10.0.0.1""#
+        } else {
+            r"env | grep -i -E 'cmesh|unrelated|greeting|secret|injected|10\.0\.0\.1'"
+        };
+        let mut t = task(dump, Some(30));
+        t.env = vec![
+            ("CMESH_ADMIN_TOKEN".into(), "a_injected_by_job".into()),
+            ("cmesh_worker_token".into(), "w_injected_by_job".into()),
+            ("CMESH_JOB".into(), "999".into()),
+            ("GREETING".into(), "hi".into()),
+        ];
+        let r = run_task(t, "w".into()).await;
+        assert!(r.success, "{r:?}");
+        print!("BEGIN-ENV\n{}\nEND-ENV", r.stdout_tail);
+    }
+
+    #[test]
+    fn tasks_never_see_worker_credentials() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::tests::env_scrub_child_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENV_CHILD, "1")
+            .env("CMESH_WORKER_TOKEN", "w_secret_worker_token")
+            .env("CMESH_ADMIN_TOKEN", "a_secret_admin_token")
+            .env("CMESH_FINGERPRINT", "sha256:secretfp")
+            .env("CMESH_COORDINATOR", "10.0.0.1:7878")
+            .env("CMESH_SOMETHING_NEW", "x")
+            .env("UNRELATED_VAR", "kept")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "child failed: {stdout}");
+        let env = stdout
+            .split("BEGIN-ENV\n")
+            .nth(1)
+            .and_then(|s| s.split("\nEND-ENV").next())
+            .unwrap_or_else(|| panic!("no env dump in {stdout}"));
+        for secret in [
+            "w_secret_worker_token",
+            "a_secret_admin_token",
+            "secretfp",
+            "10.0.0.1",
+            "CMESH_SOMETHING_NEW",
+            "CMESH_WORKER_TOKEN",
+            "CMESH_ADMIN_TOKEN",
+            "injected_by_job",
+        ] {
+            assert!(
+                !env.contains(secret),
+                "{secret} leaked into the task:\n{env}"
+            );
+        }
+        let has = |line: &str| env.lines().any(|l| l.trim_end() == line);
+        assert!(has("UNRELATED_VAR=kept"), "{env}");
+        assert!(has("GREETING=hi"), "{env}");
+        // The variables ComputeMesh sets on purpose are still there, and a
+        // job cannot override them.
+        for v in [
+            "CMESH_JOB=1",
+            "CMESH_TASK_INDEX=7",
+            "CMESH_ATTEMPT=1",
+            "CMESH_CPUS=1",
+        ] {
+            assert!(has(v), "{v} missing:\n{env}");
+        }
     }
 
     #[test]

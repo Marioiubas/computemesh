@@ -611,7 +611,11 @@ mod tests {
             match read_msg(&mut rd).await? {
                 Some(Msg::HelloClient { token, .. }) => {
                     assert_eq!(token, "secret");
-                    write_msg(&mut wr, &Msg::Welcome { id: 7 }).await?;
+                    let welcome = Msg::Welcome {
+                        id: 7,
+                        features: vec![],
+                    };
+                    write_msg(&mut wr, &welcome).await?;
                 }
                 other => bail!("unexpected {other:?}"),
             }
@@ -702,7 +706,7 @@ mod tests {
         };
         write_msg(&mut wr, &hello).await.unwrap();
         match read_msg(&mut rd).await.unwrap() {
-            Some(Msg::Welcome { id }) => assert_eq!(id, 7),
+            Some(Msg::Welcome { id, .. }) => assert_eq!(id, 7),
             other => panic!("unexpected {other:?}"),
         }
         server.await.unwrap().unwrap();
