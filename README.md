@@ -220,13 +220,51 @@ and 1.1 in any combination. Details:
 [workspaces](docs/WORKSPACE_SEMANTICS.md),
 [ADR 0002](docs/decisions/0002-artifact-cli.md).
 
+### Pipelines: `--after` and `--inputs-from`
+
+A job can wait for other jobs, so a render → encode pipeline needs no outer
+script. Submit both stages at once:
+
+```console
+$ cmesh submit --name render -r 1:8 --collect 'frames/*' -- \
+    'mkdir -p frames && echo "frame {i}" > frames/frame_{i}.txt'
+submitted job 1 (8 tasks)
+$ cmesh submit --name encode --inputs-from 1 --collect video.txt --wait -- \
+    "cat deps/1/*/frames/frame_*.txt | sort -t' ' -k2,2n > video.txt"
+submitted job 2 (1 tasks)
+
+waiting for job 1 (0/8 tasks done)
+[##############################] 1/1 done, 0 running, 0 failed, 898ms
+job 2 "encode": 1 succeeded, 0 failed, 0 running, 0 pending of 1 (finished in 898ms)
+  depends on job 1
+```
+
+* `--after JOB` (repeatable): none of this job's tasks is scheduled until
+  `JOB` has finished with **every** task succeeded. If it fails or is
+  cancelled, this job is cancelled with the reason (`cmesh job` shows
+  `cancelled: dependency job 1 failed (2 of 8 tasks failed)`), and so is
+  everything depending on it; `cmesh wait` exits with status 2.
+* `--inputs-from JOB` (repeatable): `--after`, plus `JOB`'s collected
+  outputs in every task's workspace at `deps/<JOB>/<task index>/<path>`.
+  The coordinator copies nothing: it writes one manifest pointing at the
+  files `JOB` already published.
+* Only existing jobs that have not already failed can be named (so cycles
+  are impossible); a job that already succeeded is satisfied at once. A job
+  something unfinished depends on is kept past retention until that
+  finishes. Dependencies survive a coordinator restart.
+
+Needs a coordinator announcing the `dependencies` feature; the CLI refuses
+both options against an older one, which would run the job immediately.
+See [examples/pipeline](examples/pipeline) and
+[failure semantics](docs/failure-semantics.md#a-dependency-fails-is-cancelled-or-disappears).
+
 ### Command reference
 
 | Command | Purpose | Key options |
 |---|---|---|
 | `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G) |
 | `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces` |
-| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G) |
+| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G), `--after JOB`, `--inputs-from JOB` |
 | `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
 | `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |
 | `cmesh status` | Workers and jobs, and why stuck jobs wait | |

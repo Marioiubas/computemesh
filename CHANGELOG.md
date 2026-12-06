@@ -6,6 +6,54 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html): within
 1.x the CLI, the wire protocol (see [docs/protocol.md](docs/protocol.md)) and
 the failure semantics only change in backward-compatible ways.
 
+## [Unreleased]
+
+**Job dependencies.** Pipelines such as render → encode no longer need an
+outer script. Protocol version stays 2; the new fields are optional and
+gated by a new `dependencies` feature. No database migration.
+
+### Added
+
+- `cmesh submit --after JOB` (repeatable): the job is accepted and
+  committed at once, but none of its tasks is scheduled until every
+  dependency has finished with every task succeeded. Already succeeded
+  dependencies are satisfied immediately; unknown, deleted or already
+  failed ones (and more than 64) are refused at submit. Ids only grow and
+  only existing jobs can be named, so cycles are impossible.
+- `cmesh submit --inputs-from JOB` (repeatable): `--after` plus the
+  dependency's collected outputs in every task's workspace at
+  `deps/<JOB>/<task index>/<path>`. The coordinator writes one combined
+  input manifest referencing the already published blobs (no file is
+  copied) and pins it `job:<id>`. Workers without artifact support never
+  get such tasks. Manifest limits apply (1,000,000 files, 256 MiB, 1024-byte
+  paths); exceeding them cancels the job with the reason.
+- If a dependency fails, is cancelled or is missing, the dependent is
+  cancelled with a reason (`JobView.cancel_reason`, shown by `cmesh job`,
+  `cmesh status` and `--wait`), transitively. `cmesh wait` / `submit
+  --wait` exit 2 for such a job.
+- `blocked_reasons` of a waiting job say `waiting for job 12 (3/10 tasks
+  done)` (or `preparing the outputs of job 12 as inputs`); a waiting job is
+  never reported as unschedulable. `JobView.depends_on` lists the
+  dependencies; `cmesh job` prints them.
+- `examples/pipeline/`: render-like → encode with a failing branch.
+
+### Changed
+
+- Retention GC keeps a finished job for as long as an unfinished job
+  depends on it, so `--max-finished-jobs` can be exceeded temporarily.
+- `cmesh cancel` of a job also cancels the jobs depending on it, in the
+  same committed batch.
+
+### Compatibility
+
+- `JobSpec.after` / `inputs_from` are `#[serde(default)]` and omitted when
+  empty; the edges are stored inside the job's spec JSON. Everything
+  derived from them (waiting, release, the combined manifest, cancel
+  reasons) is recomputed on restore, including a cancel whose cause was
+  committed just before a crash.
+- A coordinator without `dependencies` would ignore the fields and run the
+  job at once, so the CLI and `Client::submit` refuse to send them to it.
+
 ## [1.1.0] - 2026-12-05
 
 **Portable workloads.** Jobs can carry their input files to whichever

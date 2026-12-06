@@ -619,7 +619,10 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Cancel { conn, id } => {
             let mut client = connect(&conn).await?;
             client.cancel(id).await?;
-            println!("cancelled job {id} (pending tasks dropped, running tasks killed)");
+            println!(
+                "cancelled job {id} (pending tasks dropped, running tasks killed, \
+                 jobs depending on it cancelled)"
+            );
             Ok(0)
         }
         Cmd::Fetch {
