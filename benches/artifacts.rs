@@ -105,11 +105,11 @@ fn write_random(path: &Path, size: u64, seed: u64) -> io::Result<()> {
     let mut buf = vec![0u8; MIB as usize];
     let mut left = size;
     while left > 0 {
-        for w in buf.chunks_exact_mut(8) {
+        for w in buf.as_chunks_mut::<8>().0 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            w.copy_from_slice(&x.to_le_bytes());
+            *w = x.to_le_bytes();
         }
         let n = left.min(buf.len() as u64) as usize;
         f.write_all(&buf[..n])?;
