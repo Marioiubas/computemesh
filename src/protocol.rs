@@ -61,6 +61,12 @@ pub mod features {
     /// it can stage inputs and collect outputs, so artifact jobs may be
     /// placed on it.
     pub const ARTIFACTS: &str = "artifacts";
+    /// Job dependencies: `JobSpec.after` / `JobSpec.inputs_from` are
+    /// honoured (a job waits for its dependencies to succeed) and
+    /// `JobView.depends_on` / `JobView.cancel_reason` are filled in. A
+    /// coordinator without it would ignore those fields and run the job at
+    /// once, so clients must refuse to send them to it.
+    pub const DEPENDENCIES: &str = "dependencies";
 
     /// Everything this build's coordinator supports.
     pub const ALL: &[&str] = &[
@@ -68,6 +74,7 @@ pub mod features {
         IDEMPOTENT_SUBMIT,
         BLOCKED_REASONS,
         ARTIFACTS,
+        DEPENDENCIES,
     ];
 }
 
@@ -79,6 +86,13 @@ pub const MAX_MISSING_DIGESTS: usize = 100_000;
 
 /// Most `collect` patterns per job.
 pub const MAX_COLLECT_PATTERNS: usize = 64;
+
+/// Most distinct dependencies (`after` plus `inputs_from`) per job.
+pub const MAX_DEPENDENCIES: usize = 64;
+
+/// Workspace directory under which `inputs_from` outputs are staged:
+/// `deps/<job id>/<task index>/<path>`.
+pub const DEPS_DIR: &str = "deps";
 
 pub type JobId = u64;
 pub type WorkerId = u64;
@@ -162,6 +176,15 @@ pub struct JobSpec {
     /// 1.1: most bytes of outputs one task may produce.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
+    /// Jobs that must all finish successfully (every task succeeded) before
+    /// any task of this job is scheduled. Needs the `dependencies` feature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<JobId>,
+    /// Jobs whose collected outputs are staged into every task's workspace
+    /// under `deps/<job id>/<task index>/<path>`. Implies `after`. Needs the
+    /// `dependencies` feature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs_from: Vec<JobId>,
 }
 
 fn one() -> i64 {
@@ -203,7 +226,21 @@ impl JobSpec {
 
     /// Does this job need a worker with artifact support (1.1+)?
     pub fn uses_artifacts(&self) -> bool {
-        self.inputs.is_some() || !self.collect.is_empty()
+        self.inputs.is_some() || !self.collect.is_empty() || !self.inputs_from.is_empty()
+    }
+
+    /// Every job this one waits for (`after` and `inputs_from`), sorted and
+    /// without duplicates.
+    pub fn dependencies(&self) -> Vec<JobId> {
+        let mut v: Vec<JobId> = self
+            .after
+            .iter()
+            .chain(&self.inputs_from)
+            .copied()
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 }
 
@@ -342,6 +379,14 @@ pub struct JobView {
     /// empty from a 1.0.0 coordinator.
     #[serde(default)]
     pub blocked_reasons: Vec<String>,
+    /// Jobs this one waits for (`after` and `inputs_from`). Empty from a
+    /// coordinator without the `dependencies` feature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<JobId>,
+    /// Why the coordinator cancelled this job on its own (a job it depends
+    /// on did not succeed). `None` for jobs cancelled by a user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -690,6 +735,8 @@ mod tests {
             inputs: None,
             collect: vec![],
             max_output_bytes: None,
+            after: vec![],
+            inputs_from: vec![],
         }
     }
 
@@ -801,7 +848,13 @@ mod tests {
         // A 1.1 job without artifacts serialises exactly as 1.0 did, so a
         // 1.0 coordinator (and the stored spec) see no difference.
         let plain = serde_json::to_string(&spec(1, 2, 1)).unwrap();
-        for k in ["inputs", "collect", "max_output_bytes"] {
+        for k in [
+            "inputs",
+            "collect",
+            "max_output_bytes",
+            "after",
+            "inputs_from",
+        ] {
             assert!(!plain.contains(k), "{plain}");
         }
         // 1.0 JSON (no artifact fields) decodes with defaults.
@@ -838,6 +891,29 @@ mod tests {
         assert_eq!(h["type"], "hello_data");
         assert_eq!(h["purpose"]["kind"], "worker");
         assert_eq!(h["purpose"]["lease"], 9);
+    }
+
+    #[test]
+    fn dependency_fields_roundtrip_and_default() {
+        let mut j = spec(1, 2, 1);
+        j.after = vec![5, 3];
+        j.inputs_from = vec![3, 4];
+        assert_eq!(j.dependencies(), vec![3, 4, 5]);
+        assert!(j.uses_artifacts(), "inputs_from needs artifact workers");
+        let back: JobSpec = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back, j);
+        // A stored 1.1 spec and a 1.1 coordinator's job view decode with
+        // no dependencies.
+        let old: JobSpec =
+            serde_json::from_str(r#"{"name":"n","command":"c","start":1,"end":2}"#).unwrap();
+        assert!(old.dependencies().is_empty() && !old.uses_artifacts());
+        let v: JobView = serde_json::from_str(
+            r#"{"id":1,"name":"n","total":1,"pending":0,"running":0,"succeeded":1,
+                "failed":0,"elapsed_ms":5,"finished":true}"#,
+        )
+        .unwrap();
+        assert!(v.depends_on.is_empty() && v.cancel_reason.is_none());
+        assert!(features::ALL.contains(&features::DEPENDENCIES));
     }
 
     #[tokio::test]

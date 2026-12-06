@@ -79,6 +79,7 @@ fn parse_bytes(s: &str) -> Result<u64, String> {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run; boxing would only add noise
 enum Cmd {
     /// Run the coordinator (one per mesh).
     Coordinator {
@@ -210,6 +211,15 @@ enum Cmd {
         /// Most bytes of outputs one task may produce, e.g. 2G (default 16G).
         #[arg(long, value_parser = parse_bytes)]
         max_output_bytes: Option<u64>,
+        /// Start only after job ID has finished with every task succeeded
+        /// (repeatable). If it fails or is cancelled, this job is cancelled.
+        #[arg(long = "after", value_name = "JOB_ID")]
+        after: Vec<u64>,
+        /// Like --after, and place job ID's collected outputs in every
+        /// task's workspace under deps/<JOB_ID>/<task index>/<path>
+        /// (repeatable).
+        #[arg(long = "inputs-from", value_name = "JOB_ID")]
+        inputs_from: Vec<u64>,
         /// Command template; `{i}` is the task index, `{job}` the job id.
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
@@ -415,6 +425,8 @@ async fn run(cli: Cli) -> Result<i32> {
             inputs,
             collect,
             max_output_bytes,
+            after,
+            inputs_from,
             command,
         } => {
             let (start, end) = parse_range(&range)?;
@@ -443,6 +455,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 inputs: None,
                 collect,
                 max_output_bytes,
+                after,
+                inputs_from,
             };
             let mut job = job;
             if let Some(r) = &request_id {
@@ -450,9 +464,10 @@ async fn run(cli: Cli) -> Result<i32> {
                     bail!("--request-id must be 1 to {MAX_REQUEST_ID} bytes long");
                 }
             }
-            if !inputs.is_empty() && job.cwd.is_some() {
+            if (!inputs.is_empty() || !job.inputs_from.is_empty()) && job.cwd.is_some() {
                 bail!(
-                    "--input runs each task in its own workspace; it cannot be combined with --cwd"
+                    "--input and --inputs-from run each task in its own workspace; they cannot \
+                     be combined with --cwd"
                 );
             }
             if !inputs.is_empty() || job.uses_artifacts() || job.max_output_bytes.is_some() {
@@ -460,6 +475,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 // the `artifacts` feature would silently drop these fields.
                 let mut client = connect(&conn).await?;
                 client.require_artifacts()?;
+                if !job.after.is_empty() || !job.inputs_from.is_empty() {
+                    client.require_dependencies()?;
+                }
                 if !inputs.is_empty() {
                     job.inputs = Some(upload_inputs(&mut client, &inputs).await?);
                 }
@@ -528,6 +546,9 @@ async fn run(cli: Cli) -> Result<i32> {
                         fmt_ms(j.elapsed_ms)
                     );
                     print_blocked(j, "       ^ ");
+                    if let Some(r) = &j.cancel_reason {
+                        println!("       ^ cancelled: {r}");
+                    }
                 }
             }
             Ok(0)
@@ -740,6 +761,11 @@ async fn submit_job(
     if job.uses_artifacts() || job.max_output_bytes.is_some() {
         client.require_artifacts()?;
     }
+    if !job.after.is_empty() || !job.inputs_from.is_empty() {
+        // An older coordinator would ignore the dependencies and run the
+        // job at once.
+        client.require_dependencies()?;
+    }
     let idempotent = client.supports(features::IDEMPOTENT_SUBMIT);
     if explicit && !idempotent {
         eprintln!("warning: this coordinator predates 1.0.1 and ignores --request-id");
@@ -784,7 +810,7 @@ async fn wait_job(client: &mut Client, id: u64) -> Result<i32> {
         if client.is_complete(&job) {
             println!();
             print_summary(&job);
-            return Ok(if job.failed > 0 { 2 } else { 0 });
+            return Ok(exit_code(&job));
         }
         if job.finished && !said_committing {
             println!("\nfinished; waiting for the coordinator to commit the outcome to disk…");
@@ -799,7 +825,11 @@ async fn wait_job(client: &mut Client, id: u64) -> Result<i32> {
 fn print_blocked(job: &JobView, prefix: &str) {
     if !job.blocked_reasons.is_empty() {
         for r in &job.blocked_reasons {
-            println!("{prefix}waiting: {r}");
+            if r.starts_with("waiting for") {
+                println!("{prefix}{r}");
+            } else {
+                println!("{prefix}waiting: {r}");
+            }
         }
     } else if job.no_eligible_worker {
         println!(
@@ -829,8 +859,26 @@ fn print_summary(job: &JobView) {
             format!("running for {}", fmt_ms(job.elapsed_ms))
         }
     );
+    if !job.depends_on.is_empty() {
+        let ids: Vec<String> = job.depends_on.iter().map(|d| d.to_string()).collect();
+        println!("  depends on job {}", ids.join(", "));
+    }
+    if let Some(r) = &job.cancel_reason {
+        println!("  cancelled: {r}");
+    }
     if job.failed > 0 && job.finished {
         println!("  inspect failures: cmesh job {} --failed --output", job.id);
+    }
+}
+
+/// Exit code of `cmesh wait` / `submit --wait` for a finished job: 2 if a
+/// task failed or the coordinator cancelled the job (a dependency failed),
+/// so a pipeline script stops there.
+fn exit_code(job: &JobView) -> i32 {
+    if job.failed > 0 || job.cancel_reason.is_some() {
+        2
+    } else {
+        0
     }
 }
 

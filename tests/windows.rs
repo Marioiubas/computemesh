@@ -80,6 +80,8 @@ fn job(command: &str, n: i64) -> JobSpec {
         inputs: None,
         collect: vec![],
         max_output_bytes: None,
+        after: vec![],
+        inputs_from: vec![],
     }
 }
 

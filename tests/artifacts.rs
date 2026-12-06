@@ -134,6 +134,8 @@ fn job(command: &str, n: i64) -> JobSpec {
         inputs: None,
         collect: vec![],
         max_output_bytes: None,
+        after: vec![],
+        inputs_from: vec![],
     }
 }
 
@@ -1502,4 +1504,144 @@ async fn fetch_never_merges_names_the_filesystem_conflates() {
         }
     }
     drop(r);
+}
+
+/// Concatenates the frames of a 3-task render job `r` staged under
+/// `deps/<r>/<index>/` into `combined.txt`, and records the staged tree.
+fn combine_cmd(r: JobId) -> String {
+    format!(
+        "cat deps/{r}/1/renders/frame_1.png deps/{r}/2/renders/frame_2.png \
+         deps/{r}/3/renders/frame_3.png > combined.txt && \
+         find deps -type f | sort > tree.txt"
+    )
+}
+
+fn combined_job(r: JobId) -> JobSpec {
+    let mut j = job(&combine_cmd(r), 1);
+    j.inputs_from = vec![r];
+    j.collect = vec!["combined.txt".into(), "tree.txt".into()];
+    j
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inputs_from_stages_dependency_outputs_without_copying() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let (_a, _wa) = artifact_worker(&m, "alpha", 2);
+    let mut c = client(&m).await;
+    assert!(c.supports(features::DEPENDENCIES));
+    let src = tempfile::tempdir().unwrap();
+    let report = upload(&c, &project(src.path())).await;
+
+    // A dependency that collects nothing has nothing to hand over.
+    let (plain, _) = c.submit(job("sleep 0.3", 1)).await.unwrap();
+    let e = c.submit(combined_job(plain)).await.unwrap_err();
+    assert!(format!("{e:#}").contains("collects no outputs"), "{e:#}");
+    // Unknown and future ids are refused.
+    let mut unknown = job("true", 1);
+    unknown.after = vec![plain + 100];
+    let e = c.submit(unknown).await.unwrap_err();
+    assert!(format!("{e:#}").contains("does not exist yet"), "{e:#}");
+
+    let blobs_before = m.hub.store.stats().unwrap().blob_count;
+    let mut render = job(&format!("sleep 0.5 && {RENDER}"), 3);
+    render.inputs = Some(report.manifest);
+    render.collect = vec!["renders/frame_*".into()];
+    let (r, _) = c.submit(render).await.unwrap();
+    let (id, _) = c.submit(combined_job(r)).await.unwrap();
+    let v = c.job(id).await.unwrap();
+    assert_eq!((v.running, v.depends_on.clone()), (0, vec![r]), "{v:?}");
+    assert!(
+        v.blocked_reasons[0].starts_with(&format!("waiting for job {r} (")),
+        "{v:?}"
+    );
+    let (_, jobs, _) = c.status().await.unwrap();
+    assert!(!jobs.iter().find(|j| j.id == id).unwrap().no_eligible_worker);
+
+    wait_durable(&mut c, r).await;
+    let v = wait_durable(&mut c, id).await;
+    assert_eq!(
+        v.succeeded,
+        1,
+        "{:?}",
+        c.job_tasks(id, false, true, None).await
+    );
+    // New blobs: the render's frame (identical in every task) and its three
+    // output manifests; the combined input manifest; the dependent's two
+    // outputs and their manifest. Nothing of the render was copied.
+    assert_eq!(m.hub.store.stats().unwrap().blob_count, blobs_before + 8);
+
+    let out = tempfile::tempdir().unwrap();
+    transfer::fetch_job(&mut c, id, out.path(), None, false)
+        .await
+        .unwrap();
+    let combined = std::fs::read_to_string(out.path().join("1/combined.txt")).unwrap();
+    assert_eq!(combined, "SCENE-v1\na.png\nb.png\n".repeat(3));
+    let tree = std::fs::read_to_string(out.path().join("1/tree.txt")).unwrap();
+    let want: String = (1..=3)
+        .map(|i| format!("deps/{r}/{i}/renders/frame_{i}.png\n"))
+        .collect();
+    assert_eq!(tree, want);
+    // The render's output files are pinned by the dependent too, so they
+    // outlive the render job's own retention while the dependent exists.
+    let pins = m.hub.store.pins(&job_owner(id)).unwrap();
+    let (_, tasks, _) = c.job_tasks(r, false, false, None).await.unwrap();
+    for t in tasks {
+        let md = t.last.unwrap().outputs.unwrap();
+        for d in m.hub.store.get_manifest(&md).unwrap().blob_digests() {
+            assert!(pins.contains(&d), "render output {d} not pinned for {id}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inputs_from_survives_a_coordinator_restart() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let (dir, addr) = (first.dir.clone(), first.addr);
+    let (w, _wd) = artifact_worker(&first, "w", 3);
+    let mut c = client(&first).await;
+    let src = tempfile::tempdir().unwrap();
+    let report = upload(&c, &project(src.path())).await;
+    let mut render = job(RENDER, 3);
+    render.inputs = Some(report.manifest);
+    render.collect = vec!["renders/frame_*".into()];
+    let (r, _) = c.submit(render).await.unwrap();
+    wait_durable(&mut c, r).await;
+    // No worker any more: the dependent is released (its manifest built)
+    // but cannot run before the coordinator "crashes".
+    w.abort();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !c.status().await.unwrap().0.is_empty() {
+        assert!(Instant::now() < deadline, "worker never left");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (id, _) = c.submit(combined_job(r)).await.unwrap();
+    let no_workers = vec!["no workers connected".to_string()];
+    wait_until(&mut c, id, Duration::from_secs(10), |v| {
+        v.blocked_reasons == no_workers
+    })
+    .await;
+    let before = first.hub.store.pins(&job_owner(id)).unwrap();
+    // The (deduplicated) frame and the combined manifest.
+    assert_eq!(before.len(), 2, "{before:?}");
+    first.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let second = start(dir, &addr.to_string(), Duration::from_secs(5), None).await;
+    let mut c = client(&second).await;
+    // Rebuilt identically after the restart: same manifest, same pins.
+    wait_until(&mut c, id, Duration::from_secs(10), |v| {
+        v.blocked_reasons == no_workers
+    })
+    .await;
+    assert_eq!(second.hub.store.pins(&job_owner(id)).unwrap(), before);
+    let (_w2, _wd2) = artifact_worker(&second, "w2", 2);
+    assert_eq!(wait_durable(&mut c, id).await.succeeded, 1);
+    let out = tempfile::tempdir().unwrap();
+    transfer::fetch_job(&mut c, id, out.path(), None, false)
+        .await
+        .unwrap();
+    let combined = std::fs::read_to_string(out.path().join("1/combined.txt")).unwrap();
+    assert_eq!(combined, "SCENE-v1\na.png\nb.png\n".repeat(3));
+    drop(first);
 }

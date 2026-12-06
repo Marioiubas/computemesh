@@ -87,6 +87,8 @@ fn job(command: &str, n: i64) -> JobSpec {
         inputs: None,
         collect: vec![],
         max_output_bytes: None,
+        after: vec![],
+        inputs_from: vec![],
     }
 }
 
@@ -672,4 +674,218 @@ async fn status_explains_why_jobs_are_stuck() {
     assert!(done.blocked_reasons.is_empty());
     // `cmesh job` and `--wait` progress get the same reasons.
     assert_eq!(c.job(gid).await.unwrap().blocked_reasons, g.blocked_reasons);
+}
+
+fn after(command: &str, n: i64, deps: &[JobId]) -> JobSpec {
+    let mut j = job(command, n);
+    j.after = deps.to_vec();
+    j
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dependent_jobs_wait_for_success_and_failures_cascade() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let _w = spawn_worker(&m, node("w", 4, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().display();
+
+    // B only succeeds if every task of A ran before it (one attempt).
+    let (a, _) = c
+        .submit(job(&format!("sleep 0.5; touch {d}/a-{{i}}"), 2))
+        .await
+        .unwrap();
+    let mut b = after(
+        &format!("test -f {d}/a-1 && test -f {d}/a-2 && echo ok"),
+        2,
+        &[a],
+    );
+    b.max_attempts = 1;
+    let (bid, _) = c.submit(b).await.unwrap();
+    let v = c.job(bid).await.unwrap();
+    assert_eq!((v.running, v.depends_on.clone()), (0, vec![a]), "{v:?}");
+    assert_eq!(
+        v.blocked_reasons,
+        vec![format!("waiting for job {a} (0/2 tasks done)")]
+    );
+    let (_, jobs, _) = c.status().await.unwrap();
+    let sb = jobs.iter().find(|j| j.id == bid).unwrap();
+    assert!(!sb.no_eligible_worker && !sb.blocked_reasons.is_empty());
+    let (v, _) = wait_done(&mut c, bid, Duration::from_secs(20)).await;
+    assert_eq!(v.succeeded, 2, "{v:?}");
+
+    // F fails; G (after F) and H (after G) are cancelled with a reason and
+    // never run anything.
+    let mut f = job("sleep 0.3; exit 3", 1);
+    f.max_attempts = 1;
+    let (fid, _) = c.submit(f).await.unwrap();
+    let (gid, _) = c
+        .submit(after(&format!("touch {d}/g-ran"), 1, &[fid]))
+        .await
+        .unwrap();
+    let (hid, _) = c.submit(after("true", 1, &[gid])).await.unwrap();
+    let (vh, th) = wait_done(&mut c, hid, Duration::from_secs(20)).await;
+    let (vg, tg) = wait_done(&mut c, gid, Duration::from_secs(5)).await;
+    assert_eq!((vg.cancelled, vg.succeeded), (1, 0));
+    assert_eq!(
+        vg.cancel_reason.as_deref(),
+        Some(format!("dependency job {fid} failed (1 of 1 tasks failed)").as_str())
+    );
+    assert_eq!(
+        vh.cancel_reason,
+        Some(format!(
+            "dependency job {gid} was cancelled because one of its own dependencies did not succeed"
+        ))
+    );
+    assert!(tg[0].last.is_none() && th[0].last.is_none());
+    assert!(!tmp.path().join("g-ran").exists());
+    wait_until(&mut c, hid, Duration::from_secs(10), |v| v.durable).await;
+    // A job that already failed cannot be depended on.
+    let e = c.submit(after("true", 1, &[fid])).await.unwrap_err();
+    assert!(format!("{e:#}").contains("without succeeding"), "{e:#}");
+
+    // Cancelling a dependency cancels its dependents in the same request.
+    let (s, _) = c.submit(job("sleep 30", 1)).await.unwrap();
+    let (t, _) = c.submit(after("true", 1, &[s])).await.unwrap();
+    c.cancel(s).await.unwrap();
+    let vt = c.job(t).await.unwrap();
+    assert!(vt.finished && vt.durable, "{vt:?}");
+    assert_eq!(
+        vt.cancel_reason,
+        Some(format!("dependency job {s} was cancelled"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dependency_edges_survive_a_coordinator_restart() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let (dir, addr) = (first.dir.clone(), first.addr);
+    let mut c = client(&first).await;
+    // No worker yet: everything is still pending when the coordinator dies.
+    let (a, _) = c.submit(job("echo a-{i}", 2)).await.unwrap();
+    let mut f = job("exit 1", 1);
+    f.max_attempts = 1;
+    let (fid, _) = c.submit(f).await.unwrap();
+    let (b, _) = c.submit(after("echo b", 1, &[a])).await.unwrap();
+    let (g, _) = c.submit(after("echo g", 1, &[fid])).await.unwrap();
+    first.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let second = start(dir, &addr.to_string(), Duration::from_secs(5)).await;
+    let mut c = client(&second).await;
+    for (id, dep) in [(b, a), (g, fid)] {
+        let v = c.job(id).await.unwrap();
+        assert_eq!(v.depends_on, vec![dep]);
+        assert_eq!(
+            v.blocked_reasons,
+            vec![format!(
+                "waiting for job {dep} (0/{} tasks done)",
+                if dep == a { 2 } else { 1 }
+            )]
+        );
+    }
+    let _w = spawn_worker(&second, node("w", 4, &[]));
+    let (vb, tb) = wait_done(&mut c, b, Duration::from_secs(20)).await;
+    assert_eq!(vb.succeeded, 1);
+    assert_eq!(tb[0].last.as_ref().unwrap().stdout_tail.trim(), "b");
+    let (vg, _) = wait_done(&mut c, g, Duration::from_secs(20)).await;
+    assert_eq!(vg.cancelled, 1);
+    assert!(vg.cancel_reason.is_some());
+    // The cascaded cancel is persisted: it is still there after another
+    // restart, with its (re-derived) reason.
+    wait_until(&mut c, g, Duration::from_secs(10), |v| v.durable).await;
+    second.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let third = start(
+        second.dir.clone(),
+        &addr.to_string(),
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut c = client(&third).await;
+    let vg = c.job(g).await.unwrap();
+    assert!(vg.finished && vg.cancelled == 1, "{vg:?}");
+    assert_eq!(
+        vg.cancel_reason,
+        Some(format!("dependency job {fid} failed (1 of 1 tasks failed)"))
+    );
+    drop(first);
+}
+
+/// A coordinator that answers the handshake like ComputeMesh 1.1 (no
+/// `dependencies` feature) and counts the submits it receives.
+async fn coordinator_1_1() -> (
+    SocketAddr,
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tempfile::TempDir,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = transport::ServerIdentity::load_or_create(tmp.path()).unwrap();
+    let fp = id.fingerprint().to_string();
+    let acceptor = id.acceptor();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let submits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = submits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = transport::accept(&acceptor, tcp).await else {
+                    return;
+                };
+                let (mut rd, mut wr) = tokio::io::split(tls);
+                while let Ok(Some(msg)) = read_msg(&mut rd).await {
+                    let reply = match msg {
+                        Msg::HelloClient { .. } => Msg::Welcome {
+                            id: 0,
+                            features: vec![
+                                features::DURABLE_COMPLETION.into(),
+                                features::IDEMPOTENT_SUBMIT.into(),
+                                features::BLOCKED_REASONS.into(),
+                                features::ARTIFACTS.into(),
+                            ],
+                            session: None,
+                        },
+                        Msg::Submit { .. } => {
+                            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Msg::Submitted { id: 7, tasks: 1 }
+                        }
+                        _ => Msg::Ok,
+                    };
+                    if write_msg(&mut wr, &reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, fp, submits, tmp)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dependencies_are_never_sent_to_a_coordinator_without_them() {
+    let (addr, fp, submits, _tmp) = coordinator_1_1().await;
+    let mut c = Client::connect(&addr.to_string(), &fp, "token")
+        .await
+        .unwrap();
+    assert!(!c.supports(features::DEPENDENCIES));
+    let e = c.submit(after("true", 1, &[1])).await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("does not support job dependencies"),
+        "{e:#}"
+    );
+    let mut j = job("true", 1);
+    j.inputs_from = vec![1];
+    assert!(c.submit(j).await.is_err());
+    assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // Jobs without dependencies still go through.
+    assert_eq!(c.submit(job("true", 1)).await.unwrap(), (7, 1));
+    assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

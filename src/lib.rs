@@ -18,6 +18,7 @@
 pub mod artifacts;
 pub mod client;
 pub mod coordinator;
+pub mod dependencies;
 pub mod hub;
 pub mod persist;
 pub mod protocol;

@@ -96,6 +96,9 @@ impl Client {
         job: JobSpec,
         request_id: Option<String>,
     ) -> Result<(JobId, usize)> {
+        if !job.after.is_empty() || !job.inputs_from.is_empty() {
+            self.require_dependencies()?;
+        }
         match self.request(Msg::Submit { job, request_id }).await? {
             Msg::Submitted { id, tasks } => Ok((id, tasks)),
             other => bail!("unexpected reply: {other:?}"),
@@ -168,6 +171,20 @@ impl Client {
             bail!(
                 "this coordinator does not support artifacts (--input, --collect, fetch); \
                  it must run ComputeMesh 1.1 or newer"
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless the coordinator announced the `dependencies` feature:
+    /// an older coordinator would drop `after` / `inputs_from` and run the
+    /// job at once, before its dependencies finished.
+    pub fn require_dependencies(&self) -> Result<()> {
+        if !self.supports(features::DEPENDENCIES) {
+            bail!(
+                "this coordinator does not support job dependencies (--after, --inputs-from); \
+                 it would run the job immediately. Upgrade the coordinator to a ComputeMesh \
+                 release with dependency support"
             );
         }
         Ok(())
