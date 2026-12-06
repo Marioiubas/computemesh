@@ -1025,7 +1025,17 @@ async fn concurrent_uploads_of_the_same_new_blob_all_succeed() {
     let mut b = c.data_connector().connect().await.unwrap();
     // A sends 1 MiB and stalls...
     let (pa, go, a_offset) = gated_put(a, data.clone());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait until the hub has really started A's upload (it asked A for an
+    // offset and holds a reservation). A fixed sleep was flaky under load:
+    // B could finish first and A would never be asked for an offset.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while a_offset.lock().unwrap().is_none() || m.hub.stats().unwrap().active_uploads == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "A's upload never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     // ...while B uploads the whole blob from the start, independently.
     let bytes = data.clone();
     let b_offset = Arc::new(std::sync::Mutex::new(None));
@@ -1083,7 +1093,21 @@ async fn concurrent_uploads_of_the_same_new_blob_all_succeed() {
     let d = Digest::of_bytes(&data);
     let conn = c.data_connector().connect().await.unwrap();
     let (pa, go, _) = gated_put(conn, data.clone());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait until the hub has written A's first 1 MiB to its temp file. A
+    // fixed sleep was flaky under load: the connection could be dropped
+    // before any byte arrived, and the resume then rightly started at 0.
+    let tmp_dir = m.hub.store.root().join("tmp");
+    let received = move || {
+        std::fs::read_dir(&tmp_dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok()?.metadata().ok())
+                    .map(|md| md.len())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    };
+    wait_for("1 MiB of the upload has arrived", || received() >= 1 << 20).await;
     pa.abort(); // the connection drops after 1 MiB
     drop(go);
     let hub = m.hub.clone();

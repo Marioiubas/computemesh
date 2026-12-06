@@ -719,9 +719,12 @@ pub async fn write_chunk<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> Resul
     let fut = async {
         w.write_u32(data.len() as u32).await?;
         w.write_all(data).await?;
-        if data.is_empty() {
-            w.flush().await?;
-        }
+        // Flush every chunk, not just the final empty one: otherwise the
+        // tail of a chunk can sit in the TLS buffer while the sender's
+        // source stalls, so the receiver neither sees progress nor can
+        // resume from it after a drop. Chunks are up to 1 MiB, so the cost
+        // is negligible.
+        w.flush().await?;
         anyhow::Ok(())
     };
     match tokio::time::timeout(WRITE_TIMEOUT, fut).await {
