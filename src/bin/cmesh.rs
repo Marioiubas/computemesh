@@ -527,6 +527,9 @@ async fn run(cli: Cli) -> Result<i32> {
             command,
         } => {
             let (start, end) = parse_range(&range)?;
+            if let Some(warning) = quoting_warning(&command) {
+                eprintln!("{warning}");
+            }
             let command = command.join(" ");
             let env = env
                 .iter()
@@ -1094,6 +1097,27 @@ async fn connect(conn: &Conn) -> Result<Client> {
     Client::connect(&conn.coordinator, &fp, &conn.token).await
 }
 
+/// The task command is one shell string: the words after `--` are joined
+/// with spaces (as `ssh host cmd ...` does), so quotes the local shell
+/// removed are not restored. When a word other than the first contains
+/// whitespace, that is almost always a quoted argument that will be split
+/// again on the worker, e.g. `sh -c 'sleep 1; echo hi'` runs `sh -c sleep`.
+fn quoting_warning(words: &[String]) -> Option<String> {
+    if words.len() < 2
+        || !words[1..]
+            .iter()
+            .any(|w| w.chars().any(char::is_whitespace))
+    {
+        return None;
+    }
+    Some(format!(
+        "warning: the command runs as one shell string, `{}`; quotes around \
+         arguments are not kept. To keep them, pass the whole command as one \
+         quoted argument, e.g. cmesh submit -- 'sh -c \"sleep 1; echo {{i}}\"'",
+        words.join(" ")
+    ))
+}
+
 fn parse_range(s: &str) -> Result<(i64, i64)> {
     let parse = |x: &str| {
         x.trim()
@@ -1245,6 +1269,17 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoting_warning_only_for_split_arguments() {
+        let w = |v: &[&str]| quoting_warning(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // One quoted string, or plain words: nothing is lost.
+        assert_eq!(w(&["sleep 1; echo {i}"]), None);
+        assert_eq!(w(&["blender", "-b", "scene.blend", "-f", "{i}"]), None);
+        // A quoted argument with spaces is split again on the worker.
+        let msg = w(&["sh", "-c", "sleep 1; echo {i}"]).unwrap();
+        assert!(msg.contains("`sh -c sleep 1; echo {i}`"), "{msg}");
+    }
 
     #[test]
     fn byte_sizes() {

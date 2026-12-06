@@ -1,5 +1,10 @@
 # ComputeMesh
 
+[![CI](https://github.com/Marioiubas/computemesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Marioiubas/computemesh/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/computemesh.svg)](https://crates.io/crates/computemesh)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
+
 **Turn the computers you already own into one compute cluster for batch
 jobs.**
 
@@ -11,6 +16,10 @@ and tells you what failed and why.
 ```bash
 cmesh submit -r 1:300 --wait -- blender -b scene.blend -o //out/ -f {i}
 ```
+
+<p align="center">
+  <img src="docs/img/demo.svg" width="860" alt="Terminal recording: cmesh submit spreads 48 one-second tasks over three workers with 4 slots each and finishes in 4.1 seconds, then cmesh status lists the workers and jobs">
+</p>
 
 Since 1.1 jobs can carry their own files: inputs are uploaded once,
 cached on every worker, copied into a fresh workspace per task, and the
@@ -53,11 +62,26 @@ Execution is **at-least-once**: a task can run twice, so make tasks
 idempotent (write `frame_{i}.png`, don't append to a shared file). See
 [failure semantics](docs/failure-semantics.md).
 
-## Quick start
+## Install
+
+One binary, `cmesh`, for every role. Install it on each machine:
 
 ```bash
-cargo install --path .          # or: cargo build --release (Rust 1.88+)
+# Linux (x86_64, arm64 incl. Raspberry Pi) and macOS: prebuilt binary,
+# checked against the release's SHA-256, installed to ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Marioiubas/computemesh/main/install.sh | sh
+
+# Any platform with Rust 1.88+
+cargo install computemesh
 ```
+
+Windows: download `cmesh-<version>-x86_64-pc-windows-msvc.zip` from the
+[releases page](https://github.com/Marioiubas/computemesh/releases). To
+read the installer before running it, download
+[`install.sh`](install.sh) first; `CMESH_VERSION` and `CMESH_INSTALL_DIR`
+change what and where it installs.
+
+## Quick start
 
 **1. Start a coordinator** on any one machine:
 
@@ -161,9 +185,25 @@ $ cmesh cancel 3                    # drop pending tasks, kill running ones
 
 The output above is from a real run with two workers on one machine (the
 coordinator banner has its address and state path changed, and long values
-shortened with `…`). The examples in [`examples/`](examples/) go further: a
-[Monte Carlo estimate of pi](examples/monte-carlo-pi/) and a
-[parameter sweep](examples/parameter-sweep/).
+shortened with `…`).
+
+## Examples
+
+Each example starts its own local coordinator and two workers, runs, checks
+its result and cleans up; its README shows the same commands against a real
+mesh.
+
+| Example | What it shows |
+|---|---|
+| [Blender render farm](examples/blender-render-farm/) | Renders an animation one frame per task with the `.blend` shipped as an input, then a dependent job builds a contact sheet from the fetched frames (below) |
+| [Python hyper-parameter sweep](examples/python-sweep/) | Trains a model per grid point, collects each result as JSON, and ranks them in a final job that starts when the sweep succeeds |
+| [Pipeline](examples/pipeline/) | `--after` and `--inputs-from`, and how a failure cancels the jobs that depend on it |
+| [Render-like](examples/render-like/) | A Blender-shaped job using only `sh` and `awk`, so it runs anywhere |
+| [Monte Carlo pi](examples/monte-carlo-pi/) and [parameter sweep](examples/parameter-sweep/) | Stdout-only jobs: no inputs or outputs to move |
+
+<p align="center">
+  <img src="docs/img/blender-contact-sheet.jpg" width="640" alt="Contact sheet of eight frames rendered by the Blender render farm example: a gold monkey head among coloured cubes and spheres, seen from a camera orbiting the scene">
+</p>
 
 ## GPUs
 
@@ -328,6 +368,13 @@ and `-t` from `CMESH_WORKER_TOKEN`. `CMESH_STATE_DIR` sets the
 coordinator's state directory and `CMESH_LOG=debug` turns on verbose logs.
 `cmesh <command> --help` shows everything.
 
+**The task command is one shell string.** The words after `--` are joined
+with spaces and run by `sh -c` (`cmd /C` on Windows), the way `ssh host
+cmd` works, so quotes your shell removed are not restored:
+`cmesh submit -- sh -c 'sleep 1; echo {i}'` runs `sh -c sleep 1; echo {i}`.
+Quote the whole command instead: `cmesh submit -- 'sleep 1; echo {i}'`.
+`cmesh submit` warns when it sees an argument this would split.
+
 ## How it works
 
 ```text
@@ -408,6 +455,21 @@ Windows end-to-end suite (`tests/windows.rs`) covers process-tree cleanup;
 the broader scheduling and failure tests in `tests/mesh.rs` run on Unix
 only.
 
+## How it compares
+
+ComputeMesh is for one person or a small team with a handful of their own
+machines and a pile of independent tasks. Mature tools cover more ground;
+here is when to pick them instead.
+
+| Tool | Choose it when | Compared with ComputeMesh |
+|---|---|---|
+| **GNU Parallel** (`--sshlogin`) | A one-off fan-out over machines you can SSH into | No SSH access to the workers needed (they connect out to the coordinator); the queue survives crashes of workers and the coordinator, retries failed tasks, and places tasks by CPU, memory and GPU |
+| **Slurm** | You run an HPC cluster: MPI, fair-share between many users, accounting, partitions | One binary and no daemons to configure (no munge, slurmdbd or shared filesystem); runs on macOS and Windows as well as Linux; far fewer scheduling features |
+| **HTCondor** | Cycle-scavenging across a large, multi-owner pool with complex matchmaking policies | Much smaller surface: one command, TLS with a pinned fingerprint, setup in minutes; no matchmaking language or multi-owner policies |
+| **Ray** | Your workload is Python code: distributed functions, actors, a shared object store, ML libraries | Runs any command (Blender, ffmpeg, a C++ binary, a Python script) with no runtime on the workers; no actors or object store |
+| **Nomad / Kubernetes** | You orchestrate long-running services and containers | Built for batch only: no cluster to install, no containers required, task inputs and outputs moved for you |
+| **Celery, RQ and other task queues** | Background jobs inside your own application code | No broker (Redis, RabbitMQ) to run and no code changes: you submit shell commands |
+
 ## Non-goals
 
 ComputeMesh distributes **independent tasks**. It does not pool RAM or VRAM
@@ -420,7 +482,7 @@ deduplication is per whole file, not per changed block.
 ## Development
 
 ```bash
-cargo test                          # 154 unit + 32 end-to-end tests + 3 doctests
+cargo test                          # 213 unit + 57 end-to-end tests + 3 doctests
 cargo clippy --all-targets -- -D warnings
 cargo bench                         # see docs/benchmarks.md
 CMESH_LOG=debug cmesh coordinator   # verbose scheduling logs

@@ -9,6 +9,11 @@ rust-version = "1.88"
 description = "Turn the computers you own into a personal compute cluster: a hardware-aware, fault-tolerant job scheduler."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/Marioiubas/computemesh"
+homepage = "https://github.com/Marioiubas/computemesh"
+# The published crate carries the code, its tests and the docs it links to;
+# CI config, examples' generated output and fuzz/proptest seeds stay in git.
+exclude = ["/.github", "/.claude", "/.claude-flow", "/target", "/proptest-regressions", "/install.sh"]
 keywords = ["distributed", "scheduler", "cluster", "render-farm", "batch"]
 categories = ["command-line-utilities", "concurrency"]
 

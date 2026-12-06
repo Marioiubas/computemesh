@@ -32,6 +32,25 @@ jobs:
           export CMESH="$PWD/target/debug/cmesh"
           OUT="$RUNNER_TEMP/render-out" sh examples/render-like/run.sh
           OUT="$RUNNER_TEMP/pipeline-out" sh examples/pipeline/run.sh 6
+          OUT="$RUNNER_TEMP/sweep-out" sh examples/python-sweep/run.sh
+      # install.sh against a release packaged the way release.yml does it:
+      # a good archive installs, a wrong checksum is refused.
+      - name: Test install.sh
+        run: |
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64) t=x86_64-unknown-linux-gnu ;;
+            Darwin/arm64) t=aarch64-apple-darwin ;;
+            *) echo "no target for this runner"; exit 1 ;;
+          esac
+          rel="$RUNNER_TEMP/rel"; n="cmesh-v0.0.0-$t"
+          mkdir -p "$rel/$n" && cp target/debug/cmesh "$rel/$n/"
+          (cd "$rel" && tar czf "$n.tar.gz" "$n" && shasum -a 256 "$n.tar.gz" > "$n.tar.gz.sha256")
+          export CMESH_VERSION=v0.0.0 CMESH_DOWNLOAD_BASE="file://$rel"
+          CMESH_INSTALL_DIR="$RUNNER_TEMP/bin" sh install.sh
+          "$RUNNER_TEMP/bin/cmesh" --version
+          echo 0000 > "$rel/$n.tar.gz.sha256"
+          if CMESH_INSTALL_DIR="$RUNNER_TEMP/bad" sh install.sh; then echo "tampered archive was installed"; exit 1; fi
+          test ! -e "$RUNNER_TEMP/bad/cmesh"
 
   # Builds and tests with the oldest supported Rust (`rust-version` in
   # Cargo.toml), against the committed Cargo.lock.
