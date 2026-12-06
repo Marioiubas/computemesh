@@ -8,173 +8,124 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
-### Fixed (1.2 review)
+## [1.2.0] - 2026-12-06
 
-- The `cancel_reason` of a job the coordinator cancelled is now stored
-  with the cancel (new `jobs.cancel_reason` column, part of the schema 3
-  migration), so after a restart `cmesh wait` no longer exits 0 for a job
-  that never ran: a job whose `--inputs-from` manifest could not be built,
-  or whose failed dependency retention has deleted. Re-deriving the reason
-  from a retained dependency remains only as a fallback.
-- The `nvidia-smi` 5 s timeout is a real bound: the process group is
-  killed and nothing waits for a wrapper's grandchild or for reaping, so a
-  forking shim or a wedged driver can no longer hang worker start-up.
-- A clean coordinator stop (Ctrl-C, and now SIGTERM on Unix) writes the
-  batched `last_used` times of worker tokens and waits for the commit
-  (`Coordinator::run_until`); dropping `Coordinator::run` also hands them
-  to the storage thread.
-- The scheduler's dependents index no longer grows with jobs that were
-  cancelled and garbage-collected while their dependency kept running.
-- `after` + `inputs_from` may hold at most 128 entries including repeats
-  (previously only distinct ids were counted, so a million duplicates were
-  accepted and re-sorted on every view); both lists are stored sorted and
-  deduplicated.
+**Pipelines and hardware.** Jobs can depend on other jobs and receive their
+outputs, GPUs are scheduled as whole devices, and every machine can have its
+own revocable worker token. Protocol version stays 2: every new field is
+optional, and each feature is announced by the coordinator (`dependencies`,
+`gpus`, `worker_tokens`) and refused by the client when it is missing. The
+database migrates to schema 3 on first start.
+
+### Added
+
+- **Job dependencies.**
+  - `cmesh submit --after JOB` (repeatable): the job is committed at once,
+    but none of its tasks is scheduled until every dependency has finished
+    with every task succeeded. Already succeeded dependencies are satisfied
+    immediately; unknown, deleted or already failed ones are refused at
+    submit (at most 64 distinct dependencies, 128 entries in all). Ids only
+    grow and only existing jobs can be named, so cycles are impossible.
+  - `cmesh submit --inputs-from JOB` (repeatable): `--after` plus the
+    dependency's collected outputs in every task's workspace at
+    `deps/<JOB>/<task index>/<path>`. The coordinator writes one combined
+    input manifest that references the already published blobs (no file is
+    copied) and pins it to the job. Manifest limits apply (1,000,000 files,
+    256 MiB, 1024-byte paths); exceeding them cancels the job with the
+    reason.
+  - If a dependency fails, is cancelled or is missing, its dependents are
+    cancelled, transitively, with a reason (`JobView.cancel_reason`, shown
+    by `cmesh job`, `cmesh status` and `--wait`); `cmesh wait` exits 2. The
+    reason is stored with the cancel and survives restarts.
+  - A waiting job's `blocked_reasons` say `waiting for job 12 (3/10 tasks
+    done)`; it is never reported as unschedulable. `JobView.depends_on`
+    lists the dependencies.
+  - `examples/pipeline/`: render-like → encode, plus a failing branch.
+- **GPUs.**
+  - Workers detect NVIDIA GPUs with `nvidia-smi` (index, name, VRAM; a 5 s
+    timeout that kills the whole process group; no NVML/CUDA dependency)
+    and the Apple Silicon GPU, print them at start, and report them in
+    `NodeInfo.gpus`. `cmesh worker --gpus N|none` and `--gpu-ids 0,2`
+    restrict the inventory, or declare GPUs that cannot be detected (AMD,
+    Intel). Detected GPUs add the tags `gpu` + `cuda` (NVIDIA) or `metal`
+    (Apple).
+  - `cmesh submit --gpus N [--vram MiB]`: each task reserves N whole
+    devices (each with at least that much VRAM) on one worker. Two tasks
+    never share a device, and devices are released exactly like slots and
+    memory. The task sees `CUDA_VISIBLE_DEVICES` and `CMESH_GPUS`, with
+    `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
+  - `blocked_reasons` explain GPU jobs (`needs 2 gpus with 16000 MiB VRAM:
+    no connected worker has them`); `cmesh status` shows each worker's
+    GPUs and which are busy.
+- **Per-worker tokens.**
+  - `cmesh token create [--name NAME] [--expires DURATION]` prints a new
+    worker token (`cmw_<id>_<secret>`, 256-bit secret) once; only its
+    SHA-256 is stored. `cmesh token list` shows ids, names, last use,
+    expiry, revocation and connected workers, never secrets.
+  - `cmesh token revoke <ID|NAME>` takes effect at once: the token is
+    refused, its worker sessions are ended (running tasks requeued as on
+    any disconnect) and their data connections closed. It answers once the
+    revocation is committed; revocations survive restarts.
+  - `cmesh coordinator --no-shared-worker-token` refuses the shared worker
+    token. Migration path: docs/security-model.md.
+  - `cmesh status` shows which token each worker connected with.
+- CI runs the render-like and pipeline examples against the built binary.
+
+### Changed
+
+- Retention keeps a finished job as long as an unfinished job depends on
+  it, so `--max-finished-jobs` can be exceeded temporarily.
+- `cmesh cancel` of a job also cancels the jobs that depend on it, in the
+  same committed batch.
+- A clean coordinator stop (Ctrl-C, and SIGTERM on Unix) commits pending
+  writes before exiting.
 - The coordinator log says why a worker token was refused (malformed,
-  unknown id, wrong secret, revoked, expired, wrong or disabled shared
-  token), as docs/security-model.md promised; the peer still gets the same
-  `invalid token`, and the work done up to the constant-time comparison
-  does not depend on the reason.
-- At most two `--inputs-from` manifests are built at once (they could all
-  start together after a restart, each holding hundreds of MiB).
-- A data connection whose handshake overlapped a `cmesh token revoke` could
-  stay open; it now re-checks the token after attaching to the session's
-  revoke signal. A revoked worker session no longer has results it had
-  queued accepted.
-- Revoked tokens no longer count toward the 10,000-token cap; at most
-  20,000 tokens are kept, and tokens revoked or expired more than 30 days
-  ago are deleted by housekeeping.
-
-### Added
-
-- **GPUs are first-class hardware.** Workers detect NVIDIA GPUs with
-  `nvidia-smi` (index, name, VRAM; 5 s timeout; no NVML/CUDA dependency)
-  and the Apple Silicon GPU, print them at start, and report them in the
-  new `NodeInfo.gpus` with the `gpus` feature.
-  `cmesh worker --gpus N|none` and `--gpu-ids 0,2` restrict the inventory,
-  or declare GPUs ComputeMesh cannot detect (AMD, Intel) when nothing was
-  found. Detected GPUs add the tags `gpu` + `cuda` (NVIDIA) or `metal`
-  (Apple), merged with `--tag`.
-- `cmesh submit --gpus N [--vram MiB]`: each task reserves N whole devices
-  (with at least that much VRAM each) on one worker; two tasks never share
-  a device, and devices are released exactly like slots and memory (on
-  result, cancellation release, disconnect or eviction). The task sees
-  `CUDA_VISIBLE_DEVICES` and `CMESH_GPUS` set to its devices, with
-  `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
-- `blocked_reasons` explains GPU jobs, e.g. `needs 2 gpus with 16000 MiB
-  VRAM: no connected worker has them`; `cmesh status` shows each worker's
-  GPUs and which are busy (`WorkerView.busy_gpus`).
-
-### Compatibility
-
-- Protocol version stays 2; all new fields are optional and omitted when
-  unused. 1.0/1.1 workers lack the `gpus` feature and never receive GPU
-  tasks. The CLI (and `Client::submit_with_id`) refuses GPU jobs unless the
-  coordinator announces `gpus`, since an older coordinator would ignore the
-  fields and run the task anywhere. No database migration.
-- Apple Silicon GPUs report VRAM 0 (unified memory is already offered as
-  worker RAM and is not counted twice), so `--vram` never selects a Mac.
-  Macs get the `metal` tag, not `gpu`, so jobs that used `--require gpu`
-  for CUDA machines do not start landing on upgraded Macs.
-- GPU reservations are bookkeeping, like `--mem`: tasks without `--gpus`
-  are not hidden from GPUs.
-
-### Fixed
-
-- `benches/artifacts.rs` uses `as_chunks_mut` (clippy 1.100's
-**Per-worker credentials.** Each machine can have its own worker token,
-revocable on its own, instead of every machine sharing one. Protocol
-version stays 2; the database migrates to schema 3 on first start.
-
-### Added
-
-- `cmesh token create [--name NAME] [--expires DURATION]` prints a new
-  worker token (`cmw_<id>_<secret>`, 256-bit secret) once; only its
-  SHA-256 is stored, in the new `worker_tokens` table. `cmesh token list`
-  shows id, name, created, last used, expiry, revocation and the workers
-  connected with each token (and those still on the shared token), never
-  secrets. `cmesh token revoke <ID|NAME>` takes effect at once: the token is
-  refused, its live worker sessions are ended (running tasks requeued as on
-  any disconnect) and their data connections closed; it answers once the
-  revocation is committed. Revocations survive restarts; expired tokens'
-  sessions are ended too.
-- `cmesh coordinator --no-shared-worker-token`: refuse the shared worker
-  token, so only per-worker tokens can join. See the migration path in
-  docs/security-model.md.
-- `cmesh status` shows which token each worker connected with
-  (`WorkerView.token`).
-- Coordinator feature `worker_tokens`; the CLI checks it before sending the
-  new `token_*` requests and reports a clear error against an older
-  coordinator.
+  unknown id, wrong secret, revoked, expired, shared token disabled); the
+  peer still gets the same `invalid token`.
 
 ### Security
 
 - Token lookup is by id with a constant-time hash comparison (against a
-  dummy hash for unknown ids): unknown, wrong, revoked, expired and
-  malformed tokens all get the same `invalid token` after the same work.
-  Pre-authentication limits are unchanged.
+  dummy hash for unknown ids), so every kind of bad token gets the same
+  answer after the same work. Pre-authentication limits are unchanged.
 - A worker's data connections must use the same token as its control
-  connection.
-- `last_used` is kept in memory and written in one batched statement at
-  most once a minute, so reconnect storms do not cause write storms.
-
-### Compatibility
-
-- The shared worker token keeps working by default; 1.0/1.1 workers and
-  scripts need no change, and workers accept either kind of token in `-t`.
-- Schema 3 adds the `worker_tokens` table and the `jobs.cancel_reason`
-  column. Older coordinators refuse to open a schema-3 database:
-  downgrading means restoring a backup.
+  connection, and a data connection cannot attach to a session whose token
+  was revoked during its handshake. A revoked session's queued results are
+  not accepted.
+- Revoked tokens do not count toward the 10,000-token cap; tokens revoked
+  or expired more than 30 days ago are deleted (they stay refused).
 
 ### Fixed
 
-- `benches/artifacts.rs` uses `as_chunks_mut` (clippy 1.100
-  `chunks_exact_to_as_chunks`).
-**Job dependencies.** Pipelines such as render → encode no longer need an
-outer script. Protocol version stays 2; the new fields are optional and
-gated by a new `dependencies` feature. Cancel reasons are stored in the
-schema 3 `jobs.cancel_reason` column.
-
-### Added
-
-- `cmesh submit --after JOB` (repeatable): the job is accepted and
-  committed at once, but none of its tasks is scheduled until every
-  dependency has finished with every task succeeded. Already succeeded
-  dependencies are satisfied immediately; unknown, deleted or already
-  failed ones (and more than 64) are refused at submit. Ids only grow and
-  only existing jobs can be named, so cycles are impossible.
-- `cmesh submit --inputs-from JOB` (repeatable): `--after` plus the
-  dependency's collected outputs in every task's workspace at
-  `deps/<JOB>/<task index>/<path>`. The coordinator writes one combined
-  input manifest referencing the already published blobs (no file is
-  copied) and pins it `job:<id>`. Workers without artifact support never
-  get such tasks. Manifest limits apply (1,000,000 files, 256 MiB, 1024-byte
-  paths); exceeding them cancels the job with the reason.
-- If a dependency fails, is cancelled or is missing, the dependent is
-  cancelled with a reason (`JobView.cancel_reason`, shown by `cmesh job`,
-  `cmesh status` and `--wait`), transitively. `cmesh wait` / `submit
-  --wait` exit 2 for such a job.
-- `blocked_reasons` of a waiting job say `waiting for job 12 (3/10 tasks
-  done)` (or `preparing the outputs of job 12 as inputs`); a waiting job is
-  never reported as unschedulable. `JobView.depends_on` lists the
-  dependencies; `cmesh job` prints them.
-- `examples/pipeline/`: render-like → encode with a failing branch.
-
-### Changed
-
-- Retention GC keeps a finished job for as long as an unfinished job
-  depends on it, so `--max-finished-jobs` can be exceeded temporarily.
-- `cmesh cancel` of a job also cancels the jobs depending on it, in the
-  same committed batch.
+- Transfer chunks are flushed one by one. Before, the tail of a chunk
+  could sit in the TLS buffer while the sender's source stalled, so the hub
+  saw no progress and a dropped upload lost that chunk instead of resuming
+  from it. This also made a concurrent-upload test fail about half the
+  time under load.
+- clippy 1.100 lints (`as_chunks` instead of `chunks_exact`).
+- Found by an internal review of 1.2 before release: lost cancel reasons
+  after a restart (so `cmesh wait` exited 0 for a job that never ran), a
+  GPU-detection timeout that a forking `nvidia-smi` wrapper could defeat,
+  unbounded growth of the dependents index, unbounded raw dependency lists,
+  unbounded concurrent `--inputs-from` manifest builds, `last_used` times
+  lost on a clean stop, and the worker-token banner line gaining a
+  ` (shared)` suffix that broke scripts reading it.
 
 ### Compatibility
 
-- `JobSpec.after` / `inputs_from` are `#[serde(default)]` and omitted when
-  empty; the edges are stored inside the job's spec JSON. Everything
-  derived from them (waiting, release, the combined manifest, cancel
-  reasons) is recomputed on restore, including a cancel whose cause was
-  committed just before a crash.
-- A coordinator without `dependencies` would ignore the fields and run the
-  job at once, so the CLI and `Client::submit` refuse to send them to it.
+- 1.0/1.1 workers announce neither `gpus` nor (for 1.0) `artifacts`, so
+  they never receive GPU or `--inputs-from` tasks. 1.0/1.1 clients and the
+  shared worker token keep working unchanged; a per-worker token presented
+  to an older coordinator is simply an `invalid token`.
+- Apple Silicon GPUs report VRAM 0 (unified memory is already offered as
+  worker RAM), so `--vram` never selects a Mac; Macs get `metal`, not
+  `gpu`, so jobs that used `--require gpu` for CUDA machines don't move
+  to upgraded Macs.
+- GPU and memory reservations are scheduler bookkeeping: a task without
+  `--gpus` is not hidden from GPUs.
+- Schema 3 adds the `worker_tokens` table and the `jobs.cancel_reason`
+  column. Older coordinators refuse a schema-3 database: downgrading means
+  restoring a backup.
 
 ## [1.1.0] - 2026-12-05
 

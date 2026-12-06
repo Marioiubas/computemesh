@@ -71,7 +71,7 @@ Practical advice:
 
 ## Per-worker tokens
 
-*(Unreleased.)* Every machine can have its own worker token, so retiring or
+*(1.2.)* Every machine can have its own worker token, so retiring or
 losing one machine never means re-keying the others:
 
 ```sh

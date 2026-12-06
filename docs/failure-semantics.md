@@ -178,7 +178,7 @@ cancelled with it, in the same committed batch (see below).
 
 ### A dependency fails, is cancelled, or disappears
 
-*(Unreleased, `cmesh submit --after J` / `--inputs-from J`.)* A dependent
+*(1.2, `cmesh submit --after J` / `--inputs-from J`.)* A dependent
 job is accepted and committed at once, but none of its tasks is scheduled
 until **every** dependency has finished with **every** task succeeded.
 Retries count: a dependency whose failed task succeeds on its second

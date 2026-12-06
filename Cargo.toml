@@ -1,6 +1,6 @@
 [package]
 name = "computemesh"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 # Real floor of the locked dependency graph: rcgen 0.14.11 (a normal
 # dependency), proptest 1.12 and time 0.3.55 declare 1.88. Checked in CI by
