@@ -8,20 +8,6 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
-### Added
-
-- `install.sh`: installs a release binary on Linux (x86_64, arm64) and
-  macOS after checking its SHA-256; tested in CI.
-- Release binaries for Linux arm64 (Raspberry Pi 4/5 and other 64-bit ARM
-  boards). Linux binaries are now built on Ubuntu 22.04 so they run on
-  glibc 2.35 and newer (Debian 12, Ubuntu 22.04).
-- `cmesh submit` warns when an argument after `--` contains spaces: the
-  command is one shell string, so `sh -c 'a; b'` would run `sh -c a; b`.
-- Examples: a Blender render farm and a Python hyper-parameter sweep.
-- README: install instructions, a demo, and a comparison with GNU Parallel,
-  Slurm, HTCondor, Ray, Nomad/Kubernetes and task queues.
-- crates.io metadata, so the crate can be published as `computemesh`.
-
 ## [1.2.0] - 2026-12-06
 
 **Pipelines and hardware.** Jobs can depend on other jobs and receive their
@@ -84,6 +70,17 @@ database migrates to schema 3 on first start.
     token. Migration path: docs/security-model.md.
   - `cmesh status` shows which token each worker connected with.
 - CI runs the render-like and pipeline examples against the built binary.
+- `install.sh`: installs a release binary on Linux (x86_64, arm64) and
+  macOS after checking its SHA-256; tested in CI.
+- Release binaries for Linux arm64 (Raspberry Pi 4/5 and other 64-bit ARM
+  boards). Linux binaries are now built on Ubuntu 22.04 so they run on
+  glibc 2.35 and newer (Debian 12, Ubuntu 22.04).
+- `cmesh submit` warns when an argument after `--` contains spaces: the
+  command is one shell string, so `sh -c 'a; b'` would run `sh -c a; b`.
+- Examples: a Blender render farm and a Python hyper-parameter sweep.
+- README: install instructions, a demo, and a comparison with GNU Parallel,
+  Slurm, HTCondor, Ray, Nomad/Kubernetes and task queues.
+- crates.io metadata, so the crate can be published as `computemesh`.
 
 ### Changed
 
