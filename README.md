@@ -64,11 +64,12 @@ $ cmesh coordinator
 ComputeMesh coordinator listening on 0.0.0.0:7878 (TLS, epoch 1, state in /home/me/.computemesh)
 
   fingerprint:  sha256:d3a661fa9739a509af5527529d0be131723f6f286a8c5367075c2f60bfb98f7a
-  worker token: w_<worker-token>
+  worker token: w_<worker-token> (shared)
   admin token:  a_<admin-token>
 
 Join a machine:
   cmesh worker -c <this-host>:7878 -f sha256:d3a661fa… -t w_<worker-token>
+  (or give each machine its own, revocable token: cmesh token create --name <machine>)
 
 Use the mesh:
   export CMESH_COORDINATOR=<this-host>:7878 CMESH_FINGERPRINT=sha256:d3a661fa… CMESH_ADMIN_TOKEN=a_<admin-token>
@@ -93,6 +94,22 @@ cmesh worker --slots 6 --memory 32000 --tag gpu # 6 slots, offer 32 GB, tagged
 
 or, without environment variables:
 `cmesh worker -c 192.168.1.10:7878 -f sha256:d3a6… -t w_<worker-token>`.
+
+**Better: one token per machine.** The shared worker token is convenient,
+but revoking it means re-keying every machine. Instead, issue each machine
+its own token (with the admin token, from anywhere the CLI runs) and pass
+that as `CMESH_WORKER_TOKEN`; workers need no other change:
+
+```bash
+cmesh token create --name tower            # prints cmw_… once; only a hash is kept
+cmesh token create --name laptop --expires 30d
+cmesh token list                           # who uses which token (never secrets)
+cmesh token revoke laptop                  # disconnects it now; its tasks are requeued
+```
+
+Once every machine has its own token, restart the coordinator with
+`--no-shared-worker-token` to refuse the shared one (see
+[docs/security-model.md](docs/security-model.md#migrating-off-the-shared-worker-token)).
 
 **3. Submit work** with the admin token. `{i}` is replaced by the task index
 and `{job}` by the job id:
@@ -224,8 +241,9 @@ and 1.1 in any combination. Details:
 
 | Command | Purpose | Key options |
 |---|---|---|
-| `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G) |
-| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces` |
+| `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--no-shared-worker-token`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G) |
+| `cmesh token create\|list\|revoke` | Per-worker tokens | `create [--name NAME] [--expires 30d]` (prints the token once), `list`, `revoke <ID\|NAME>` |
+| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (shared or per-worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces` |
 | `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G) |
 | `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
 | `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |
@@ -303,7 +321,10 @@ tasks it is given, and can report false results or outputs for them). All
 traffic is TLS 1.3 and clients refuse a coordinator whose certificate
 doesn't match the pinned fingerprint. There is no sandboxing and no
 multi-tenant isolation; run workers under an account whose rights you are
-happy to hand to every admin. Revoke leaked tokens with `cmesh coordinator --rotate-credentials`.
+happy to hand to every admin. Give each machine its own worker token
+(`cmesh token create`) so one can be revoked (`cmesh token revoke`) without
+touching the others; rotate the shared and admin tokens with `cmesh
+coordinator --rotate-credentials`.
 Full details, including the lack of post-quantum key exchange:
 [docs/security-model.md](docs/security-model.md). To report a vulnerability,
 see [SECURITY.md](SECURITY.md).

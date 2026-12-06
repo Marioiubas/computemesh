@@ -44,14 +44,17 @@ toolchain to build; it may become an option in 1.x.
 
 ## Credentials: worker token vs admin token
 
-`cmesh coordinator` prints two 128-bit random tokens:
+`cmesh coordinator` prints two 128-bit random tokens: the shared worker
+token and the admin token. Machines can instead (or as well) be given their
+own revocable worker tokens, see [Per-worker tokens](#per-worker-tokens);
+they grant exactly what the shared worker token grants.
 
-| | Worker token (`w_…`) | Admin token (`a_…`) |
+| | Worker token (`w_…` shared, or `cmw_…` per worker) | Admin token (`a_…`) |
 |---|---|---|
 | Used by | `cmesh worker` (`-t` / `CMESH_WORKER_TOKEN`) | `cmesh submit/status/job/wait/cancel` (`-t` / `CMESH_ADMIN_TOKEN`) |
 | Permits | Joining the mesh, receiving tasks, reporting results for tasks assigned to that connection | Submitting jobs (= running any command on every worker), reading status and task output, cancelling jobs |
 | Does not permit | Submitting, reading status or other workers' output, cancelling | Joining as a worker |
-| If leaked | An attacker can join, **receive the commands, environment and input files of jobs it is assigned**, and fail or fake the results (and outputs) of those tasks. It cannot run commands on your machines or read other tasks' inputs. | An attacker can run any command on every worker. Treat it like an SSH private key. |
+| If leaked | An attacker can join, **receive the commands, environment and input files of jobs it is assigned**, and fail or fake the results (and outputs) of those tasks. It cannot run commands on your machines or read other tasks' inputs. A leaked per-worker token is revoked on its own (`cmesh token revoke`). | An attacker can run any command on every worker, and can also issue worker tokens for itself. Treat it like an SSH private key. |
 
 Tokens are compared in constant time. A wrong token, or a worker token used
 as an admin token (or the reverse), is rejected with `invalid token`.
@@ -61,9 +64,96 @@ Practical advice:
 * Pass tokens through the environment variables rather than `-t`:
   command-line arguments are visible to other local users in `ps`. Workers
   do not pass `CMESH_*` variables on to tasks (see below).
-* Give the worker token to machines and the admin token only to people.
+* Give worker tokens to machines and the admin token only to people;
+  prefer one per-worker token per machine.
 * The coordinator prints both tokens on every start, so don't run it where
   its stdout is logged somewhere less protected than the state directory.
+
+## Per-worker tokens
+
+*(Unreleased.)* Every machine can have its own worker token, so retiring or
+losing one machine never means re-keying the others:
+
+```sh
+cmesh token create --name render-01 [--expires 90d]   # prints cmw_… once
+cmesh token list                                      # never prints secrets
+cmesh token revoke render-01                          # or its id
+```
+
+* **Format.** `cmw_<id>_<secret>`: a 48-bit random id (12 hex characters,
+  not secret: it is how `token list`, `status` and the logs refer to the
+  token) and a 256-bit random secret (64 hex characters).
+* **Storage.** Only the SHA-256 of the whole token is kept (in memory and
+  in the `worker_tokens` table of `state.db`); the token is shown once, by
+  `cmesh token create`, and cannot be recovered. No slow password KDF
+  (bcrypt, scrypt, Argon2) is used, on purpose: those make guessing
+  *low-entropy, human-chosen* passwords expensive after a database leak. A
+  256-bit random secret cannot be guessed at any hash speed (2^255 tries
+  on average), so a single SHA-256 is as safe as any KDF here and keeps the
+  handshake cheap. Someone who reads `state.db` learns token ids, names and
+  times, not usable tokens (but such a reader also has `credentials.json`,
+  see below).
+* **Verification without a timing oracle.** The token is looked up by its
+  id (a hash-map access whose timing depends only on the id, which is not
+  secret); the SHA-256 of the presented token is then compared in constant
+  time with the stored hash, or with a random dummy hash if the id is
+  unknown or the token is malformed. Whether the token is revoked or
+  expired is checked after that comparison. An unknown id, a known id with
+  a wrong secret, a revoked, an expired and a malformed token therefore do
+  the same work and all get the same `Rejected { "invalid token" }` as any
+  other wrong token. (The coordinator's own log says which it was.) Tokens
+  that do not start with `cmw_` are compared, in constant time, with the
+  shared token only.
+* **Same limits as before.** Token checks happen after the unchanged
+  pre-authentication limits (per-IP and global handshake caps, 5 s
+  deadline, 64 KiB hello), so per-worker tokens add no new unauthenticated
+  cost.
+* **Revocation is immediate.** `cmesh token revoke` first marks the token
+  revoked in memory (new connections are refused from that moment), then
+  ends every worker session that authenticated with it (its running tasks
+  are requeued exactly as on any worker disconnect, under the usual lease
+  and loss rules) and closes that worker's data connections, including
+  uploads or downloads in progress, and finally commits the revocation;
+  the command answers only once the revocation is on disk and the sessions
+  are torn down. If the commit fails, the token stays refused until the
+  coordinator restarts and the command reports an error: run it again.
+  Revocations survive restarts. A disconnected worker's reconnect is
+  refused, so `cmesh worker` exits with `invalid token`.
+* **Expiry** (`--expires`) is checked at every authentication; when a token
+  expires, the coordinator also ends its live sessions (within a
+  housekeeping tick, at most a few seconds).
+* **Data connections** of a worker must present the token its control
+  connection used (plus that connection's session secret, as before), so a
+  worker cannot borrow another machine's token for its uploads.
+* **`last_used`** is the time of the last successful authentication of the
+  token (worker or data connection). It is updated in memory at once but
+  written to disk at most once a minute, in one batched statement, so a
+  storm of reconnects cannot turn into a storm of writes. After a crash
+  the stored value may be up to a minute old.
+* **Creation is durable** before the token is shown or usable; at most
+  10,000 tokens (including revoked ones) can exist.
+* **Names** (`--name`, 1–64 of `[A-Za-z0-9._-]`) are unique among tokens
+  that are not revoked; a retired machine's name can be reused by its
+  replacement. Revoke by id to be unambiguous.
+* `cmesh status` shows which token each worker connected with; `cmesh
+  token list` shows the workers connected with each token and those still
+  using the shared token.
+
+### Migrating off the shared worker token
+
+The shared worker token keeps working by default, so 1.0/1.1 workers and
+scripts are unaffected by an upgrade. To move to per-worker tokens:
+
+1. Upgrade the coordinator (the database migrates to schema 3 on start).
+2. For each machine, `cmesh token create --name <machine>` and restart its
+   `cmesh worker` with that token in `CMESH_WORKER_TOKEN` (`-t`). Workers
+   need no upgrade: a 1.0/1.1 worker sends any token it is given.
+3. Check `cmesh token list`: the "shared worker token … used by" line
+   names the machines still on the shared token.
+4. Restart the coordinator with `--no-shared-worker-token`. The shared
+   token is then refused like any wrong token (`credentials.json` keeps it,
+   so dropping the flag re-enables it). Optionally also
+   `--rotate-credentials` once, so the old shared token is gone for good.
 
 ## What tasks can see of the worker's environment
 
@@ -113,7 +203,7 @@ to the coordinator (same pinned certificate), described in
   cannot learn whether the hub holds some other job's input or output
   (for example by hashing guessed file contents) without uploading those
   exact bytes, and cannot pin other blobs to keep them from GC.
-* The session secret matters because all workers share one token and
+* The session secret matters because workers may share one token and
   worker ids and leases are sequential: without it, any worker could name
   another worker's lease. A worker therefore cannot download another job's
   inputs, upload candidates for another lease, or (by reporting a stale
@@ -155,10 +245,15 @@ sandbox (see [WORKSPACE_SEMANTICS.md](WORKSPACE_SEMANTICS.md)).
 
 ## Rotation and revocation
 
-* **Tokens:** restart the coordinator with `cmesh coordinator
-  --rotate-credentials`. Both tokens are replaced; every worker and client
-  must be given the new ones. Revocation is all-or-nothing per role: there
-  is no way to revoke one worker while keeping the others.
+* **One machine:** `cmesh token revoke <ID|NAME>` for a machine that has
+  its own token; takes effect at once, no restart (see
+  [Per-worker tokens](#per-worker-tokens)).
+* **Shared and admin tokens:** restart the coordinator with `cmesh
+  coordinator --rotate-credentials`. Both are replaced; every worker still
+  on the shared token and every client must be given the new ones.
+  Per-worker tokens are not affected. **After an admin-token leak**, also
+  review `cmesh token list` and revoke every token you did not create:
+  the admin token can issue worker tokens.
 * **Certificate:** stop the coordinator, delete
   `coordinator-cert.pem` and `coordinator-key.pem` from the state
   directory, start it again. It generates a new identity and prints the new
@@ -178,7 +273,7 @@ The state directory (default `~/.computemesh`, `--state-dir` /
 | `coordinator-key.pem` | 0600, set at creation | TLS private key (secret) |
 | `credentials.json` | 0600, set at creation | Both tokens in plain text (secret) |
 | `coordinator-cert.pem` | 0644 | Public certificate |
-| `state.db` (+ `-wal`, `-shm`) | default umask | Jobs, commands, environment variables, task output tails |
+| `state.db` (+ `-wal`, `-shm`) | default umask | Jobs, commands, environment variables, task output tails; per-worker token ids, names, times and SHA-256 hashes (not the tokens) |
 | `artifacts/` | default umask; blobs 0444 | 1.1: every job's input and output files, in plain text (not encrypted at rest) |
 
 The coordinator warns at start if the key file is readable by others.
@@ -238,8 +333,9 @@ ComputeMesh 1.x deliberately does **not** provide:
   the admin token can see, and cancel, every job and its output.
 * **Resource enforcement.** `--mem` and `--cpus` are scheduling
   reservations, not cgroups or OS limits.
-* **Per-worker identity.** Workers share one token; a worker cannot be
-  revoked individually and is not authenticated by certificate.
+* **Certificate-based worker identity.** Workers authenticate with bearer
+  tokens (shared, or one per machine and individually revocable), not
+  client certificates; a stolen token works from any host until revoked.
 * **Post-quantum key exchange** (see above).
 * **Containment of a hostile task.** The worker kills a task's process
   tree on timeout, cancel and disconnect (a process group on Unix, a Job

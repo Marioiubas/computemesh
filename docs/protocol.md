@@ -50,17 +50,26 @@ A clean EOF between frames ends the connection normally. A malformed frame
 ```text
 client/worker                                  coordinator
      |------------- TCP + TLS 1.3 (pinned) ------------->|
-     |-- HelloWorker{version, token, info}  ------------>|  (worker token)
+     |-- HelloWorker{version, token, info}  ------------>|  (shared or per-worker token)
      |   or HelloClient{version, token}                  |  (admin token)
      |<------------- Welcome{id} or Rejected{reason} ----|
 ```
 
 The coordinator checks, in order: the frame is a hello; the token matches
-the role (worker token for `HelloWorker`, admin token for `HelloClient`,
-constant-time comparison); `version == PROTOCOL_VERSION`. Any failure is
-answered with `Rejected { reason }` and the connection is closed. Reasons
-are `"invalid token"`, `"expected hello"`, or
+the role (a worker token for `HelloWorker`, the admin token for
+`HelloClient`, constant-time comparison); `version == PROTOCOL_VERSION`. Any
+failure is answered with `Rejected { reason }` and the connection is closed.
+Reasons are `"invalid token"`, `"expected hello"`, or
 `"protocol version N unsupported (coordinator speaks 2)"`.
+
+A worker token is either the shared worker token (`w_…`, from
+`credentials.json`; refused when the coordinator runs with
+`--no-shared-worker-token`) or a per-worker token `cmw_<id>_<secret>`
+(12 + 64 lowercase hex characters) issued by `token_create`. Every way a
+per-worker token can fail (unknown id, wrong secret, revoked, expired,
+malformed) gives the same `"invalid token"`; see
+[security-model.md](security-model.md#per-worker-tokens). The worker side
+of the protocol is unchanged: it sends whatever `-t` holds.
 
 `Welcome.id` is the worker id for this connection (a new id on every
 connection, never reused within one coordinator run) and `0` for clients.
@@ -78,6 +87,7 @@ like 1.0.0":
 | `idempotent_submit` | `submit.request_id` is honoured | The key is ignored; do not retry a submit automatically |
 | `blocked_reasons` | `JobView.blocked_reasons` is filled in | Only the generic `no_eligible_worker` flag |
 | `artifacts` (1.1) | Artifact store: `HelloData` data connections, `ArtifactStatus`/`ArtifactGc`, `JobSpec.inputs`/`collect`/`max_output_bytes`, `TaskResult.outputs`, `JobQuery.offset`, `Welcome.session` for workers | Refuse `--input`, `--collect`, `fetch`, `artifacts`: a 1.0 coordinator would drop the fields (and close the connection on the new message types) |
+| `worker_tokens` (unreleased) | Per-worker tokens: `cmw_…` tokens accepted in `HelloWorker`/`HelloData`, `TokenCreate`/`TokenList`/`TokenRevoke`, `WorkerView.token` | Refuse `cmesh token …` with a clear error before sending anything (an older coordinator would close the connection on the new message types); `status` shows no TOKEN column |
 
 Workers announce their own capabilities in `NodeInfo.features` (1.1+,
 default `[]`); today only `artifacts`, which makes them eligible for jobs
@@ -117,6 +127,12 @@ Direction: **W** worker, **C** coordinator, **A** admin client (`cmesh`).
 | `artifact_status_report` | C → A | `stats: ArtifactStats` | `blob_count`, `total_bytes`, `max_total_bytes`, `reserved_bytes`, `active_uploads`, `uploaded_bytes`, `uploaded_blobs`, `downloaded_bytes`, `data_connections` (counters since start) |
 | `artifact_gc` | A → C | `min_idle_secs: u64` (1.1) | Delete every unpinned hub blob idle at least that long |
 | `artifact_gc_report` | C → A | `deleted`, `freed_bytes`, `remaining_bytes` | |
+| `token_create` | A → C | `name: string?`, `expires_secs: u64?` (both omitted when absent; `worker_tokens`) | Issue a per-worker token. `name`: 1–64 of `[A-Za-z0-9._-]`, not 12 hex characters, unique among non-revoked tokens. `expires_secs`: 1 s to 100 years from now |
+| `token_created` | C → A | `token: string`, `info: WorkerTokenInfo` | Sent only after the token is **committed**; the only time the token is ever sent (only its SHA-256 is stored) |
+| `token_list` | A → C | none (`worker_tokens`) | List per-worker tokens |
+| `token_list_report` | C → A | `tokens: [WorkerTokenInfo]` (oldest first), `shared_token_enabled: bool`, `shared_token_workers: [WorkerRef]` | Never contains a secret or hash |
+| `token_revoke` | A → C | `token: string` (`worker_tokens`) | Revoke by id, by the name of a non-revoked token, or by a full token string. The token is refused at once, every worker session using it is ended (its running tasks requeued as on any disconnect) and its data connections closed. Repeating it with the id is harmless |
+| `token_revoked` | C → A | `info: WorkerTokenInfo`, `disconnected: usize` | Sent after the revocation is **committed** and the ended sessions were torn down (up to 5 s) |
 
 Data-connection requests and replies (`missing`, `missing_reply`,
 `put_blob`, `put_manifest`, `upload_offset`, `stored`, `get_blob`,
@@ -184,7 +200,15 @@ aborted, or never started), `duration_ms`,
 it verified; see [failure-semantics.md](failure-semantics.md#outputs).
 
 `WorkerView`: `id`, `info`, `addr`, `busy_slots`, `reserved_mem_mb`,
-`running`, `completed`, `failed`, `connected_secs`.
+`running`, `completed`, `failed`, `connected_secs`, and with
+`worker_tokens` `token: {id, name?}?`: the per-worker token the worker
+connected with (omitted for the shared worker token).
+
+`WorkerTokenInfo`: `id`, `name?`, `created_ms`, `last_used_ms?` (last
+successful authentication; written to disk in batches, see
+[security-model.md](security-model.md#per-worker-tokens)), `expires_ms?`,
+`revoked_ms?` (all Unix milliseconds, omitted when null), `workers:
+[WorkerRef]` (connected now). `WorkerRef`: `id`, `name`.
 
 `JobView`: `id`, `name`, `total`, `pending`, `running`, `succeeded`,
 `failed`, `cancelled`, `elapsed_ms`, `finished`, `no_eligible_worker`
@@ -250,7 +274,10 @@ optional fields: `welcome.features`, `submit.request_id`, `JobView.durable`
 and `JobView.blocked_reasons`. 1.1 stays on version 2: optional fields
 (`NodeInfo.features`, `Welcome.session`, the artifact fields of `JobSpec`,
 `TaskSpec` and `TaskResult`, `JobQuery.offset`) plus new message types that
-are only sent after `artifacts` was announced.
+are only sent after `artifacts` was announced. Per-worker tokens (after
+1.1) stay on version 2: the optional `WorkerView.token` and the `token_*`
+messages, sent only after `worker_tokens` was announced. A per-worker token
+presented to an older coordinator is simply an `invalid token`.
 
 **Compatibility of 1.1 with 1.0.x**, for jobs without artifacts:
 
@@ -283,7 +310,8 @@ are only sent after `artifacts` was announced.
 The on-disk SQLite schema is versioned separately (`PRAGMA user_version`)
 with forward-only migrations; a 1.x coordinator refuses a database written
 by a newer schema instead of misreading it. Schema 1 = 1.0.0; schema 2 =
-1.0.1 (adds the `submissions` table of idempotency keys). 1.1 needs no
+1.0.1 (adds the `submissions` table of idempotency keys); schema 3 = the
+release after 1.1 (adds the `worker_tokens` table). 1.1 needs no
 migration: job specs and task results are stored as JSON and gain only
 optional fields, and artifact pins live in the store's own
 `<state_dir>/artifacts/index.db`. (A 1.0.1 coordinator can open a 1.1

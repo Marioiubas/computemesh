@@ -6,6 +6,56 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html): within
 1.x the CLI, the wire protocol (see [docs/protocol.md](docs/protocol.md)) and
 the failure semantics only change in backward-compatible ways.
 
+## [Unreleased]
+
+**Per-worker credentials.** Each machine can have its own worker token,
+revocable on its own, instead of every machine sharing one. Protocol
+version stays 2; the database migrates to schema 3 on first start.
+
+### Added
+
+- `cmesh token create [--name NAME] [--expires DURATION]` prints a new
+  worker token (`cmw_<id>_<secret>`, 256-bit secret) once; only its
+  SHA-256 is stored, in the new `worker_tokens` table. `cmesh token list`
+  shows id, name, created, last used, expiry, revocation and the workers
+  connected with each token (and those still on the shared token), never
+  secrets. `cmesh token revoke <ID|NAME>` takes effect at once: the token is
+  refused, its live worker sessions are ended (running tasks requeued as on
+  any disconnect) and their data connections closed; it answers once the
+  revocation is committed. Revocations survive restarts; expired tokens'
+  sessions are ended too.
+- `cmesh coordinator --no-shared-worker-token`: refuse the shared worker
+  token, so only per-worker tokens can join. See the migration path in
+  docs/security-model.md.
+- `cmesh status` shows which token each worker connected with
+  (`WorkerView.token`).
+- Coordinator feature `worker_tokens`; the CLI checks it before sending the
+  new `token_*` requests and reports a clear error against an older
+  coordinator.
+
+### Security
+
+- Token lookup is by id with a constant-time hash comparison (against a
+  dummy hash for unknown ids): unknown, wrong, revoked, expired and
+  malformed tokens all get the same `invalid token` after the same work.
+  Pre-authentication limits are unchanged.
+- A worker's data connections must use the same token as its control
+  connection.
+- `last_used` is kept in memory and written in one batched statement at
+  most once a minute, so reconnect storms do not cause write storms.
+
+### Compatibility
+
+- The shared worker token keeps working by default; 1.0/1.1 workers and
+  scripts need no change, and workers accept either kind of token in `-t`.
+- Schema 3 adds the `worker_tokens` table. Older coordinators refuse to
+  open a schema-3 database: downgrading means restoring a backup.
+
+### Fixed
+
+- `benches/artifacts.rs` uses `as_chunks_mut` (clippy 1.100
+  `chunks_exact_to_as_chunks`).
+
 ## [1.1.0] - 2026-12-05
 
 **Portable workloads.** Jobs can carry their input files to whichever
