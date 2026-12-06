@@ -437,4 +437,24 @@ not-a-number, GPU-z, X, 1
         assert!(run_with_timeout("sleep", &["30"], Duration::from_millis(200)).is_none());
         assert!(t.elapsed() < Duration::from_secs(5));
     }
+
+    /// Review 1.2: the timeout only kills the direct child. When it is a
+    /// wrapper (a shell script shim, as `nvidia-smi` often is in containers)
+    /// or leaves a helper holding stdout, `reader.join()` waits for the
+    /// grandchild, so the "killed after 5 s" bound does not hold and
+    /// `cmesh worker` start-up blocks. (A process stuck in the kernel on a
+    /// wedged driver, the case the timeout is meant for, cannot be reaped by
+    /// SIGKILL either, so `child.wait()` blocks the same way.)
+    #[cfg(unix)]
+    #[test]
+    fn timeout_bounds_a_wrapper_that_forks() {
+        let t = Instant::now();
+        let r = run_with_timeout("sh", &["-c", "sleep 4; true"], Duration::from_millis(200));
+        assert!(r.is_none());
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "run_with_timeout(200 ms) returned after {:?}",
+            t.elapsed()
+        );
+    }
 }

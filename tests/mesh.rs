@@ -1301,3 +1301,40 @@ async fn dependencies_are_never_sent_to_a_coordinator_without_them() {
     assert_eq!(c.submit(job("true", 1)).await.unwrap(), (7, 1));
     assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+// ---- review 1.2 ------------------------------------------------------------
+
+/// `cmesh coordinator` shuts down on Ctrl-C by dropping `Coordinator::run`
+/// (exactly like `handle.abort()` here). Nothing flushes the batched
+/// `last_used` times on that path, so every use since the last periodic
+/// flush (default: one minute) is lost on a clean shutdown, not only on a
+/// crash as documented.
+#[tokio::test(flavor = "multi_thread")]
+async fn token_last_used_survives_a_clean_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    // Default flush interval (60 s).
+    let first = start_with(dir.clone(), "127.0.0.1:0", |_| {}).await;
+    let addr = first.addr.to_string();
+    let mut c = client(&first).await;
+    let (tok, info) = c.token_create(Some("box".into()), None).await.unwrap();
+    let w = token_worker(&first, &tok, node("w", 1, &[]));
+    wait_for_workers(&mut c, 1).await;
+    let (tokens, _, _) = c.token_list().await.unwrap();
+    assert!(tokens[0].last_used_ms.is_some(), "used in memory");
+    // Clean shutdown (what Ctrl-C does in `cmesh coordinator`).
+    first.handle.abort();
+    w.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let second = start_with(dir, &addr, |_| {}).await;
+    let mut c = client(&second).await;
+    let (tokens, _, _) = c.token_list().await.unwrap();
+    let t = tokens.iter().find(|t| t.id == info.id).unwrap();
+    assert!(
+        t.last_used_ms.is_some(),
+        "last_used of a token used before a clean shutdown was lost: {t:?}"
+    );
+    drop(first);
+}

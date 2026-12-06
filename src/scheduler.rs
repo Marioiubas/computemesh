@@ -3333,4 +3333,369 @@ mod tests {
             }
         }
     }
+
+    /// Review 1.2: tests that probe interactions the existing property test
+    /// does not cover (GC, restart, `inputs_from`).
+    mod review12 {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn art_node(slots: u32) -> NodeInfo {
+            let mut n = node("w", slots, 0, &[]);
+            n.features = vec![features::ARTIFACTS.into(), features::GPUS.into()];
+            n
+        }
+
+        /// Rebuilds a scheduler the way `persist::restore` does: every job in
+        /// id order from its spec, cancelled flag and non-initial tasks, then
+        /// the finish time. Workers are gone (as after a coordinator restart).
+        fn restart(s: &Scheduler) -> Scheduler {
+            let mut n = Scheduler::with_seeds(s.next_job_id(), s.next_lease());
+            for j in s.jobs.values() {
+                n.restore_job(
+                    j.id,
+                    j.spec.clone(),
+                    j.created_unix_ms,
+                    j.cancelled,
+                    j.snapshot_tasks(),
+                )
+                .unwrap();
+                if let Some(ms) = j.finished_unix_ms {
+                    n.set_finished_unix_ms(j.id, ms);
+                }
+            }
+            n
+        }
+
+        /// A job cancelled because its `inputs_from` manifest could not be
+        /// built keeps that reason only until the next restart: the restore
+        /// re-derives reasons only from unsuccessful dependencies, and here
+        /// every dependency succeeded. `cmesh wait` then exits 0 for a job
+        /// that never ran (exit_code() keys on cancel_reason).
+        #[test]
+        fn inputs_failure_cancel_reason_survives_restart() {
+            let mut s = Scheduler::new();
+            s.add_worker(1, art_node(4));
+            let mut d = job(1);
+            d.collect = vec!["out/*".into()];
+            let (d, _) = s.submit(d).unwrap();
+            let mut j = job(1);
+            j.inputs_from = vec![d];
+            let (j, _) = s.submit(j).unwrap();
+            drive(&mut s, d, true);
+            assert_eq!(s.take_events(), vec![DepEvent::NeedsInputs(j)]);
+            assert!(s.provide_inputs(j, Err("too many files".into())));
+            let before = s.job(j).unwrap().cancel_reason.clone();
+            assert!(before.is_some());
+            let s2 = restart(&s);
+            assert_eq!(
+                s2.job(j).unwrap().cancel_reason,
+                before,
+                "a dependency-cancelled job lost its cancel_reason across a restart"
+            );
+        }
+
+        /// A job cancelled because a dependency failed keeps its reason
+        /// across a restart only while that dependency is retained. Once the
+        /// dependent is finished nothing holds the dependency, so retention
+        /// deletes it, and after a restart the dependent reports no reason
+        /// (and `cmesh wait` exits 0 for it).
+        #[test]
+        fn dependency_cancel_reason_survives_gc_and_restart() {
+            let mut s = Scheduler::new();
+            s.add_worker(1, art_node(4));
+            let mut f = job(1);
+            f.max_attempts = 1;
+            let (f, _) = s.submit(f).unwrap();
+            let (g, _) = s.submit(after(1, &[f])).unwrap();
+            drive(&mut s, f, false);
+            assert!(s.job(g).unwrap().cancel_reason.is_some());
+            // Retention: keep at most one finished job (g, the newest).
+            let gone = s.gc(1, Duration::from_secs(3600));
+            assert_eq!(gone, vec![f]);
+            let s2 = restart(&s);
+            assert!(
+                s2.job(g).unwrap().cancel_reason.is_some(),
+                "dependency-cancelled job looks user-cancelled after GC + restart"
+            );
+        }
+
+        /// `dependents` keeps an entry for every job that ever waited on a
+        /// long-running dependency, even after that dependent was cancelled
+        /// and garbage collected: memory grows with the number of
+        /// submissions for as long as the dependency runs.
+        #[test]
+        fn dependents_index_does_not_grow_with_gced_dependents() {
+            let mut s = Scheduler::new();
+            let (d, _) = s.submit(job(1)).unwrap();
+            for _ in 0..1000 {
+                let (w, _) = s.submit(after(1, &[d])).unwrap();
+                s.cancel(w).unwrap();
+                s.take_events();
+                s.gc(0, Duration::ZERO);
+            }
+            let n = s.dependents.get(&d).map_or(0, Vec::len);
+            assert!(
+                n < 10,
+                "dependents[{d}] holds {n} entries for jobs that no longer exist"
+            );
+        }
+
+        /// MAX_DEPENDENCIES only bounds *distinct* dependencies: the raw
+        /// `after` list is unbounded (up to the 16 MiB frame), stored as is,
+        /// and sorted + deduplicated again on every `view()` (every
+        /// `status`/`job` request, under the state lock) and every settle.
+        #[test]
+        fn raw_dependency_list_is_bounded() {
+            let mut s = Scheduler::new();
+            let (d, _) = s.submit(job(1)).unwrap();
+            let r = s.submit(after(1, &vec![d; 1_000_000]));
+            if let Ok((id, _)) = r {
+                let t = std::time::Instant::now();
+                for _ in 0..10 {
+                    let _ = s.job(id).unwrap().view();
+                }
+                panic!(
+                    "accepted a job with {} raw dependency entries; 10 views took {:?}",
+                    s.job(id).unwrap().spec.after.len(),
+                    t.elapsed()
+                );
+            }
+        }
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            AddWorker(u32, Vec<u64>),
+            RemoveWorker(usize),
+            Submit {
+                n: i64,
+                gpus: u32,
+                deps: Vec<usize>,
+                from: bool,
+                attempts: u32,
+            },
+            Schedule,
+            Complete(usize, bool),
+            Cancel(usize),
+            Provide(usize, bool),
+            Gc(usize),
+            Restart,
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                2 => (1u32..=3, proptest::collection::vec(prop_oneof![Just(0u64), Just(8_000)], 0..=2))
+                    .prop_map(|(s, d)| Op::AddWorker(s, d)),
+                1 => any::<usize>().prop_map(Op::RemoveWorker),
+                3 => (1i64..=3, prop_oneof![3 => Just(0u32), 1 => Just(1)],
+                      prop_oneof![1 => Just(vec![]), 2 => proptest::collection::vec(any::<usize>(), 1..=3)],
+                      any::<bool>(), 1u32..=2)
+                    .prop_map(|(n, gpus, deps, from, attempts)| Op::Submit { n, gpus, deps, from, attempts }),
+                4 => Just(Op::Schedule),
+                5 => (any::<usize>(), any::<bool>()).prop_map(|(p, ok)| Op::Complete(p, ok)),
+                1 => any::<usize>().prop_map(Op::Cancel),
+                2 => (any::<usize>(), prop_oneof![4 => Just(true), 1 => Just(false)]).prop_map(|(p, ok)| Op::Provide(p, ok)),
+                1 => (0usize..4).prop_map(Op::Gc),
+                1 => Just(Op::Restart),
+            ]
+        }
+
+        struct H {
+            s: Scheduler,
+            next_worker: WorkerId,
+            live: Vec<WorkerId>,
+            jobs: Vec<JobId>,
+            issued: Vec<Assignment>,
+            /// Jobs that asked for their inputs and did not get them yet.
+            needs: Vec<JobId>,
+            /// Reasons the scheduler gave, by job (compared across restarts
+            /// only when CHECK_REASONS is set, see the unit tests above).
+            reasons: HashMap<JobId, String>,
+        }
+
+        const CHECK_REASONS: bool = false;
+
+        impl H {
+            fn events(&mut self) {
+                for e in self.s.take_events() {
+                    match e {
+                        DepEvent::NeedsInputs(j) => {
+                            assert!(self.s.inputs_plan(j).is_some());
+                            self.needs.push(j)
+                        }
+                        DepEvent::Cancelled { job, reason } => {
+                            self.reasons.insert(job, reason);
+                        }
+                        DepEvent::Released(_) => {}
+                    }
+                }
+            }
+
+            fn apply(&mut self, op: Op) {
+                match op {
+                    Op::AddWorker(slots, devices) => {
+                        let id = self.next_worker;
+                        self.next_worker += 1;
+                        let mut info = gpu_node("w", slots, &devices);
+                        info.features.push(features::ARTIFACTS.into());
+                        self.s.add_worker(id, info);
+                        self.live.push(id);
+                    }
+                    Op::RemoveWorker(i) => {
+                        if !self.live.is_empty() {
+                            let id = self.live.remove(i % self.live.len());
+                            self.s.remove_worker(id);
+                        }
+                    }
+                    Op::Submit {
+                        n,
+                        gpus,
+                        deps,
+                        from,
+                        attempts,
+                    } => {
+                        let mut j = job(n);
+                        j.gpus = gpus;
+                        j.max_attempts = attempts;
+                        j.collect = vec!["o".into()];
+                        let live: Vec<JobId> = self
+                            .jobs
+                            .iter()
+                            .copied()
+                            .filter(|j| self.s.job(*j).is_some())
+                            .collect();
+                        if !live.is_empty() {
+                            let d: Vec<JobId> = deps.iter().map(|i| live[i % live.len()]).collect();
+                            if from {
+                                j.inputs_from = d;
+                            } else {
+                                j.after = d;
+                            }
+                        }
+                        match self.s.submit(j) {
+                            Ok((id, _)) => self.jobs.push(id),
+                            Err(e) => assert!(e.contains("without succeeding"), "{e}"),
+                        }
+                    }
+                    Op::Schedule => {
+                        let out = self.s.schedule();
+                        self.issued.extend(out);
+                    }
+                    Op::Complete(p, ok) => {
+                        if self.issued.is_empty() {
+                            return;
+                        }
+                        let a = self.issued.remove(p % self.issued.len());
+                        let mut r = result(&a, ok);
+                        if ok {
+                            r.outputs =
+                                Some(Digest::of_bytes(format!("{}", a.task.lease).as_bytes()));
+                        }
+                        self.s.complete(a.worker, r);
+                    }
+                    Op::Cancel(i) => {
+                        if self.jobs.is_empty() {
+                            return;
+                        }
+                        let id = self.jobs[i % self.jobs.len()];
+                        let _ = self.s.cancel(id);
+                    }
+                    Op::Provide(i, ok) => {
+                        if self.needs.is_empty() {
+                            return;
+                        }
+                        let j = self.needs.remove(i % self.needs.len());
+                        let r = if ok {
+                            Ok(Digest::of_bytes(format!("m{j}").as_bytes()))
+                        } else {
+                            Err("x".to_string())
+                        };
+                        self.s.provide_inputs(j, r);
+                    }
+                    Op::Gc(max) => {
+                        for id in self.s.gc(max, Duration::from_secs(3600)) {
+                            self.reasons.remove(&id);
+                        }
+                    }
+                    Op::Restart => {
+                        let before: BTreeMap<JobId, (bool, bool, [usize; 5])> = self
+                            .s
+                            .jobs
+                            .values()
+                            .map(|j| (j.id, (j.is_finished(), j.cancelled, j.counts)))
+                            .collect();
+                        let s2 = restart(&self.s);
+                        self.s = s2;
+                        self.live.clear();
+                        self.issued.clear();
+                        self.needs.clear();
+                        self.events();
+                        // A finished job stays finished with the same outcome.
+                        for (id, (fin, canc, counts)) in before {
+                            let j = self.s.job(id).unwrap();
+                            if fin {
+                                assert!(j.is_finished(), "job {id} unfinished after restart");
+                                assert_eq!(j.cancelled, canc);
+                                assert_eq!(j.counts, counts, "job {id} counts changed");
+                            }
+                        }
+                        if CHECK_REASONS {
+                            for (id, r) in &self.reasons {
+                                if let Some(j) = self.s.job(*id) {
+                                    assert!(j.cancel_reason.is_some(), "job {id} lost {r:?}");
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                self.events();
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(600))]
+            #[test]
+            fn gc_restart_and_inputs_keep_invariants(ops in proptest::collection::vec(op(), 1..120)) {
+                let mut h = H {
+                    s: Scheduler::new(),
+                    next_worker: 1,
+                    live: vec![],
+                    jobs: vec![],
+                    issued: vec![],
+                    needs: vec![],
+                    reasons: HashMap::new(),
+                };
+                for op in ops {
+                    h.apply(op);
+                    check_invariants(&h.s);
+                }
+                // Drain: provide every input, finish every run, add a big worker.
+                let mut info = gpu_node("big", 4, &[8_000; 2]);
+                info.features.push(features::ARTIFACTS.into());
+                h.s.add_worker(10_000, info);
+                for _ in 0..10_000 {
+                    while let Some(j) = h.needs.pop() {
+                        h.s.provide_inputs(j, Ok(Digest::of_bytes(b"m")));
+                        h.events();
+                    }
+                    for a in std::mem::take(&mut h.issued) {
+                        let mut r = result(&a, true);
+                        r.outputs = Some(Digest::of_bytes(b"o"));
+                        h.s.complete(a.worker, r);
+                        h.events();
+                    }
+                    check_invariants(&h.s);
+                    let out = h.s.schedule();
+                    if out.is_empty() && h.needs.is_empty() {
+                        break;
+                    }
+                    h.issued.extend(out);
+                }
+                for j in h.s.jobs.values() {
+                    prop_assert!(j.is_finished(), "job {} not finished: {:?} waiting={:?} needs={}", j.id, j.view(), j.waiting_on, j.needs_inputs);
+                }
+            }
+        }
+    }
 }
