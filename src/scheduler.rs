@@ -14,10 +14,13 @@
 //!
 //! # Resources
 //!
-//! A running task holds `cpus` slots and `mem_mb` MiB on its worker from the
-//! moment it is assigned until its result is accepted or its worker is
-//! removed. The memory reservation is scheduler bookkeeping only: nothing
-//! stops a task from using more memory than it declared.
+//! A running task holds `cpus` slots, `mem_mb` MiB and `gpus` specific GPU
+//! devices on its worker from the moment it is assigned until its result is
+//! accepted or its worker is removed. The memory reservation is scheduler
+//! bookkeeping only: nothing stops a task from using more memory than it
+//! declared. GPUs are handed out by index (whole devices, never shared
+//! between two running tasks) and the worker exposes only those devices to
+//! the task through `CUDA_VISIBLE_DEVICES`.
 //!
 //! # Leases
 //!
@@ -33,8 +36,8 @@ use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
-    features, is_reserved_env, JobId, JobSpec, JobView, Lease, Msg, NodeInfo, TaskResult, TaskSpec,
-    TaskStatus, TaskView, WorkerId, MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
+    features, is_reserved_env, GpuInfo, JobId, JobSpec, JobView, Lease, Msg, NodeInfo, TaskResult,
+    TaskSpec, TaskStatus, TaskView, WorkerId, MAX_GPUS, MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
 };
 
 /// Blocked reason for an artifact job when no connected worker can stage
@@ -250,11 +253,13 @@ impl Job {
 }
 
 /// Resources one in-flight assignment holds on its worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InFlight {
     pub lease: Lease,
     pub cpus: u32,
     pub mem_mb: u64,
+    /// Indices of the GPUs reserved for it (empty for most tasks).
+    pub gpus: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -267,6 +272,9 @@ pub struct Worker {
     pub inflight: HashMap<(JobId, usize), InFlight>,
     pub completed: u64,
     pub failed: u64,
+    /// GPU indices reserved by the tasks in `inflight` (their union; no
+    /// index is ever held by two tasks).
+    pub busy_gpus: BTreeSet<u32>,
 }
 
 impl Worker {
@@ -290,11 +298,38 @@ impl Worker {
         self.free_slots() >= spec.cpus.max(1)
             && (spec.mem_mb == 0 || self.free_mem_mb() >= spec.mem_mb)
             && self.eligible(spec)
+            && self.pick_gpus(spec).is_some()
+    }
+
+    /// The free GPUs a task of `spec` would get here right now, or `None`
+    /// if too few are free. Best fit: among free devices with enough VRAM,
+    /// the smallest VRAM first (then lowest index), so big cards stay
+    /// available for jobs that need them.
+    pub fn pick_gpus(&self, spec: &JobSpec) -> Option<Vec<u32>> {
+        let need = spec.gpus as usize;
+        if need == 0 {
+            return Some(Vec::new());
+        }
+        let mut free: Vec<&GpuInfo> = self
+            .info
+            .usable_gpus()
+            .iter()
+            .filter(|g| !self.busy_gpus.contains(&g.index) && gpu_fits(g, spec))
+            .collect();
+        if free.len() < need {
+            return None;
+        }
+        free.sort_unstable_by_key(|g| (g.vram_mb, g.index));
+        Some(free[..need].iter().map(|g| g.index).collect())
     }
 
     fn reserve(&mut self, key: (JobId, usize), f: InFlight) {
         self.busy_slots += f.cpus;
         self.reserved_mem_mb += f.mem_mb;
+        for &g in &f.gpus {
+            let fresh = self.busy_gpus.insert(g);
+            debug_assert!(fresh, "gpu {g} assigned twice");
+        }
         let prev = self.inflight.insert(key, f);
         debug_assert!(prev.is_none(), "task reserved twice on one worker");
     }
@@ -303,8 +338,21 @@ impl Worker {
         let f = self.inflight.remove(&key)?;
         self.busy_slots = self.busy_slots.saturating_sub(f.cpus);
         self.reserved_mem_mb = self.reserved_mem_mb.saturating_sub(f.mem_mb);
+        for g in &f.gpus {
+            self.busy_gpus.remove(g);
+        }
         Some(f)
     }
+}
+
+/// Is GPU `g` big enough for a task of `spec`?
+fn gpu_fits(g: &GpuInfo, spec: &JobSpec) -> bool {
+    g.vram_mb >= spec.vram_mb
+}
+
+/// How many of `n`'s usable GPUs are big enough for `spec`.
+fn gpus_fitting(n: &NodeInfo, spec: &JobSpec) -> usize {
+    n.usable_gpus().iter().filter(|g| gpu_fits(g, spec)).count()
 }
 
 /// Placement decision: send `task` to `worker`.
@@ -396,6 +444,15 @@ fn validate_new(spec: &JobSpec) -> Result<Vec<i64>, String> {
              passed with --env"
         ));
     }
+    if spec.gpus as usize > MAX_GPUS {
+        return Err(format!(
+            "at most {MAX_GPUS} gpus per task (asked for {})",
+            spec.gpus
+        ));
+    }
+    if spec.vram_mb > 0 && spec.gpus == 0 {
+        return Err("a VRAM requirement (--vram) needs --gpus of at least 1".into());
+    }
     validate(spec)
 }
 
@@ -406,6 +463,18 @@ fn node_eligible(n: &NodeInfo, spec: &JobSpec) -> bool {
         && (spec.mem_mb == 0 || n.mem_mb >= spec.mem_mb)
         && spec.require_tags.iter().all(|t| n.tags.contains(t))
         && (!spec.uses_artifacts() || n.has_feature(features::ARTIFACTS))
+        && (spec.gpus == 0 || gpus_fitting(n, spec) >= spec.gpus as usize)
+}
+
+/// Human-readable GPU requirement of `spec`, e.g. `2 gpus with 16000 MiB
+/// VRAM`.
+fn gpu_want(spec: &JobSpec) -> String {
+    let unit = if spec.gpus == 1 { "gpu" } else { "gpus" };
+    if spec.vram_mb > 0 {
+        format!("{} {unit} with {} MiB VRAM", spec.gpus, spec.vram_mb)
+    } else {
+        format!("{} {unit}", spec.gpus)
+    }
 }
 
 /// Why no worker in `workers` could ever run a task of `spec`, as readable
@@ -457,6 +526,24 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
     if spec.uses_artifacts() && !workers.iter().any(|n| n.has_feature(features::ARTIFACTS)) {
         reasons.push(NEEDS_ARTIFACTS.into());
     }
+    if spec.gpus > 0 {
+        let best = workers
+            .iter()
+            .map(|n| gpus_fitting(n, spec))
+            .max()
+            .unwrap_or(0);
+        if best < spec.gpus as usize {
+            reasons.push(format!(
+                "needs {}: no connected worker has them{}",
+                gpu_want(spec),
+                if best > 0 {
+                    format!(" (the most on one worker is {best})")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+    }
     if reasons.is_empty() {
         // Every requirement is met somewhere, just not all on one machine.
         let mut want = vec![format!("{cpus} cpus")];
@@ -471,6 +558,9 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
         }
         if spec.uses_artifacts() {
             want.push("artifact support".into());
+        }
+        if spec.gpus > 0 {
+            want.push(gpu_want(spec));
         }
         reasons.push(format!(
             "no single connected worker has all of: {}",
@@ -531,7 +621,11 @@ impl Scheduler {
         self.jobs.get(&id)
     }
 
-    pub fn add_worker(&mut self, id: WorkerId, info: NodeInfo) {
+    /// Adds (or replaces) a worker. Its GPU inventory is sanitized first
+    /// (see [`NodeInfo::sanitize_gpus`]): without the `gpus` feature it has
+    /// no GPUs, and duplicate indices are dropped.
+    pub fn add_worker(&mut self, id: WorkerId, mut info: NodeInfo) {
+        info.sanitize_gpus();
         // Replacing a live worker must not leak its reservations.
         self.remove_worker(id);
         self.workers.insert(
@@ -544,6 +638,7 @@ impl Scheduler {
                 inflight: HashMap::new(),
                 completed: 0,
                 failed: 0,
+                busy_gpus: BTreeSet::new(),
             },
         );
     }
@@ -754,12 +849,14 @@ impl Scheduler {
                 let lease = self.next_lease;
                 self.next_lease += 1;
                 let w = self.workers.get_mut(&wid).expect("worker exists");
+                let gpus = w.pick_gpus(&job.spec).expect("fits_now checked the gpus");
                 w.reserve(
                     (job_id, slot),
                     InFlight {
                         lease,
                         cpus: need,
                         mem_mb: job.spec.mem_mb,
+                        gpus: gpus.clone(),
                     },
                 );
                 free -= need as u64;
@@ -785,6 +882,7 @@ impl Scheduler {
                         inputs: spec.inputs,
                         collect: spec.collect.clone(),
                         max_output_bytes: spec.max_output_bytes,
+                        gpus,
                     },
                 });
             }
@@ -1018,7 +1116,25 @@ mod tests {
             mem_mb,
             tags: tags.iter().map(|s| s.to_string()).collect(),
             features: vec![],
+            gpus: vec![],
         }
+    }
+
+    /// A 1.2 worker with one GPU per entry of `vram` (index = position).
+    fn gpu_node(name: &str, slots: u32, vram: &[u64]) -> NodeInfo {
+        let mut n = node(name, slots, 0, &[]);
+        n.features = vec![features::GPUS.into()];
+        n.gpus = vram
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| GpuInfo {
+                index: i as u32,
+                name: format!("gpu{i}"),
+                vram_mb: v,
+                kind: "cuda".into(),
+            })
+            .collect();
+        n
     }
 
     fn job(n: i64) -> JobSpec {
@@ -1039,6 +1155,8 @@ mod tests {
             inputs: None,
             collect: vec![],
             max_output_bytes: None,
+            gpus: 0,
+            vram_mb: 0,
         }
     }
 
@@ -1075,6 +1193,26 @@ mod tests {
             let mem: u64 = w.inflight.values().map(|f| f.mem_mb).sum();
             assert_eq!(w.busy_slots, cpus, "worker {} busy_slots", w.id);
             assert_eq!(w.reserved_mem_mb, mem, "worker {} reserved mem", w.id);
+            // GPUs: no device held by two tasks, the busy set is exactly
+            // the union of the reservations, and every busy index exists.
+            let mut held_gpus = BTreeSet::new();
+            for f in w.inflight.values() {
+                for &g in &f.gpus {
+                    assert!(
+                        held_gpus.insert(g),
+                        "worker {} gpu {g} double-assigned",
+                        w.id
+                    );
+                }
+            }
+            assert_eq!(w.busy_gpus, held_gpus, "worker {} busy gpus", w.id);
+            for g in &w.busy_gpus {
+                assert!(
+                    w.info.usable_gpus().iter().any(|x| x.index == *g),
+                    "worker {} reserved unknown gpu {g}",
+                    w.id
+                );
+            }
             assert!(w.busy_slots <= w.info.slots, "worker {} over slots", w.id);
             assert!(
                 w.reserved_mem_mb <= w.info.mem_mb,
@@ -1092,6 +1230,11 @@ mod tests {
                 ));
                 assert_eq!(f.cpus, job.spec.cpus.max(1));
                 assert_eq!(f.mem_mb, job.spec.mem_mb);
+                assert_eq!(f.gpus.len(), job.spec.gpus as usize);
+                for g in &f.gpus {
+                    let info = w.info.gpus.iter().find(|x| x.index == *g).unwrap();
+                    assert!(info.vram_mb >= job.spec.vram_mb, "gpu too small");
+                }
             }
         }
         for job in s.jobs.values() {
@@ -1320,28 +1463,170 @@ mod tests {
             node("a", 2, 4000, &["gpu"]),
             node("b", 8, 0, &[]),
             node("c", 16, 32000, &["blender"]),
+            gpu_node("d", 4, &[8000, 24000]),
         ];
         for cpus in [1, 2, 8, 17] {
             for mem in [0, 4000, 32001] {
                 for min_mem in [0, 32000, 40000] {
                     for tags in [vec![], vec!["gpu"], vec!["gpu", "blender"]] {
                         for artifacts in [false, true] {
-                            let mut spec = job(1);
-                            spec.cpus = cpus;
-                            spec.mem_mb = mem;
-                            spec.min_mem_mb = min_mem;
-                            spec.require_tags = tags.iter().map(|t| t.to_string()).collect();
-                            if artifacts {
-                                spec.collect = vec!["out/*".into()];
+                            for (gpus, vram) in [(0, 0), (1, 0), (2, 8000), (1, 24000), (3, 0)] {
+                                let mut spec = job(1);
+                                spec.cpus = cpus;
+                                spec.mem_mb = mem;
+                                spec.min_mem_mb = min_mem;
+                                spec.require_tags = tags.iter().map(|t| t.to_string()).collect();
+                                if artifacts {
+                                    spec.collect = vec!["out/*".into()];
+                                }
+                                spec.gpus = gpus;
+                                spec.vram_mb = vram;
+                                let refs: Vec<&NodeInfo> = workers.iter().collect();
+                                let any = workers.iter().any(|w| node_eligible(w, &spec));
+                                assert_eq!(
+                                    blocked_reasons(&spec, &refs).is_empty(),
+                                    any,
+                                    "{spec:?}"
+                                );
                             }
-                            let refs: Vec<&NodeInfo> = workers.iter().collect();
-                            let any = workers.iter().any(|w| node_eligible(w, &spec));
-                            assert_eq!(blocked_reasons(&spec, &refs).is_empty(), any, "{spec:?}");
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn gpus_are_reserved_whole_and_released() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, gpu_node("g", 8, &[24000, 24000]));
+        let mut spec = job(3);
+        spec.gpus = 1;
+        let (id, _) = s.submit(spec).unwrap();
+        let a = s.schedule();
+        assert_eq!(a.len(), 2, "two gpus, so two tasks despite 8 slots");
+        let mut devs: Vec<_> = a.iter().map(|x| x.task.gpus.clone()).collect();
+        devs.sort();
+        assert_eq!(devs, vec![vec![0], vec![1]], "different devices");
+        assert!(s.schedule().is_empty(), "third task waits for a gpu");
+        // Plain cpu tasks still use the free slots.
+        s.submit(job(2)).unwrap();
+        let cpu = s.schedule();
+        assert_eq!(cpu.len(), 2);
+        assert!(cpu.iter().all(|x| x.task.gpus.is_empty()));
+        check_invariants(&s);
+        // Completion frees exactly that device.
+        let freed = a[1].task.gpus.clone();
+        accept(&mut s, &a[1], true);
+        let b = s.schedule();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].task.gpus, freed);
+        // A stale result frees nothing.
+        let mut stale = result(&b[0], true);
+        stale.lease += 1;
+        assert_eq!(s.complete(b[0].worker, stale), Completion::Stale);
+        assert_eq!(s.workers[&1].busy_gpus.len(), 2);
+        check_invariants(&s);
+        // Cancelling keeps devices reserved until the process is gone.
+        let aborts = s.cancel(id).unwrap();
+        assert_eq!(aborts.len(), 2);
+        assert_eq!(s.workers[&1].busy_gpus.len(), 2);
+        assert_eq!(s.complete(1, result(&a[0], false)), Completion::Released);
+        assert_eq!(s.workers[&1].busy_gpus.len(), 1);
+        // Worker loss frees the rest with the worker.
+        s.remove_worker(1);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn multi_gpu_tasks_and_vram_best_fit() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, gpu_node("mixed", 8, &[8000, 24000, 16000, 24000]));
+        let mut big = job(1);
+        big.gpus = 2;
+        big.vram_mb = 16000;
+        s.submit(big).unwrap();
+        let a = s.schedule();
+        assert_eq!(a.len(), 1);
+        // Smallest cards that are big enough: 16000 (idx 2), then 24000 (idx 1).
+        assert_eq!(a[0].task.gpus, vec![2, 1]);
+        let mut small = job(2);
+        small.gpus = 1;
+        s.submit(small).unwrap();
+        let b = s.schedule();
+        let mut got: Vec<_> = b.iter().flat_map(|x| x.task.gpus.clone()).collect();
+        got.sort();
+        assert_eq!(got, vec![0, 3]);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn gpu_jobs_skip_workers_without_the_feature() {
+        let mut s = Scheduler::new();
+        // A 1.1 worker that somehow reports GPUs: not usable.
+        let mut old = gpu_node("old", 4, &[24000]);
+        old.features.clear();
+        s.add_worker(1, old);
+        assert!(s.workers[&1].info.gpus.is_empty(), "sanitized away");
+        let mut spec = job(1);
+        spec.gpus = 1;
+        let (id, _) = s.submit(spec).unwrap();
+        assert!(s.schedule().is_empty());
+        assert_eq!(
+            s.job_blocked_reasons(id),
+            vec!["needs 1 gpu: no connected worker has them"]
+        );
+        s.add_worker(2, gpu_node("new", 4, &[24000]));
+        let a = s.schedule();
+        assert_eq!((a.len(), a[0].worker), (1, 2));
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn gpu_requests_are_validated() {
+        let mut s = Scheduler::new();
+        let mut spec = job(1);
+        spec.vram_mb = 1000;
+        assert!(s.submit(spec.clone()).unwrap_err().contains("--gpus"));
+        spec.gpus = MAX_GPUS as u32 + 1;
+        assert!(s.submit(spec.clone()).unwrap_err().contains("at most"));
+        spec.gpus = 1;
+        assert!(s.submit(spec).is_ok());
+    }
+
+    #[test]
+    fn blocked_reason_gpus() {
+        let two = gpu_node("two", 4, &[8000, 8000]);
+        let apple = {
+            let mut n = gpu_node("mac", 4, &[0]);
+            n.gpus[0].kind = "metal".into();
+            n
+        };
+        let mut spec = job(1);
+        spec.gpus = 2;
+        spec.vram_mb = 16000;
+        assert_eq!(
+            blocked_reasons(&spec, &[&two, &apple]),
+            vec!["needs 2 gpus with 16000 MiB VRAM: no connected worker has them"]
+        );
+        spec.vram_mb = 0;
+        spec.gpus = 3;
+        assert_eq!(
+            blocked_reasons(&spec, &[&two, &apple]),
+            vec!["needs 3 gpus: no connected worker has them (the most on one worker is 2)"]
+        );
+        // Unknown VRAM (Apple unified memory) never satisfies --vram.
+        spec.gpus = 1;
+        spec.vram_mb = 1;
+        assert_eq!(blocked_reasons(&spec, &[&apple]).len(), 1);
+        // Combined: gpus on one machine, the tag on another.
+        spec.vram_mb = 0;
+        spec.require_tags = vec!["blender".into()];
+        let tagged = node("b", 4, 0, &["blender"]);
+        assert_eq!(
+            blocked_reasons(&spec, &[&two, &tagged]),
+            vec!["no single connected worker has all of: 1 cpus, tag blender, 1 gpu"]
+        );
     }
 
     fn artifact_node(name: &str, slots: u32) -> NodeInfo {
@@ -1935,6 +2220,8 @@ mod tests {
                 slots: u32,
                 mem: u64,
                 gpu: bool,
+                /// VRAM of each GPU device (empty: none).
+                devices: Vec<u64>,
             },
             RemoveWorker(usize),
             Submit {
@@ -1943,6 +2230,8 @@ mod tests {
                 mem: u64,
                 gpu: bool,
                 attempts: u32,
+                gpus: u32,
+                vram: u64,
             },
             Schedule,
             Complete {
@@ -1962,13 +2251,25 @@ mod tests {
                 1 => Just(LeaseMode::Forged),
                 1 => Just(LeaseMode::OtherWorker),
             ];
+            let vram = prop_oneof![Just(0u64), Just(8_000), Just(24_000)];
+            let devices = proptest::collection::vec(vram, 0..=3);
+            let gpus = prop_oneof![3 => Just(0u32), 2 => Just(1), 1 => Just(2), 1 => Just(4)];
+            let want_vram = prop_oneof![Just(0u64), Just(8_000), Just(24_000)];
             prop_oneof![
-                2 => (1u32..=4, mem, any::<bool>())
-                    .prop_map(|(slots, mem, gpu)| Op::AddWorker { slots, mem, gpu }),
-                1 => any::<usize>().prop_map(Op::RemoveWorker),
-                2 => (1i64..=6, 1u32..=3, task_mem, any::<bool>(), 1u32..=3).prop_map(
-                    |(n, cpus, mem, gpu, attempts)| Op::Submit { n, cpus, mem, gpu, attempts }
+                2 => (1u32..=4, mem, any::<bool>(), devices).prop_map(
+                    |(slots, mem, gpu, devices)| Op::AddWorker { slots, mem, gpu, devices }
                 ),
+                1 => any::<usize>().prop_map(Op::RemoveWorker),
+                2 => (1i64..=6, 1u32..=3, task_mem, any::<bool>(), 1u32..=3, gpus, want_vram)
+                    .prop_map(|(n, cpus, mem, gpu, attempts, gpus, vram)| Op::Submit {
+                        n,
+                        cpus,
+                        mem,
+                        gpu,
+                        attempts,
+                        gpus,
+                        vram: if gpus == 0 { 0 } else { vram },
+                    }),
                 4 => Just(Op::Schedule),
                 6 => (any::<usize>(), any::<bool>(), mode)
                     .prop_map(|(pick, success, mode)| Op::Complete { pick, success, mode }),
@@ -1998,11 +2299,20 @@ mod tests {
 
             fn apply(&mut self, op: Op) {
                 match op {
-                    Op::AddWorker { slots, mem, gpu } => {
+                    Op::AddWorker {
+                        slots,
+                        mem,
+                        gpu,
+                        devices,
+                    } => {
                         let id = self.next_worker;
                         self.next_worker += 1;
-                        let tags: &[&str] = if gpu { &["gpu"] } else { &[] };
-                        self.s.add_worker(id, node("w", slots, mem, tags));
+                        let mut info = gpu_node("w", slots, &devices);
+                        info.mem_mb = mem;
+                        if gpu {
+                            info.tags = vec!["gpu".into()];
+                        }
+                        self.s.add_worker(id, info);
                         self.live.push(id);
                     }
                     Op::RemoveWorker(i) => {
@@ -2017,11 +2327,15 @@ mod tests {
                         mem,
                         gpu,
                         attempts,
+                        gpus,
+                        vram,
                     } => {
                         let mut j = job(n);
                         j.cpus = cpus;
                         j.mem_mb = mem;
                         j.max_attempts = attempts;
+                        j.gpus = gpus;
+                        j.vram_mb = vram;
                         if gpu {
                             j.require_tags = vec!["gpu".into()];
                         }
@@ -2054,11 +2368,19 @@ mod tests {
                             (LeaseMode::Right, true, TaskStatus::Cancelled) => Completion::Released,
                             _ => Completion::Stale,
                         };
-                        let busy_before = self.s.workers.get(&a.worker).map(|w| w.busy_slots);
+                        let held = |s: &Scheduler| {
+                            s.workers
+                                .get(&a.worker)
+                                .map(|w| (w.busy_slots, w.reserved_mem_mb, w.busy_gpus.clone()))
+                        };
+                        let busy_before = held(&self.s);
                         assert_eq!(self.s.complete(from, r), expected);
                         if expected == Completion::Stale {
-                            let busy_after = self.s.workers.get(&a.worker).map(|w| w.busy_slots);
-                            assert_eq!(busy_before, busy_after, "stale result freed resources");
+                            assert_eq!(busy_before, held(&self.s), "stale result freed resources");
+                        } else if let Some((_, _, gpus)) = held(&self.s) {
+                            for g in &a.task.gpus {
+                                assert!(!gpus.contains(g), "completed task kept its gpu");
+                            }
                         }
                     }
                     Op::Cancel(i) => {
@@ -2103,7 +2425,12 @@ mod tests {
                     h.s.complete(a.worker, result(a, true));
                     check_invariants(&h.s);
                 }
-                h.apply(Op::AddWorker { slots: 4, mem: 4_000, gpu: true });
+                h.apply(Op::AddWorker {
+                    slots: 4,
+                    mem: 4_000,
+                    gpu: true,
+                    devices: vec![24_000; 4],
+                });
                 let mut rounds = 0;
                 loop {
                     let batch = h.schedule();
@@ -2125,6 +2452,7 @@ mod tests {
                 for w in h.s.workers.values() {
                     prop_assert_eq!(w.busy_slots, 0);
                     prop_assert_eq!(w.reserved_mem_mb, 0);
+                    prop_assert!(w.busy_gpus.is_empty());
                 }
                 prop_assert!(h.s.ready.is_empty());
             }

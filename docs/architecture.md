@@ -51,7 +51,7 @@ inputs and outputs between clients and workers (see
    `next_job` counter go to the storage thread. The client gets
    `Submitted` **only after that batch commits**.
 3. `Scheduler::schedule` places tasks on workers with free capacity. Each
-   placement reserves the task's slots and memory on that worker and issues
+   placement reserves the task's slots, memory and GPUs on that worker and issues
    a fresh **lease**. The coordinator sends `Assign { task }` (which carries
    the lease) to that worker's writer task.
 4. The worker runs the command and replies `TaskDone { result }` with the
@@ -178,6 +178,58 @@ worker is removed.
 * `--min-mem` is an **eligibility filter** on a machine's *total* memory and
   reserves nothing.
 * Workers that report unknown memory (0) only receive tasks with `--mem 0`.
+
+## GPUs (1.2)
+
+**Detection** happens on the worker at start (`src/gpu.rs`), without
+linking any vendor library:
+
+* NVIDIA: `nvidia-smi --query-gpu=index,uuid,name,memory.total
+  --format=csv,noheader,nounits`, killed after 5 s. A missing, failing or
+  hung `nvidia-smi` means "no NVIDIA GPUs". The parser skips lines it does
+  not understand, tolerates odd whitespace and commas in names, and maps
+  `[N/A]` memory (e.g. MIG instances) to 0 = unknown.
+* Apple Silicon: one `metal` GPU named after the chip, VRAM **0
+  (unknown)**. Its memory is unified with the CPU's and is already offered
+  to the mesh as the worker's `mem_mb`; reporting it again as VRAM would
+  let the scheduler hand out the same bytes twice, so it is not. Jobs that
+  need GPU memory on a Mac should reserve it with `--mem`; `--vram` never
+  matches a Mac.
+* `--gpus N` keeps the first N detected devices, `--gpus none` disables
+  GPUs, `--gpu-ids 0,2` keeps exactly those. When nothing is detected the
+  same flags declare `generic` devices with unknown VRAM, for hardware
+  ComputeMesh cannot see (AMD, Intel).
+* Tags are added for detected hardware and merged with `--tag`: `gpu` +
+  `cuda` for NVIDIA, `gpu` for declared devices, but only `metal` for
+  Apple, because 1.x users wrote `--require gpu` to mean "has CUDA" and an
+  upgraded Mac must not start receiving those jobs. `--gpus` (any GPU) plus
+  `--require cuda` is the precise way to ask for NVIDIA.
+
+**Scheduling.** A worker's devices are identified by `GpuInfo.index`.
+`Worker::busy_gpus` is the set of indices held by in-flight tasks and each
+`InFlight` records the indices it holds, so GPUs follow exactly the same
+life cycle as slots and memory: reserved at assignment, released when the
+result is accepted (or `Released` for a cancelled task), and dropped with
+the worker on disconnect or eviction; a `Stale` result releases nothing.
+A task of a job with `gpus = N` fits a worker when N free devices have
+`vram_mb ≥ JobSpec.vram_mb`; the scheduler picks the smallest such devices
+(then lowest index), keeping large cards for jobs that need them. The
+property tests check after every step that no index is held twice, that
+`busy_gpus` equals the union of the reservations, that every reserved
+device exists and is big enough, and that everything drains to zero.
+
+Only workers announcing the `gpus` feature have usable GPUs (the scheduler
+sanitizes `NodeInfo.gpus` in `add_worker`: cleared without the feature,
+duplicate indices dropped, capped at 64). 1.0/1.1 workers therefore never
+get GPU tasks, which matters because they would not restrict the devices.
+
+**Exposure.** The worker sets `CUDA_VISIBLE_DEVICES` and `CMESH_GPUS` to
+the assigned indices and `CUDA_DEVICE_ORDER=PCI_BUS_ID` (so CUDA numbers
+devices like `nvidia-smi`), overriding inherited or job values. These are
+set after the `CMESH_*` scrub, like `CMESH_CPUS`. As with `--mem`, this is
+bookkeeping plus a convention, not isolation: a task without `--gpus` sees
+the worker's environment unchanged and can still open any device, and a
+task could ignore `CUDA_VISIBLE_DEVICES`.
 
 ## Persistence model
 

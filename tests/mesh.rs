@@ -56,6 +56,7 @@ fn node(name: &str, slots: u32, tags: &[&str]) -> NodeInfo {
         mem_mb: 4096,
         tags: tags.iter().map(|s| s.to_string()).collect(),
         features: vec![],
+        gpus: vec![],
     }
 }
 
@@ -87,6 +88,8 @@ fn job(command: &str, n: i64) -> JobSpec {
         inputs: None,
         collect: vec![],
         max_output_bytes: None,
+        gpus: 0,
+        vram_mb: 0,
     }
 }
 
@@ -672,4 +675,91 @@ async fn status_explains_why_jobs_are_stuck() {
     assert!(done.blocked_reasons.is_empty());
     // `cmesh job` and `--wait` progress get the same reasons.
     assert_eq!(c.job(gid).await.unwrap().blocked_reasons, g.blocked_reasons);
+}
+
+// ---- 1.2 GPUs --------------------------------------------------------------
+
+/// A worker with a fake GPU inventory. Tests inject it straight into
+/// `NodeInfo` (the library API), so there is no detection hook a production
+/// worker could be tricked with.
+fn gpu_node(name: &str, slots: u32, vram: &[u64]) -> NodeInfo {
+    let mut n = node(name, slots, &[]);
+    n.gpus = vram
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| computemesh::protocol::GpuInfo {
+            index: i as u32,
+            name: format!("Fake GPU {i}"),
+            vram_mb: v,
+            kind: "cuda".into(),
+        })
+        .collect();
+    n
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gpu_tasks_get_distinct_devices_and_wait_for_a_free_one() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    // Plenty of slots everywhere: only the two GPUs limit concurrency, and
+    // the GPU-less worker must never get a GPU task.
+    let _g = spawn_worker(&m, gpu_node("gpubox", 8, &[24000, 24000]));
+    let _c = spawn_worker(&m, node("cpubox", 8, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 2).await;
+    let (workers, _, _) = c.status().await.unwrap();
+    let gw = workers.iter().find(|w| w.info.name == "gpubox").unwrap();
+    assert_eq!(gw.info.gpus.len(), 2);
+    assert!(gw.info.has_feature(features::GPUS));
+
+    let mut j = job("echo $CUDA_VISIBLE_DEVICES $CMESH_GPUS; sleep 1.5", 3);
+    j.gpus = 1;
+    j.vram_mb = 16000;
+    let (id, _) = c.submit(j).await.unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| v.running == 2).await;
+    let v = c.job(id).await.unwrap();
+    assert_eq!((v.running, v.pending), (2, 1), "third task waits for a gpu");
+    assert!(v.blocked_reasons.is_empty(), "busy is not blocked");
+    let (workers, _, _) = c.status().await.unwrap();
+    let gw = workers.iter().find(|w| w.info.name == "gpubox").unwrap();
+    assert_eq!(gw.busy_gpus, vec![0, 1]);
+
+    let (v, tasks) = wait_done(&mut c, id, Duration::from_secs(20)).await;
+    assert_eq!(v.succeeded, 3);
+    let mut first_two = Vec::new();
+    for t in &tasks {
+        assert_eq!(t.worker.as_deref(), Some("gpubox"));
+        let out = t.last.as_ref().unwrap().stdout_tail.trim().to_string();
+        let (cuda, cmesh) = out.split_once(' ').expect("both variables set");
+        assert_eq!(cuda, cmesh);
+        assert!(cuda == "0" || cuda == "1", "{out}");
+        if t.slot < 2 {
+            first_two.push(cuda.to_string());
+        }
+    }
+    assert_ne!(first_two[0], first_two[1], "concurrent tasks shared a gpu");
+    let (workers, _, _) = c.status().await.unwrap();
+    assert!(
+        workers.iter().all(|w| w.busy_gpus.is_empty()),
+        "gpus released"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gpu_jobs_explain_why_they_wait() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let _g = spawn_worker(&m, gpu_node("gpubox", 4, &[8000, 8000]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+    let mut j = job("true", 1);
+    j.gpus = 2;
+    j.vram_mb = 16000;
+    let (id, _) = c.submit(j).await.unwrap();
+    assert_eq!(
+        c.job(id).await.unwrap().blocked_reasons,
+        vec!["needs 2 gpus with 16000 MiB VRAM: no connected worker has them"]
+    );
+    // An invalid request is refused at submit.
+    let mut bad = job("true", 1);
+    bad.vram_mb = 1;
+    assert!(c.submit(bad).await.is_err());
 }

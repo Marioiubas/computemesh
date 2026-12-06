@@ -61,6 +61,14 @@ pub mod features {
     /// it can stage inputs and collect outputs, so artifact jobs may be
     /// placed on it.
     pub const ARTIFACTS: &str = "artifacts";
+    /// 1.2 GPU reservations. From a coordinator (`Welcome.features`): it
+    /// honours `JobSpec.gpus` / `JobSpec.vram_mb` and assigns specific
+    /// devices (`TaskSpec.gpus`); an older coordinator would ignore those
+    /// fields and run the task anywhere, so clients refuse GPU jobs then.
+    /// From a worker (`NodeInfo.features`): it reports its inventory in
+    /// `NodeInfo.gpus` and exposes the assigned devices to the task. A
+    /// worker without it is treated as having no GPUs.
+    pub const GPUS: &str = "gpus";
 
     /// Everything this build's coordinator supports.
     pub const ALL: &[&str] = &[
@@ -68,8 +76,16 @@ pub mod features {
         IDEMPOTENT_SUBMIT,
         BLOCKED_REASONS,
         ARTIFACTS,
+        GPUS,
     ];
 }
+
+/// Most GPUs a worker may advertise (and a task may request). Inventory
+/// beyond it is ignored by the coordinator.
+pub const MAX_GPUS: usize = 64;
+
+/// Longest GPU name kept by the coordinator, in bytes.
+pub const MAX_GPU_NAME: usize = 128;
 
 /// Largest raw chunk of a data stream (see [`write_chunk`]).
 pub const MAX_CHUNK: usize = 1024 * 1024;
@@ -105,12 +121,67 @@ pub struct NodeInfo {
     /// [`features::ARTIFACTS`]. Absent from 1.0 workers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// 1.2: GPU inventory (only meaningful with the [`features::GPUS`]
+    /// feature). Each device is reserved whole by at most one task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<GpuInfo>,
 }
 
 impl NodeInfo {
     pub fn has_feature(&self, f: &str) -> bool {
         self.features.iter().any(|x| x == f)
     }
+
+    /// GPUs the scheduler may hand out: none unless the worker announced
+    /// the [`features::GPUS`] feature (an older worker could not expose an
+    /// assigned device to its task).
+    pub fn usable_gpus(&self) -> &[GpuInfo] {
+        if self.has_feature(features::GPUS) {
+            &self.gpus
+        } else {
+            &[]
+        }
+    }
+
+    /// Makes a worker-supplied inventory safe to schedule on: dropped
+    /// entirely without the `gpus` feature; otherwise the first device per
+    /// index is kept, at most [`MAX_GPUS`] devices, names truncated to
+    /// [`MAX_GPU_NAME`] bytes.
+    pub fn sanitize_gpus(&mut self) {
+        if !self.has_feature(features::GPUS) {
+            self.gpus.clear();
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.gpus.retain(|g| seen.insert(g.index));
+        self.gpus.truncate(MAX_GPUS);
+        for g in &mut self.gpus {
+            if g.name.len() > MAX_GPU_NAME {
+                let mut end = MAX_GPU_NAME;
+                while !g.name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                g.name.truncate(end);
+            }
+        }
+    }
+}
+
+/// One GPU of a worker.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GpuInfo {
+    /// Device index as the vendor tool numbers it (the `nvidia-smi` index,
+    /// i.e. PCI bus order). Tasks receive these in `CUDA_VISIBLE_DEVICES`.
+    pub index: u32,
+    /// Model name, e.g. `NVIDIA GeForce RTX 4090` or `Apple M2 Pro`.
+    pub name: String,
+    /// Dedicated memory in MiB; 0 when unknown or shared with the CPU
+    /// (Apple Silicon's unified memory is reported as 0).
+    #[serde(default)]
+    pub vram_mb: u64,
+    /// `cuda` (NVIDIA), `metal` (Apple) or `generic` (declared by hand).
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// What a client asks the mesh to run.
@@ -162,6 +233,22 @@ pub struct JobSpec {
     /// 1.1: most bytes of outputs one task may produce.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
+    /// 1.2: whole GPUs each task reserves on its worker. Only workers with
+    /// the `gpus` feature and enough (big enough) devices are eligible.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub gpus: u32,
+    /// 1.2: minimum VRAM in MiB of every GPU assigned to a task. An
+    /// eligibility filter, nothing is reserved by it; requires `gpus > 0`.
+    /// Devices with unknown VRAM (0, e.g. Apple Silicon) never satisfy it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub vram_mb: u64,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 fn one() -> i64 {
@@ -234,6 +321,10 @@ pub struct TaskSpec {
     /// 1.1: output size limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
+    /// 1.2: indices ([`GpuInfo::index`]) of the worker GPUs reserved for
+    /// this assignment. The worker exposes exactly these to the task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<u32>,
 }
 
 impl TaskSpec {
@@ -310,6 +401,9 @@ pub struct WorkerView {
     pub completed: u64,
     pub failed: u64,
     pub connected_secs: u64,
+    /// 1.2: indices of this worker's GPUs reserved by running tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy_gpus: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -690,6 +784,8 @@ mod tests {
             inputs: None,
             collect: vec![],
             max_output_bytes: None,
+            gpus: 0,
+            vram_mb: 0,
         }
     }
 
@@ -838,6 +934,63 @@ mod tests {
         assert_eq!(h["type"], "hello_data");
         assert_eq!(h["purpose"]["kind"], "worker");
         assert_eq!(h["purpose"]["lease"], 9);
+    }
+
+    #[test]
+    fn gpu_fields_interoperate_with_1_1() {
+        // A job without GPUs serialises exactly as 1.1 did.
+        let plain = serde_json::to_string(&spec(1, 2, 1)).unwrap();
+        assert!(
+            !plain.contains("gpus") && !plain.contains("vram"),
+            "{plain}"
+        );
+        let mut j = spec(1, 2, 1);
+        j.gpus = 2;
+        j.vram_mb = 16000;
+        let back: JobSpec = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back, j);
+        // 1.1 JSON has no inventory and no assigned devices.
+        let n: NodeInfo = serde_json::from_str(
+            r#"{"name":"n","os":"o","arch":"a","cpus":1,"slots":1,"mem_mb":0,"tags":[]}"#,
+        )
+        .unwrap();
+        assert!(n.gpus.is_empty());
+        let v: WorkerView = serde_json::from_str(&format!(
+            r#"{{"id":1,"info":{},"addr":"","busy_slots":0,"running":0,"completed":0,
+                "failed":0,"connected_secs":0}}"#,
+            serde_json::to_string(&n).unwrap()
+        ))
+        .unwrap();
+        assert!(v.busy_gpus.is_empty());
+    }
+
+    #[test]
+    fn gpu_inventory_is_sanitized() {
+        let g = |index, name: &str| GpuInfo {
+            index,
+            name: name.into(),
+            vram_mb: 1,
+            kind: "cuda".into(),
+        };
+        let mut n: NodeInfo = serde_json::from_str(
+            r#"{"name":"n","os":"o","arch":"a","cpus":1,"slots":1,"mem_mb":0,"tags":[]}"#,
+        )
+        .unwrap();
+        n.gpus = vec![g(0, "a"), g(1, "b")];
+        // Without the feature the worker cannot expose a device to a task.
+        assert!(n.usable_gpus().is_empty());
+        n.sanitize_gpus();
+        assert!(n.gpus.is_empty());
+
+        n.features = vec![features::GPUS.into()];
+        n.gpus = vec![g(0, "a"), g(0, "dup"), g(1, &"é".repeat(200))];
+        n.gpus.extend((2..200).map(|i| g(i, "x")));
+        n.sanitize_gpus();
+        assert_eq!(n.gpus.len(), MAX_GPUS);
+        assert_eq!(n.gpus[0].name, "a");
+        assert_eq!(n.gpus[1].index, 1);
+        assert!(n.gpus[1].name.len() <= MAX_GPU_NAME);
+        assert_eq!(n.usable_gpus().len(), MAX_GPUS);
     }
 
     #[tokio::test]

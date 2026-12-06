@@ -6,6 +6,47 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html): within
 1.x the CLI, the wire protocol (see [docs/protocol.md](docs/protocol.md)) and
 the failure semantics only change in backward-compatible ways.
 
+## [Unreleased]
+
+### Added
+
+- **GPUs are first-class hardware.** Workers detect NVIDIA GPUs with
+  `nvidia-smi` (index, name, VRAM; 5 s timeout; no NVML/CUDA dependency)
+  and the Apple Silicon GPU, print them at start, and report them in the
+  new `NodeInfo.gpus` with the `gpus` feature.
+  `cmesh worker --gpus N|none` and `--gpu-ids 0,2` restrict the inventory,
+  or declare GPUs ComputeMesh cannot detect (AMD, Intel) when nothing was
+  found. Detected GPUs add the tags `gpu` + `cuda` (NVIDIA) or `metal`
+  (Apple), merged with `--tag`.
+- `cmesh submit --gpus N [--vram MiB]`: each task reserves N whole devices
+  (with at least that much VRAM each) on one worker; two tasks never share
+  a device, and devices are released exactly like slots and memory (on
+  result, cancellation release, disconnect or eviction). The task sees
+  `CUDA_VISIBLE_DEVICES` and `CMESH_GPUS` set to its devices, with
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
+- `blocked_reasons` explains GPU jobs, e.g. `needs 2 gpus with 16000 MiB
+  VRAM: no connected worker has them`; `cmesh status` shows each worker's
+  GPUs and which are busy (`WorkerView.busy_gpus`).
+
+### Compatibility
+
+- Protocol version stays 2; all new fields are optional and omitted when
+  unused. 1.0/1.1 workers lack the `gpus` feature and never receive GPU
+  tasks. The CLI (and `Client::submit_with_id`) refuses GPU jobs unless the
+  coordinator announces `gpus`, since an older coordinator would ignore the
+  fields and run the task anywhere. No database migration.
+- Apple Silicon GPUs report VRAM 0 (unified memory is already offered as
+  worker RAM and is not counted twice), so `--vram` never selects a Mac.
+  Macs get the `metal` tag, not `gpu`, so jobs that used `--require gpu`
+  for CUDA machines do not start landing on upgraded Macs.
+- GPU reservations are bookkeeping, like `--mem`: tasks without `--gpus`
+  are not hidden from GPUs.
+
+### Fixed
+
+- `benches/artifacts.rs` uses `as_chunks_mut` (clippy 1.100's
+  `chunks_exact_to_as_chunks`).
+
 ## [1.1.0] - 2026-12-05
 
 **Portable workloads.** Jobs can carry their input files to whichever

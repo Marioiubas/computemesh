@@ -63,6 +63,7 @@ async fn mesh(workers: u32) -> Mesh {
             mem_mb: 0,
             tags: vec![],
             features: vec![],
+            gpus: vec![],
         };
         let cfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, info);
         handles.push(tokio::spawn(worker::run(cfg)));
@@ -100,6 +101,8 @@ fn job(tasks: i64) -> JobSpec {
         inputs: None,
         collect: vec![],
         max_output_bytes: None,
+        gpus: 0,
+        vram_mb: 0,
     }
 }
 

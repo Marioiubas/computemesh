@@ -72,8 +72,22 @@ A task inherits the environment of the `cmesh worker` process that runs it,
 ignored), which the worker removes since 1.0.1. That covers
 `CMESH_WORKER_TOKEN`, `CMESH_ADMIN_TOKEN`, `CMESH_FINGERPRINT`,
 `CMESH_COORDINATOR` and anything added later. The only `CMESH_*` variables
-a task sees are the four ComputeMesh sets on purpose: `CMESH_JOB`,
-`CMESH_TASK_INDEX`, `CMESH_ATTEMPT` and `CMESH_CPUS`.
+a task sees are the ones ComputeMesh sets on purpose: `CMESH_JOB`,
+`CMESH_TASK_INDEX`, `CMESH_ATTEMPT`, `CMESH_CPUS` and, for a task with a
+GPU reservation (1.2), `CMESH_GPUS`. The worker sets them *after* removing
+the inherited ones, so their values always come from the worker; the scrub
+itself is unchanged. GPU tasks also get `CUDA_VISIBLE_DEVICES` and
+`CUDA_DEVICE_ORDER`, overriding any inherited or `--env` value.
+
+GPU inventories come from workers and are trusted like their other
+hardware claims (slots, memory, tags): a worker holding the worker token can
+already claim anything it likes. The coordinator still bounds what it
+accepts (64 devices, 128-byte names, unique indices). Tests inject fake
+inventories through the library's `NodeInfo` instead of a detection
+override, so there is no environment variable or hidden flag that could
+make a production worker report hardware it lacks; the only way to declare
+GPUs by hand is the documented `--gpus` / `--gpu-ids`, which only take
+effect when nothing was detected (or restrict what was).
 
 Before 1.0.1 this was not the case: a worker started from a shell that had
 exported `CMESH_ADMIN_TOKEN` (as the quick start suggests for the CLI) handed

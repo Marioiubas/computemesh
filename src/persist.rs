@@ -285,6 +285,7 @@ mod tests {
             mem_mb: 0,
             tags: vec![],
             features: vec![],
+            gpus: vec![],
         }
     }
 

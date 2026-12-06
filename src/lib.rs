@@ -18,6 +18,7 @@
 pub mod artifacts;
 pub mod client;
 pub mod coordinator;
+pub mod gpu;
 pub mod hub;
 pub mod persist;
 pub mod protocol;

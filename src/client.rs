@@ -91,11 +91,17 @@ impl Client {
     /// key returns the already committed job instead of creating a second
     /// one (if the coordinator [`supports`](Self::supports)
     /// `idempotent_submit`; a 1.0.0 coordinator ignores the key).
+    ///
+    /// A job asking for GPUs is refused locally unless the coordinator
+    /// announced `gpus` (see [`Self::require_gpus`]).
     pub async fn submit_with_id(
         &mut self,
         job: JobSpec,
         request_id: Option<String>,
     ) -> Result<(JobId, usize)> {
+        if job.gpus > 0 || job.vram_mb > 0 {
+            self.require_gpus()?;
+        }
         match self.request(Msg::Submit { job, request_id }).await? {
             Msg::Submitted { id, tasks } => Ok((id, tasks)),
             other => bail!("unexpected reply: {other:?}"),
@@ -168,6 +174,19 @@ impl Client {
             bail!(
                 "this coordinator does not support artifacts (--input, --collect, fetch); \
                  it must run ComputeMesh 1.1 or newer"
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless the coordinator announced the 1.2 `gpus` feature: an
+    /// older coordinator would ignore `--gpus` and run the task on any
+    /// machine, without reserving a device.
+    pub fn require_gpus(&self) -> Result<()> {
+        if !self.supports(features::GPUS) {
+            bail!(
+                "this coordinator does not support GPU reservations (--gpus, --vram); \
+                 it must run ComputeMesh 1.2 or newer"
             );
         }
         Ok(())
