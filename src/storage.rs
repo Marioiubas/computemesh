@@ -18,6 +18,10 @@
 //! * `submissions` (schema v2, 1.0.1): idempotency key → job id. Deleted
 //!   with its job (`ON DELETE CASCADE`), so a key is remembered exactly as
 //!   long as the job it created is retained.
+//! * `worker_tokens` (schema v3): per-worker credentials
+//!   (see [`crate::tokens`]). Only the SHA-256 of each token is stored.
+//!   `last_used_ms` is written in batches, so it may lag (and, after a
+//!   crash, miss) the most recent uses by up to the flush interval.
 //!
 //! # Durability
 //!
@@ -75,6 +79,19 @@ const MIGRATIONS: &[&str] = &[
          job_id     INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE
      ) WITHOUT ROWID;
      CREATE INDEX submissions_by_job ON submissions(job_id);",
+    // v3: per-worker tokens. A name is unique among tokens that are not
+    // revoked, so a retired machine's name can be reused.
+    "CREATE TABLE worker_tokens (
+         id            TEXT    PRIMARY KEY,
+         name          TEXT,
+         secret_sha256 BLOB    NOT NULL CHECK (length(secret_sha256) = 32),
+         created_ms    INTEGER NOT NULL,
+         expires_ms    INTEGER,
+         revoked_ms    INTEGER,
+         last_used_ms  INTEGER
+     ) WITHOUT ROWID;
+     CREATE UNIQUE INDEX worker_tokens_active_name ON worker_tokens(name)
+         WHERE name IS NOT NULL AND revoked_ms IS NULL;",
 ];
 
 /// Schema version this build creates and understands.
@@ -171,6 +188,33 @@ pub enum Op {
     /// already taken or the job does not exist; put it in the same batch as
     /// the job's [`Op::InsertJob`] so both commit or neither does.
     InsertSubmission { request_id: String, job_id: u64 },
+    /// Store a new worker token. Fails if the id, or the name among
+    /// non-revoked tokens, is taken.
+    InsertWorkerToken {
+        id: String,
+        name: Option<String>,
+        secret_sha256: [u8; 32],
+        created_ms: u64,
+        expires_ms: Option<u64>,
+    },
+    /// Revoke a worker token (an earlier revocation time is kept). Fails if
+    /// the token does not exist.
+    RevokeWorkerToken { id: String, revoked_ms: u64 },
+    /// Advance `last_used_ms` of worker tokens (never moves it back; unknown
+    /// ids are ignored).
+    TouchWorkerTokens { used: Vec<(String, u64)> },
+}
+
+/// A row of `worker_tokens`, as returned by [`Storage::load_worker_tokens`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredWorkerToken {
+    pub id: String,
+    pub name: Option<String>,
+    pub secret_sha256: [u8; 32],
+    pub created_ms: u64,
+    pub expires_ms: Option<u64>,
+    pub revoked_ms: Option<u64>,
+    pub last_used_ms: Option<u64>,
 }
 
 /// A job row plus its (sparse) task rows, as returned by [`Storage::load_all`].
@@ -432,6 +476,33 @@ impl Storage {
         Ok(out)
     }
 
+    /// Every worker token, ordered by id.
+    pub fn load_worker_tokens(&self) -> Result<Vec<StoredWorkerToken>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, secret_sha256, created_ms, expires_ms, revoked_ms, last_used_ms \
+             FROM worker_tokens ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let opt = |v: Option<i64>, what: &str| v.map(|v| to_u64(v, what)).transpose();
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let hash: Vec<u8> = r.get(2)?;
+            out.push(StoredWorkerToken {
+                secret_sha256: hash
+                    .try_into()
+                    .map_err(|_| anyhow!("bad hash length for worker token {id}"))?,
+                name: r.get(1)?,
+                created_ms: to_u64(r.get(3)?, "created_ms")?,
+                expires_ms: opt(r.get(4)?, "expires_ms")?,
+                revoked_ms: opt(r.get(5)?, "revoked_ms")?,
+                last_used_ms: opt(r.get(6)?, "last_used_ms")?,
+                id,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -599,6 +670,44 @@ fn apply_one(tx: &Transaction<'_>, op: &Op) -> Result<()> {
             tx.prepare_cached("INSERT INTO submissions (request_id, job_id) VALUES (?1, ?2)")?
                 .execute(params![request_id, to_i64(*job_id, "job id")?])?;
         }
+        Op::InsertWorkerToken {
+            id,
+            name,
+            secret_sha256,
+            created_ms,
+            expires_ms,
+        } => {
+            tx.prepare_cached(
+                "INSERT INTO worker_tokens (id, name, secret_sha256, created_ms, expires_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                id,
+                name,
+                &secret_sha256[..],
+                to_i64(*created_ms, "created_ms")?,
+                expires_ms.map(|e| to_i64(e, "expires_ms")).transpose()?
+            ])?;
+        }
+        Op::RevokeWorkerToken { id, revoked_ms } => {
+            let n = tx
+                .prepare_cached(
+                    "UPDATE worker_tokens SET revoked_ms = COALESCE(revoked_ms, ?2) WHERE id = ?1",
+                )?
+                .execute(params![id, to_i64(*revoked_ms, "revoked_ms")?])?;
+            if n == 0 {
+                bail!("worker token {id} not found");
+            }
+        }
+        Op::TouchWorkerTokens { used } => {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE worker_tokens SET last_used_ms = ?2 \
+                 WHERE id = ?1 AND (last_used_ms IS NULL OR last_used_ms < ?2)",
+            )?;
+            for (id, t) in used {
+                stmt.execute(params![id, to_i64(*t, "last_used_ms")?])?;
+            }
+        }
     }
     Ok(())
 }
@@ -698,7 +807,7 @@ mod tests {
             .unwrap();
         }
         let mut s = Storage::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(s.load_all().unwrap()[0].id, 3, "1.0.0 jobs survive");
         assert!(s.load_submissions().unwrap().is_empty());
         s.apply(&[Op::InsertSubmission {
@@ -707,6 +816,95 @@ mod tests {
         }])
         .unwrap();
         assert_eq!(s.load_submissions().unwrap(), vec![("r".to_string(), 3)]);
+    }
+
+    fn token_op(id: &str, name: Option<&str>) -> Op {
+        Op::InsertWorkerToken {
+            id: id.into(),
+            name: name.map(str::to_string),
+            secret_sha256: [7; 32],
+            created_ms: 5,
+            expires_ms: Some(99),
+        }
+    }
+
+    #[test]
+    fn a_1_1_database_migrates_to_v3_keeping_everything() {
+        let (_d, path) = tmp();
+        {
+            // Exactly what ComputeMesh 1.0.1 to 1.1 create: schema v2.
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.execute_batch(MIGRATIONS[1]).unwrap();
+            c.pragma_update(None, "user_version", 2).unwrap();
+            c.execute_batch(
+                "INSERT INTO jobs (id, spec_json, created_ms) VALUES (4, '{}', 1);
+                 INSERT INTO tasks VALUES (4, 0, 'succeeded', 1, 0, NULL);
+                 INSERT INTO submissions VALUES ('key', 4);
+                 INSERT INTO meta VALUES ('epoch', '7');",
+            )
+            .unwrap();
+        }
+        let mut s = Storage::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 3);
+        let jobs = s.load_all().unwrap();
+        assert_eq!((jobs[0].id, jobs[0].tasks.len()), (4, 1));
+        assert_eq!(s.load_submissions().unwrap(), vec![("key".to_string(), 4)]);
+        assert_eq!(s.epoch().unwrap(), 7);
+        assert!(s.load_worker_tokens().unwrap().is_empty());
+        s.apply(&[token_op("aaaaaaaaaaaa", Some("box"))]).unwrap();
+        drop(s);
+        let s = Storage::open(&path).unwrap();
+        assert_eq!(s.load_worker_tokens().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn worker_tokens_round_trip_revoke_and_touch() {
+        let (_d, path) = tmp();
+        let mut s = Storage::open(&path).unwrap();
+        s.apply(&[
+            token_op("aaaaaaaaaaaa", Some("box")),
+            token_op("bbbbbbbbbbbb", None),
+        ])
+        .unwrap();
+        // Same id, or same active name: rejected.
+        assert!(s.apply(&[token_op("aaaaaaaaaaaa", None)]).is_err());
+        assert!(s.apply(&[token_op("cccccccccccc", Some("box"))]).is_err());
+        // Revoking frees the name; the first revocation time is kept.
+        let revoke = |t| Op::RevokeWorkerToken {
+            id: "aaaaaaaaaaaa".into(),
+            revoked_ms: t,
+        };
+        s.apply(&[revoke(10)]).unwrap();
+        s.apply(&[revoke(20)]).unwrap();
+        assert!(s
+            .apply(&[Op::RevokeWorkerToken {
+                id: "zzzzzzzzzzzz".into(),
+                revoked_ms: 1
+            }])
+            .is_err());
+        s.apply(&[token_op("cccccccccccc", Some("box"))]).unwrap();
+        let touch = |t| Op::TouchWorkerTokens {
+            used: vec![("bbbbbbbbbbbb".into(), t), ("unknown".into(), t)],
+        };
+        s.apply(&[touch(50)]).unwrap();
+        s.apply(&[touch(40)]).unwrap(); // never moves back
+        let all = s.load_worker_tokens().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all[0],
+            StoredWorkerToken {
+                id: "aaaaaaaaaaaa".into(),
+                name: Some("box".into()),
+                secret_sha256: [7; 32],
+                created_ms: 5,
+                expires_ms: Some(99),
+                revoked_ms: Some(10),
+                last_used_ms: None,
+            }
+        );
+        assert_eq!(all[1].last_used_ms, Some(50));
+        assert_eq!(all[2].revoked_ms, None);
     }
 
     #[test]

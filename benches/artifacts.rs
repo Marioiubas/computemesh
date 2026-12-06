@@ -105,7 +105,7 @@ fn write_random(path: &Path, size: u64, seed: u64) -> io::Result<()> {
     let mut buf = vec![0u8; MIB as usize];
     let mut left = size;
     while left > 0 {
-        for w in buf.as_chunks_mut::<8>().0.iter_mut() {
+        for w in buf.as_chunks_mut::<8>().0 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
@@ -167,6 +167,7 @@ async fn mesh(workers: usize, slots: u32) -> Mesh {
             mem_mb: 0,
             tags: vec![],
             features: vec![],
+            gpus: vec![],
         };
         let mut cfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, info);
         cfg.state_dir = Some(wdir.path().to_path_buf());
@@ -208,6 +209,8 @@ fn job(command: &str, tasks: i64, inputs: Option<Digest>, collect: &[&str]) -> J
         inputs,
         collect: collect.iter().map(|s| s.to_string()).collect(),
         max_output_bytes: None,
+        gpus: 0,
+        vram_mb: 0,
     }
 }
 
