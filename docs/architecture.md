@@ -186,7 +186,9 @@ worker is removed.
 linking any vendor library:
 
 * NVIDIA: `nvidia-smi --query-gpu=index,uuid,name,memory.total
-  --format=csv,noheader,nounits`, killed after 5 s. A missing, failing or
+  --format=csv,noheader,nounits`, killed after 5 s (its whole process
+  group on Unix, so a wrapper script cannot outlive the bound; detection
+  never waits for the killed process to be reaped). A missing, failing or
   hung `nvidia-smi` means "no NVIDIA GPUs". The parser skips lines it does
   not understand, tolerates odd whitespace and commas in names, and maps
   `[N/A]` memory (e.g. MIG instances) to 0 = unknown.

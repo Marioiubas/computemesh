@@ -8,6 +8,42 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Fixed (1.2 review)
+
+- The `cancel_reason` of a job the coordinator cancelled is now stored
+  with the cancel (new `jobs.cancel_reason` column, part of the schema 3
+  migration), so after a restart `cmesh wait` no longer exits 0 for a job
+  that never ran: a job whose `--inputs-from` manifest could not be built,
+  or whose failed dependency retention has deleted. Re-deriving the reason
+  from a retained dependency remains only as a fallback.
+- The `nvidia-smi` 5 s timeout is a real bound: the process group is
+  killed and nothing waits for a wrapper's grandchild or for reaping, so a
+  forking shim or a wedged driver can no longer hang worker start-up.
+- A clean coordinator stop (Ctrl-C, and now SIGTERM on Unix) writes the
+  batched `last_used` times of worker tokens and waits for the commit
+  (`Coordinator::run_until`); dropping `Coordinator::run` also hands them
+  to the storage thread.
+- The scheduler's dependents index no longer grows with jobs that were
+  cancelled and garbage-collected while their dependency kept running.
+- `after` + `inputs_from` may hold at most 128 entries including repeats
+  (previously only distinct ids were counted, so a million duplicates were
+  accepted and re-sorted on every view); both lists are stored sorted and
+  deduplicated.
+- The coordinator log says why a worker token was refused (malformed,
+  unknown id, wrong secret, revoked, expired, wrong or disabled shared
+  token), as docs/security-model.md promised; the peer still gets the same
+  `invalid token`, and the work done up to the constant-time comparison
+  does not depend on the reason.
+- At most two `--inputs-from` manifests are built at once (they could all
+  start together after a restart, each holding hundreds of MiB).
+- A data connection whose handshake overlapped a `cmesh token revoke` could
+  stay open; it now re-checks the token after attaching to the session's
+  revoke signal. A revoked worker session no longer has results it had
+  queued accepted.
+- Revoked tokens no longer count toward the 10,000-token cap; at most
+  20,000 tokens are kept, and tokens revoked or expired more than 30 days
+  ago are deleted by housekeeping.
+
 ### Added
 
 - **GPUs are first-class hardware.** Workers detect NVIDIA GPUs with
@@ -85,8 +121,9 @@ version stays 2; the database migrates to schema 3 on first start.
 
 - The shared worker token keeps working by default; 1.0/1.1 workers and
   scripts need no change, and workers accept either kind of token in `-t`.
-- Schema 3 adds the `worker_tokens` table. Older coordinators refuse to
-  open a schema-3 database: downgrading means restoring a backup.
+- Schema 3 adds the `worker_tokens` table and the `jobs.cancel_reason`
+  column. Older coordinators refuse to open a schema-3 database:
+  downgrading means restoring a backup.
 
 ### Fixed
 
@@ -94,7 +131,8 @@ version stays 2; the database migrates to schema 3 on first start.
   `chunks_exact_to_as_chunks`).
 **Job dependencies.** Pipelines such as render → encode no longer need an
 outer script. Protocol version stays 2; the new fields are optional and
-gated by a new `dependencies` feature. No database migration.
+gated by a new `dependencies` feature. Cancel reasons are stored in the
+schema 3 `jobs.cancel_reason` column.
 
 ### Added
 

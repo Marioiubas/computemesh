@@ -221,19 +221,26 @@ if one did not succeed or is missing. This covers a crash after the
 dependency's failure was committed but before the dependent's cancel was:
 the cancel is decided again and committed at start. The `--inputs-from`
 manifest is rebuilt; it is a pure function of the dependency outputs, so a
-job whose tasks already ran with it gets the same digest. A job cancelled
-because of a dependency gets its `cancel_reason` re-derived from that
-dependency after a restart; if the dependency has since been deleted by
-retention, the reason is no longer shown (the job stays cancelled). A job a
-user cancelled while its dependency later failed may, after a restart,
-show the dependency's failure as its reason.
+job whose tasks already ran with it gets the same digest. The
+`cancel_reason` of a job the coordinator cancelled is stored with the
+cancel, in the same batch, so after a restart it is still shown (and
+`cmesh wait` still exits 2) even once retention has deleted the
+dependency, and for an `--inputs-from` staging failure, where every
+dependency succeeded. Only a cancelled job without a stored reason gets
+one re-derived from a retained dependency that did not succeed; that
+cannot happen to a job cancelled by a 1.2 coordinator, except a job a
+user cancelled while a dependency it waited for later failed, which may
+show that failure as its reason after a restart.
 
 **Data handoff limits** (`--inputs-from`): the combined input manifest must
 fit the manifest limits (at most 1,000,000 files in total, 256 MiB of
 manifest, paths at most 1024 bytes including the `deps/<job>/<index>/`
 prefix) and must not reuse a path of the job's own `--input`s. Otherwise
 the job is cancelled with the reason (`cancel_reason: cannot stage the
-outputs of its dependencies: …`). Each task of the dependent stages
+outputs of its dependencies: …`). The coordinator builds at most two such
+manifests at a time (a build can hold hundreds of MiB, and after a restart
+every released job asks for one at once); the others wait, shown as
+`preparing the outputs of job 12 as inputs`. Each task of the dependent stages
 **all** outputs of every task of the `--inputs-from` jobs, so a worker
 downloads them all (once per worker, through its cache).
 

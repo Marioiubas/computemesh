@@ -101,9 +101,13 @@ cmesh token revoke render-01                          # or its id
   expired is checked after that comparison. An unknown id, a known id with
   a wrong secret, a revoked, an expired and a malformed token therefore do
   the same work and all get the same `Rejected { "invalid token" }` as any
-  other wrong token. (The coordinator's own log says which it was.) Tokens
-  that do not start with `cmw_` are compared, in constant time, with the
-  shared token only.
+  other wrong token. The coordinator's own log says which it was
+  (`rejected worker` / `rejected data connection` with `reason=` malformed
+  worker token, unknown worker token id, wrong secret, revoked, expired,
+  wrong or disabled shared token); the kind is worked out after the
+  comparison and is never sent to the peer, and the log names a token by
+  its id at most, never its secret. Tokens that do not start with `cmw_`
+  are compared, in constant time, with the shared token only.
 * **Same limits as before.** Token checks happen after the unchanged
   pre-authentication limits (per-IP and global handshake caps, 5 s
   deadline, 64 KiB hello), so per-worker tokens add no new unauthenticated
@@ -124,14 +128,24 @@ cmesh token revoke render-01                          # or its id
   housekeeping tick, at most a few seconds).
 * **Data connections** of a worker must present the token its control
   connection used (plus that connection's session secret, as before), so a
-  worker cannot borrow another machine's token for its uploads.
+  worker cannot borrow another machine's token for its uploads. A data
+  connection attaches to the session's revoke signal *before* the token is
+  checked a second time under the coordinator's state lock, so a revoke
+  that lands during its handshake is never missed. Once a session is told
+  to end, results it had already sent but the coordinator had not yet
+  processed are dropped (their tasks are requeued as on any disconnect).
 * **`last_used`** is the time of the last successful authentication of the
   token (worker or data connection). It is updated in memory at once but
   written to disk at most once a minute, in one batched statement, so a
-  storm of reconnects cannot turn into a storm of writes. After a crash
-  the stored value may be up to a minute old.
-* **Creation is durable** before the token is shown or usable; at most
-  10,000 tokens (including revoked ones) can exist.
+  storm of reconnects cannot turn into a storm of writes. A clean stop
+  (Ctrl-C or SIGTERM to `cmesh coordinator`) writes the pending times
+  before it exits; after a crash the stored value may be up to a minute
+  old.
+* **Creation is durable** before the token is shown or usable. At most
+  10,000 tokens that are not revoked can exist, and at most 20,000 are
+  kept in all. A token revoked or expired more than 30 days ago is deleted
+  by the coordinator's housekeeping (`CoordinatorConfig::token_retention`):
+  it leaves `cmesh token list`, and stays refused like any unknown id.
 * **Names** (`--name`, 1–64 of `[A-Za-z0-9._-]`) are unique among tokens
   that are not revoked; a retired machine's name can be reused by its
   replacement. Revoke by id to be unambiguous.

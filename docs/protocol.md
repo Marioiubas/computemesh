@@ -202,7 +202,9 @@ VRAM (otherwise e.g. `needs 2 gpus with 16000 MiB VRAM: no connected
 worker has them`).
 
 **Dependencies** (`after`, `inputs_from`, omitted when empty). At submit,
-at most 64 distinct dependencies; each must be an existing job (so it was
+at most 128 entries in the two lists together (repeats included) and at
+most 64 distinct dependencies; the coordinator stores both lists sorted
+and without repeats. Each dependency must be an existing job (so it was
 submitted earlier and has a lower id: a job cannot depend on itself and
 cycles cannot be formed), must not have finished without succeeding, and an
 `inputs_from` job must `collect` something. Anything else is an `error`
@@ -287,7 +289,7 @@ With the `dependencies` feature (both omitted when empty):
   its own, e.g. `dependency job 12 failed (2 of 10 tasks failed)`,
   `dependency job 12 was cancelled`, `dependency job 12 no longer exists`,
   `cannot stage the outputs of its dependencies: …`. Null for a job a user
-  cancelled.
+  cancelled. Stored with the cancel, so it survives restarts.
 
 `TaskView`: `slot`, `index`, `status`, `attempts` (failed attempts so far),
 `worker` (name), `last` (`TaskResult` or null; tails are empty unless
