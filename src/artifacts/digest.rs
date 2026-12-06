@@ -62,7 +62,7 @@ impl Digest {
             return Err(ArtifactError::InvalidDigest(hex.chars().take(80).collect()));
         }
         let mut out = [0u8; 32];
-        for (i, pair) in bytes.chunks_exact(2).enumerate() {
+        for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
             let hi = lower_hex_value(pair[0]);
             let lo = lower_hex_value(pair[1]);
             match (hi, lo) {

@@ -379,8 +379,8 @@ fn render_fingerprint(digest: &[u8; 32]) -> String {
 fn decode_fingerprint(normalised: &str) -> [u8; 32] {
     let hex = &normalised.as_bytes()[FINGERPRINT_PREFIX.len()..];
     let mut out = [0u8; 32];
-    for (i, pair) in hex.chunks_exact(2).enumerate() {
-        let pair = std::str::from_utf8(pair).expect("validated hex");
+    for (i, pair) in hex.as_chunks::<2>().0.iter().enumerate() {
+        let pair = std::str::from_utf8(pair.as_slice()).expect("validated hex");
         out[i] = u8::from_str_radix(pair, 16).expect("validated hex");
     }
     out

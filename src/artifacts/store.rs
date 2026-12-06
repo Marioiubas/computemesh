@@ -142,8 +142,8 @@ impl FromStr for UploadId {
             return Err(bad());
         }
         let mut b = [0u8; 16];
-        for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
-            let txt = std::str::from_utf8(chunk).map_err(|_| bad())?;
+        for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let txt = std::str::from_utf8(chunk.as_slice()).map_err(|_| bad())?;
             if txt.bytes().any(|c| !matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
                 return Err(bad());
             }
