@@ -665,9 +665,11 @@ async fn run_workspace_task(
         keep: ctx.local.keep,
         store: store.clone(),
         owner: owner.clone(),
+        busy: Arc::default(),
     };
-    let w = ws.clone();
+    let (w, busy) = (ws.clone(), guard.busy.clone());
     let made = tokio::task::spawn_blocking(move || {
+        let _busy = lock_busy(&busy);
         if w.exists() {
             remove_tree(&w)?;
         }
@@ -703,8 +705,12 @@ async fn run_workspace_task(
             }
             None => return (fail(result, timed_out("fetching inputs")), Some(guard)),
         };
-        let (s, w) = (store.clone(), ws.clone());
-        let staged = tokio::task::spawn_blocking(move || stage(&s, &m, &w)).await;
+        let (s, w, busy) = (store.clone(), ws.clone(), guard.busy.clone());
+        let staged = tokio::task::spawn_blocking(move || {
+            let _busy = lock_busy(&busy);
+            stage(&s, &m, &w)
+        })
+        .await;
         if let Err(e) = staged.map_err(io_err).and_then(|r| r.map_err(io_err)) {
             return (
                 fail(result, format!("failed to start: staging inputs: {e}")),
@@ -717,7 +723,7 @@ async fn run_workspace_task(
     if result.success && !task.collect.is_empty() {
         match within(
             deadline,
-            collect_and_upload(&connector, &store, &task, &ws, &owner),
+            collect_and_upload(&connector, &store, &task, &ws, &owner, &guard.busy),
         )
         .await
         {
@@ -787,6 +793,7 @@ async fn collect_and_upload(
     task: &TaskSpec,
     ws: &Path,
     owner: &str,
+    busy: &Arc<std::sync::Mutex<()>>,
 ) -> Result<Digest> {
     let pats = task
         .collect
@@ -799,8 +806,14 @@ async fn collect_and_upload(
             .unwrap_or_else(crate::hub::default_max_output_bytes),
         ..CollectLimits::default()
     };
-    let (s, w, o) = (store.clone(), ws.to_path_buf(), owner.to_string());
+    let (s, w, o, busy) = (
+        store.clone(),
+        ws.to_path_buf(),
+        owner.to_string(),
+        busy.clone(),
+    );
     let (m, md) = tokio::task::spawn_blocking(move || -> Result<(Manifest, Digest)> {
+        let _busy = lock_busy(&busy);
         let m = collect(&s, &w, &pats, &limits, Some(&o))?;
         let md = s.put_manifest(&m, Some(&o))?;
         Ok((m, md))
@@ -849,27 +862,63 @@ async fn upload_outputs(
 /// (after the result is sent, or when the task is aborted) deletes the
 /// workspace unless `--keep-workspaces`, unpins the lease's blobs and trims
 /// the cache to its quota, on a background thread.
+///
+/// Aborting the task future does not stop blocking work it started
+/// (creating or staging the workspace, collecting outputs) or kill its
+/// processes synchronously, so the cleanup thread first waits for `busy`
+/// (held by every blocking step that writes into the workspace), retries the
+/// removal briefly while a killed process may still finish a write, and
+/// unpins twice, the second time after any in-flight pin has landed.
 struct WorkspaceGuard {
     path: PathBuf,
     keep: bool,
     store: BlobStore,
     owner: String,
+    busy: Arc<std::sync::Mutex<()>>,
 }
+
+/// Locks a workspace's `busy` mutex. A step that panicked while holding it
+/// changed nothing the cleanup cares about, so poisoning is ignored.
+fn lock_busy(busy: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    busy.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long the cleanup keeps retrying a workspace removal, and how long it
+/// waits before the second unpin.
+const CLEANUP_RETRY: Duration = Duration::from_millis(100);
+const CLEANUP_ATTEMPTS: u32 = 30;
 
 impl Drop for WorkspaceGuard {
     fn drop(&mut self) {
-        let (path, keep, store, owner) = (
+        let (path, keep, store, owner, busy) = (
             std::mem::take(&mut self.path),
             self.keep,
             self.store.clone(),
             std::mem::take(&mut self.owner),
+            self.busy.clone(),
         );
         std::thread::spawn(move || {
+            // Blocking steps of an aborted task finish before anything is
+            // removed (they would recreate what was deleted).
+            drop(lock_busy(&busy));
             if !keep {
-                if let Err(e) = remove_tree(&path) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        warn!("cannot remove workspace {}: {e}", path.display());
+                let mut attempt = 1;
+                loop {
+                    match remove_tree(&path) {
+                        Ok(()) if !path.exists() => break,
+                        Ok(()) => {}
+                        Err(e) if attempt >= CLEANUP_ATTEMPTS => {
+                            warn!("cannot remove workspace {}: {e}", path.display());
+                            break;
+                        }
+                        Err(_) => {}
                     }
+                    if attempt >= CLEANUP_ATTEMPTS {
+                        warn!("workspace {} keeps reappearing", path.display());
+                        break;
+                    }
+                    attempt += 1;
+                    std::thread::sleep(CLEANUP_RETRY);
                 }
                 // Drop the empty task-<S> and job-<J> directories too.
                 let mut p = path.parent();
@@ -880,6 +929,11 @@ impl Drop for WorkspaceGuard {
                     }
                 }
             }
+            let _ = store.unpin(&owner);
+            // A pin still in flight when the task was aborted (input fetch,
+            // output collection) lands within milliseconds; catch it too.
+            // The owner names this lease only, so a late unpin is harmless.
+            std::thread::sleep(CLEANUP_RETRY * 5);
             let _ = store.unpin(&owner);
             let _ = store.gc(&GcPolicy {
                 target_bytes: None,
@@ -1056,6 +1110,44 @@ fn total_memory_mb() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: cancelling a task while a blocking step was still
+    /// creating its workspace left the workspace behind, because the cleanup
+    /// thread removed it first and the step then recreated it.
+    #[test]
+    fn workspace_cleanup_waits_for_blocking_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            BlobStore::open_dir(dir.path().join("artifacts"), StoreConfig::default()).unwrap();
+        let ws = dir.path().join("workspaces/job-1/task-0/lease-9");
+        let guard = WorkspaceGuard {
+            path: ws.clone(),
+            keep: false,
+            store,
+            owner: "lease:9".into(),
+            busy: Arc::default(),
+        };
+        let busy = guard.busy.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let step = std::thread::spawn(move || {
+            let _busy = lock_busy(&busy);
+            locked_tx.send(()).unwrap();
+            // The task is aborted while this step runs...
+            std::thread::sleep(Duration::from_millis(200));
+            // ...and the step still creates the workspace afterwards.
+            std::fs::create_dir_all(ws.join("out")).unwrap();
+            std::fs::write(ws.join("out/a"), b"x").unwrap();
+        });
+        locked_rx.recv().unwrap();
+        drop(guard);
+        step.join().unwrap();
+        let root = dir.path().join("workspaces");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_dir(&root).unwrap().next().is_some() {
+            assert!(Instant::now() < deadline, "workspace left behind");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     fn task(cmd: &str, timeout: Option<u64>) -> TaskSpec {
         TaskSpec {

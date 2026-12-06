@@ -97,6 +97,12 @@ database migrates to schema 3 on first start.
 
 ### Fixed
 
+- Cancelling a task while the worker was still creating or staging its
+  workspace could leave the workspace directory behind until the worker
+  restarted: the cleanup ran first and the setup step then recreated it.
+  Cleanup now waits for the task's blocking steps, retries briefly while a
+  killed process finishes a write, and unpins the lease's cached files a
+  second time to catch a pin that was in flight.
 - Transfer chunks are flushed one by one. Before, the tail of a chunk
   could sit in the TLS buffer while the sender's source stalled, so the hub
   saw no progress and a dropped upload lost that chunk instead of resuming
