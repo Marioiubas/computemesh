@@ -801,10 +801,14 @@ async fn housekeeping(shared: Arc<Shared>) {
         }
         if last_token_purge.is_none_or(|t| t.elapsed() >= GC_INTERVAL) {
             last_token_purge = Some(Instant::now());
-            let retention = u64::try_from(shared.cfg.token_retention.as_millis()).unwrap_or(u64::MAX);
+            let retention =
+                u64::try_from(shared.cfg.token_retention.as_millis()).unwrap_or(u64::MAX);
             let ids = shared.tokens().purge(now_ms.saturating_sub(retention));
             if !ids.is_empty() {
-                info!(tokens = ids.len(), "deleted long revoked or expired worker tokens");
+                info!(
+                    tokens = ids.len(),
+                    "deleted long revoked or expired worker tokens"
+                );
                 shared.persister.send(vec![Op::DeleteWorkerTokens { ids }]);
             }
         }
@@ -2032,7 +2036,7 @@ mod tests {
         );
         // Handshake step 1: the token is valid.
         assert_eq!(shared.verify_worker(&new.token), Ok(cred.clone()));
-        let mut ok = attach_data_session(&shared, &cred, 7, "s3cret").unwrap();
+        let ok = attach_data_session(&shared, &cred, 7, "s3cret").unwrap();
         assert!(!ok.has_changed().unwrap());
         assert!(attach_data_session(&shared, &cred, 7, "wrong").is_err());
         // The revoke runs completely before step 2 ...

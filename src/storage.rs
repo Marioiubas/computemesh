@@ -870,7 +870,10 @@ mod tests {
         assert_eq!(s.schema_version().unwrap(), 3);
         let jobs = s.load_all().unwrap();
         assert_eq!((jobs[0].id, jobs[0].tasks.len()), (4, 1));
-        assert_eq!((jobs[0].cancelled, jobs[0].cancel_reason.as_deref()), (false, None));
+        assert_eq!(
+            (jobs[0].cancelled, jobs[0].cancel_reason.as_deref()),
+            (false, None)
+        );
         assert_eq!(s.load_submissions().unwrap(), vec![("key".to_string(), 4)]);
         assert_eq!(s.epoch().unwrap(), 7);
         assert!(s.load_worker_tokens().unwrap().is_empty());
@@ -884,7 +887,10 @@ mod tests {
         drop(s);
         let s = Storage::open(&path).unwrap();
         assert_eq!(s.load_worker_tokens().unwrap().len(), 1);
-        assert_eq!(s.load_all().unwrap()[0].cancel_reason.as_deref(), Some("why"));
+        assert_eq!(
+            s.load_all().unwrap()[0].cancel_reason.as_deref(),
+            Some("why")
+        );
     }
 
     #[test]
@@ -898,12 +904,18 @@ mod tests {
                 id: 1,
                 reason: Some("dependency job 9 failed".into()),
             },
-            Op::MarkCancelled { id: 2, reason: None },
+            Op::MarkCancelled {
+                id: 2,
+                reason: None,
+            },
         ])
         .unwrap();
         // A later cancel without a reason keeps the stored one.
-        s.apply(&[Op::MarkCancelled { id: 1, reason: None }])
-            .unwrap();
+        s.apply(&[Op::MarkCancelled {
+            id: 1,
+            reason: None,
+        }])
+        .unwrap();
         let jobs = s.load_all().unwrap();
         assert_eq!(
             jobs.iter()
@@ -1180,7 +1192,10 @@ mod tests {
                 },
                 upsert(1, 0, StoredStatus::Succeeded),
                 upsert(1, 9, StoredStatus::Failed),
-                Op::MarkCancelled { id: 1, reason: None },
+                Op::MarkCancelled {
+                    id: 1,
+                    reason: None,
+                },
                 Op::SetMeta {
                     key: "k".into(),
                     value: "v".into(),
@@ -1193,7 +1208,11 @@ mod tests {
             assert_eq!(s.get_meta("k").unwrap(), None);
         }
         // The connection is still usable after a failed batch.
-        s.apply(&[Op::MarkCancelled { id: 1, reason: None }]).unwrap();
+        s.apply(&[Op::MarkCancelled {
+            id: 1,
+            reason: None,
+        }])
+        .unwrap();
         assert!(s.load_all().unwrap()[0].cancelled);
         // And reopening shows the same thing.
         drop(s);

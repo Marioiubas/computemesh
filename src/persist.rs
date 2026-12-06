@@ -402,7 +402,10 @@ mod tests {
             let mut st = Storage::open(&path).unwrap();
             st.apply(&[
                 Op::insert_job_spec(1, &spec(5), 10).unwrap(),
-                Op::MarkCancelled { id: 1, reason: None },
+                Op::MarkCancelled {
+                    id: 1,
+                    reason: None,
+                },
                 Op::MarkFinished {
                     id: 1,
                     finished_ms: 20,
@@ -465,7 +468,10 @@ mod tests {
             s.job(3).unwrap().cancel_reason.as_deref(),
             Some("cannot stage the outputs of its dependencies: x")
         );
-        assert!(s.take_events().is_empty(), "finished jobs are not re-decided");
+        assert!(
+            s.take_events().is_empty(),
+            "finished jobs are not re-decided"
+        );
     }
 
     #[test]
@@ -503,7 +509,10 @@ mod tests {
             let mut st = Storage::open(&path).unwrap();
             st.apply(&[
                 Op::insert_job_spec(1, &spec(1), 10).unwrap(),
-                Op::MarkCancelled { id: 1, reason: None },
+                Op::MarkCancelled {
+                    id: 1,
+                    reason: None,
+                },
                 Op::MarkFinished {
                     id: 1,
                     finished_ms: 20,
@@ -531,7 +540,10 @@ mod tests {
             finished_ms: 1,
         }]);
         assert!(bad.blocking_recv().unwrap().is_err());
-        let ok = p.send_acked(vec![Op::MarkCancelled { id: 4, reason: None }]);
+        let ok = p.send_acked(vec![Op::MarkCancelled {
+            id: 4,
+            reason: None,
+        }]);
         ok.blocking_recv().unwrap().unwrap();
         let st = Storage::open(&path).unwrap();
         let jobs = st.load_all().unwrap();

@@ -37,9 +37,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
     features, is_reserved_env, Digest, GpuInfo, JobId, JobSpec, JobView, Lease, Msg, NodeInfo,
-    TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId, MAX_DEPENDENCIES,
-    MAX_DEPENDENCY_ENTRIES, MAX_GPUS,
-    MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
+    TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId, MAX_DEPENDENCIES, MAX_DEPENDENCY_ENTRIES,
+    MAX_GPUS, MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
 };
 
 /// Blocked reason for an artifact job when no connected worker can stage
