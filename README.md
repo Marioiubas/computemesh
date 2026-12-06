@@ -32,8 +32,10 @@ large test matrices: workloads made of many **independent** tasks.
   certificate pinned by fingerprint, and separate tokens for workers and for
   admins.
 - **Hardware-aware placement.** Tasks can ask for N CPU slots, a memory
-  *reservation*, a minimum machine size, or tags such as `gpu`. Each task
-  goes to the least-loaded machine that qualifies.
+  *reservation*, a minimum machine size, whole **GPUs** (optionally with a
+  minimum VRAM), or tags such as `cuda`. Each task goes to the least-loaded
+  machine that qualifies; a GPU task gets specific devices that no other
+  task holds at the same time.
 - **Fault tolerant.** Crashed, frozen or partitioned workers are detected
   and their tasks requeued. Every assignment carries a lease, so a late
   result from a run that no longer owns the task is ignored.
@@ -88,7 +90,8 @@ export CMESH_FINGERPRINT=sha256:d3a661fa9739a509af5527529d0be131723f6f286a8c5367
 export CMESH_WORKER_TOKEN=w_<worker-token>
 
 cmesh worker                                    # all cores, all memory
-cmesh worker --slots 6 --memory 32000 --tag gpu # 6 slots, offer 32 GB, tagged
+cmesh worker --slots 6 --memory 32000 --tag blender # 6 slots, offer 32 GB, tagged
+cmesh worker --gpu-ids 0,2                      # only offer GPUs 0 and 2
 ```
 
 or, without environment variables:
@@ -102,7 +105,7 @@ export CMESH_COORDINATOR=192.168.1.10:7878 CMESH_FINGERPRINT=sha256:d3a6… CMES
 
 cmesh submit -r 1:300 --wait -- blender -b scene.blend -o //out/ -f {i}
 cmesh submit -r 0:999 --cpus 2 --timeout 600 -- python sim.py --seed {i}
-cmesh submit -r 1:8 --require gpu --mem 12000 -- python train.py --fold {i}
+cmesh submit -r 1:8 --gpus 1 --vram 16000 --mem 12000 -- python train.py --fold {i}
 ```
 
 `--mem 12000` **reserves** 12 GB per running task, so a 32 GB machine runs
@@ -113,8 +116,9 @@ are set for every task; every other `CMESH_*` variable (including the
 tokens) is removed from task environments, and `--env` cannot set one.
 
 If a job cannot be placed, `cmesh status` says why, e.g. `waiting: no
-workers connected` or `waiting: requires tag gpu: no connected worker has
-it`. `cmesh submit` sends an idempotency key and retries once on a dropped
+workers connected`, `waiting: requires tag gpu: no connected worker has
+it` or `waiting: needs 2 gpus with 16000 MiB VRAM: no connected worker has
+them`. `cmesh submit` sends an idempotency key and retries once on a dropped
 connection without creating a duplicate; pass `--request-id <ID>` to make
 your own retries safe too.
 
@@ -143,6 +147,33 @@ coordinator banner has its address and state path changed, and long values
 shortened with `…`). The examples in [`examples/`](examples/) go further: a
 [Monte Carlo estimate of pi](examples/monte-carlo-pi/) and a
 [parameter sweep](examples/parameter-sweep/).
+
+## GPUs
+
+Workers find their GPUs on their own: every NVIDIA GPU that `nvidia-smi`
+lists (index, name, VRAM; a missing or hung `nvidia-smi` just means no
+NVIDIA GPUs), or the integrated GPU of an Apple Silicon Mac. `cmesh worker`
+prints what it found. `--gpus N` offers only the first N, `--gpus none`
+none, `--gpu-ids 0,2` exactly those indices. On a machine where nothing is
+detected (AMD, Intel, …) the same flags *declare* devices with unknown VRAM.
+Detected GPUs add tags: `gpu` and `cuda` for NVIDIA, `metal` for Apple
+(deliberately not `gpu`, so an upgraded Mac does not start receiving jobs
+that used `--require gpu` to mean "has CUDA"); tags you pass are kept.
+
+`cmesh submit --gpus N` reserves N whole GPUs per task; the task sees
+`CUDA_VISIBLE_DEVICES` (with `CUDA_DEVICE_ORDER=PCI_BUS_ID`, so indices
+match `nvidia-smi`) and `CMESH_GPUS` set to exactly its devices, and no other
+GPU task gets them until it ends. `--vram MiB` only uses GPUs with at least
+that much memory. Two 1-GPU tasks on a 2-GPU machine run side by side on
+different devices; a third waits. Add `--require cuda` if the job needs
+NVIDIA rather than any GPU.
+
+Apple Silicon has *unified* memory: it is already offered as the machine's
+RAM (`--mem` reserves it), so the GPU reports VRAM as unknown (0) and is
+never chosen for a job with `--vram`. Reservations are bookkeeping, like
+`--mem`: tasks without `--gpus` are not stopped from opening a GPU.
+`--gpus` needs a 1.2+ coordinator (the CLI refuses otherwise) and only
+1.2+ workers receive GPU tasks.
 
 ## Portable workloads
 
@@ -225,8 +256,8 @@ and 1.1 in any combination. Details:
 | Command | Purpose | Key options |
 |---|---|---|
 | `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G) |
-| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces` |
-| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G) |
+| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces`, `--gpus N\|none`, `--gpu-ids 0,2` |
+| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--gpus`, `--vram` (MiB), `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G) |
 | `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
 | `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |
 | `cmesh status` | Workers and jobs, and why stuck jobs wait | |

@@ -78,10 +78,13 @@ like 1.0.0":
 | `idempotent_submit` | `submit.request_id` is honoured | The key is ignored; do not retry a submit automatically |
 | `blocked_reasons` | `JobView.blocked_reasons` is filled in | Only the generic `no_eligible_worker` flag |
 | `artifacts` (1.1) | Artifact store: `HelloData` data connections, `ArtifactStatus`/`ArtifactGc`, `JobSpec.inputs`/`collect`/`max_output_bytes`, `TaskResult.outputs`, `JobQuery.offset`, `Welcome.session` for workers | Refuse `--input`, `--collect`, `fetch`, `artifacts`: a 1.0 coordinator would drop the fields (and close the connection on the new message types) |
+| `gpus` (1.2) | GPU reservations: `JobSpec.gpus`/`vram_mb` are honoured, `TaskSpec.gpus` names the reserved devices, `WorkerView.busy_gpus` | Refuse `--gpus`/`--vram`: an older coordinator would ignore the fields and run the task on any machine without reserving a device |
 
 Workers announce their own capabilities in `NodeInfo.features` (1.1+,
-default `[]`); today only `artifacts`, which makes them eligible for jobs
-with inputs or outputs.
+default `[]`): `artifacts` makes them eligible for jobs with inputs or
+outputs; `gpus` (1.2) means they expose `TaskSpec.gpus` to the task, and
+only then is their `NodeInfo.gpus` inventory used (a worker without it is
+treated as having no GPUs).
 
 Before 1.1, features only described optional fields of existing messages.
 1.1's `artifacts` also gates new message *types*: they are only ever sent to
@@ -138,7 +141,14 @@ Worker connections are asynchronous in both directions.
 | `slots` | u32 | Concurrent task slots offered (at least 1) |
 | `mem_mb` | u64 | Memory offered in MiB, 0 = unknown |
 | `tags` | [string] | Capability labels |
-| `features` | [string] | 1.1: protocol capabilities, e.g. `artifacts` (default `[]`, omitted when empty) |
+| `features` | [string] | 1.1: protocol capabilities, e.g. `artifacts`, `gpus` (default `[]`, omitted when empty) |
+| `gpus` | [GpuInfo] | 1.2: GPU inventory (default `[]`, omitted when empty); ignored without the `gpus` feature |
+
+`GpuInfo`: `index` (u32, the vendor's device index, i.e. the `nvidia-smi`
+index in PCI bus order), `name` (string), `vram_mb` (u64, 0 = unknown or
+shared, as on Apple Silicon), `kind` (`cuda`, `metal` or `generic`). The
+coordinator keeps the first device per index, at most 64 devices, and
+truncates names to 128 bytes.
 
 `JobSpec` (fields marked *default* may be omitted):
 
@@ -159,18 +169,27 @@ Worker connections are asynchronous in both directions.
 | `inputs` | digest? | null | 1.1: input manifest in the hub; rejected at submit unless the manifest and every blob are there (then pinned `job:<id>`). Incompatible with `cwd` |
 | `collect` | [string] | [] | 1.1: output glob patterns, validated at submit (at most 64) |
 | `max_output_bytes` | u64? | null | 1.1: output limit per task (default 16 GiB) |
+| `gpus` | u32 | 0 | 1.2: whole GPUs reserved per task (at most 64) |
+| `vram_mb` | u64 | 0 | 1.2: eligibility: every assigned GPU has at least this much VRAM (requires `gpus ≥ 1`; devices with unknown VRAM never qualify) |
 
 The three 1.1 fields are omitted from the JSON when unset, so a job without
 artifacts serialises exactly as in 1.0. A job with `inputs` or `collect` is
 only placed on workers whose `NodeInfo.features` contains `artifacts`
 (otherwise `blocked_reasons` says `needs artifact support: no connected
-worker runs ComputeMesh 1.1+ with artifacts enabled`).
+worker runs ComputeMesh 1.1+ with artifacts enabled`). The two 1.2 fields
+are likewise omitted when 0; a job with `gpus > 0` is only placed on a
+worker with the `gpus` feature that has that many free devices with enough
+VRAM (otherwise e.g. `needs 2 gpus with 16000 MiB VRAM: no connected
+worker has them`).
 
 `TaskSpec` (in `assign`): `job`, `slot` (0-based position in the job),
 `index` (the `{i}` value), `attempt` (1-based: failed attempts + losses +
 1), `lease` (u64, default 0), `command` (already rendered), `cpus`,
 `timeout_secs`, `cwd`, `env`, and in 1.1 (omitted when unset) `inputs`,
-`collect`, `max_output_bytes` copied from the job.
+`collect`, `max_output_bytes` copied from the job, and in 1.2 `gpus`:
+the `GpuInfo.index` values of the devices reserved for this assignment
+(omitted when empty). The worker sets `CUDA_VISIBLE_DEVICES` and
+`CMESH_GPUS` to them (comma-separated) and `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
 
 `TaskResult` (in `task_done`): `job`, `slot`, `index`, `attempt`, `lease`
 (must be copied from the `TaskSpec`), `worker` (name), `success`,
@@ -184,7 +203,8 @@ aborted, or never started), `duration_ms`,
 it verified; see [failure-semantics.md](failure-semantics.md#outputs).
 
 `WorkerView`: `id`, `info`, `addr`, `busy_slots`, `reserved_mem_mb`,
-`running`, `completed`, `failed`, `connected_secs`.
+`running`, `completed`, `failed`, `connected_secs`, and in 1.2 `busy_gpus`
+([u32], indices reserved by running tasks; omitted when empty).
 
 `JobView`: `id`, `name`, `total`, `pending`, `running`, `succeeded`,
 `failed`, `cancelled`, `elapsed_ms`, `finished`, `no_eligible_worker`
@@ -250,7 +270,17 @@ optional fields: `welcome.features`, `submit.request_id`, `JobView.durable`
 and `JobView.blocked_reasons`. 1.1 stays on version 2: optional fields
 (`NodeInfo.features`, `Welcome.session`, the artifact fields of `JobSpec`,
 `TaskSpec` and `TaskResult`, `JobQuery.offset`) plus new message types that
-are only sent after `artifacts` was announced.
+are only sent after `artifacts` was announced. 1.2 stays on version 2 and
+only adds optional fields (`NodeInfo.gpus`, `JobSpec.gpus`/`vram_mb`,
+`TaskSpec.gpus`, `WorkerView.busy_gpus`) and the `gpus` feature.
+
+**Compatibility of 1.2 with 1.1/1.0**: a 1.0/1.1 worker announces no `gpus`
+feature, so a 1.2 coordinator treats it as GPU-less and never sends it a
+GPU task (it would not restrict the devices). A 1.2 worker on an older
+coordinator just has its inventory ignored. A 1.2 CLI refuses `--gpus` and
+`--vram` unless the coordinator announced `gpus`, because an older
+coordinator would silently drop the fields and run the task anywhere. Jobs
+without GPUs serialise byte-for-byte as in 1.1.
 
 **Compatibility of 1.1 with 1.0.x**, for jobs without artifacts:
 
@@ -288,6 +318,9 @@ migration: job specs and task results are stored as JSON and gain only
 optional fields, and artifact pins live in the store's own
 `<state_dir>/artifacts/index.db`. (A 1.0.1 coordinator can open a 1.1
 database, but would ignore artifact fields of jobs submitted under 1.1;
-don't downgrade with artifact jobs in flight.) A 1.0.0 database
+don't downgrade with artifact jobs in flight.) 1.2 needs no migration
+either: the GPU fields live in the job spec JSON, and device reservations,
+like slot reservations, are never persisted (a restored running task is
+requeued and gets devices anew). A 1.0.0 database
 is migrated in place on first start; after that, 1.0.0 refuses to open it,
 so downgrading means restoring a backup of the state directory.
