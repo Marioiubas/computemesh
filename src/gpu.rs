@@ -83,36 +83,93 @@ fn parse_mib(s: &str) -> u64 {
 }
 
 /// Runs `program args` and returns its stdout if it exits successfully
-/// within `timeout`; kills it otherwise.
+/// within `timeout`; kills it otherwise. The bound is real: this never
+/// waits past `timeout` for the child, its exit status or its stdout.
+///
+/// On Unix the child gets its own process group and the whole group is
+/// killed at the deadline, so a wrapper (a shell shim, as `nvidia-smi`
+/// often is in containers) cannot leave a grandchild holding stdout open.
+/// Stdout is read on a helper thread that reports through a channel, and
+/// after a kill the child is reaped on a detached thread: a process stuck
+/// in the kernel (a wedged driver, the case the timeout is for) may never
+/// die, and must not block worker start-up either.
 fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
+    let deadline = Instant::now() + timeout;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
     // Read concurrently so a chatty child can't block on a full pipe while
     // we poll for its exit.
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut s = String::new();
-        stdout.read_to_string(&mut s).map(|_| s)
+        let _ = tx.send(stdout.read_to_string(&mut s).map(|_| s));
     });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+    let mut out: Option<std::io::Result<String>> = None;
+    let mut status = None;
+    loop {
+        if out.is_none() {
+            match rx.try_recv() {
+                Ok(r) => out = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    out = Some(Err(std::io::ErrorKind::BrokenPipe.into()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-    };
-    let out = reader.join().ok()?.ok()?;
-    status.filter(|s| s.success()).map(|_| out)
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => status = Some(st),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        if let (Some(_), Some(st)) = (&out, status) {
+            return out.take().and_then(|r| r.ok()).filter(|_| st.success());
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Timed out (or `try_wait` failed): kill everything it started and
+    // let the reaping happen in the background.
+    kill_tree(&mut child, status.is_none());
+    if status.is_none() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    None
+}
+
+/// Kills `child` and, on Unix, every process in its process group (it is
+/// the group leader, see [`run_with_timeout`]). `alive`: the child itself
+/// has not been reaped yet.
+fn kill_tree(child: &mut std::process::Child, alive: bool) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: plain syscall; a negative pid names the process group
+            // the child leads. Its id cannot have been reused while the
+            // child is unreaped, nor while any process of its group lives.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    if alive {
+        let _ = child.kill();
+    }
 }
 
 /// NVIDIA GPUs reported by `nvidia-smi` (empty if it is missing, fails or
