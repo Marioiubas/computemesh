@@ -5,7 +5,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
-use computemesh::protocol::{features, generate_token, JobSpec, JobView, MAX_REQUEST_ID};
+use computemesh::gpu;
+use computemesh::protocol::{
+    features, generate_token, JobSpec, JobView, WorkerView, MAX_REQUEST_ID,
+};
 use computemesh::transfer::{self, fmt_bytes};
 use computemesh::transport::parse_fingerprint;
 use computemesh::worker::{self, WorkerConfig};
@@ -150,6 +153,16 @@ enum Cmd {
         /// Keep each task's workspace after it finishes (debugging).
         #[arg(long)]
         keep_workspaces: bool,
+        /// GPUs to offer: a count (the first N detected) or `none`.
+        /// Default: every NVIDIA GPU `nvidia-smi` reports, or the Apple
+        /// Silicon GPU. If nothing is detected, declares N generic devices
+        /// (for GPUs ComputeMesh cannot detect, e.g. AMD).
+        #[arg(long, value_name = "N|none", value_parser = gpu::parse_count)]
+        gpus: Option<u32>,
+        /// Only offer these GPU indices (as numbered by nvidia-smi), e.g.
+        /// 0,2. Declares them if nothing is detected.
+        #[arg(long, value_name = "IDS")]
+        gpu_ids: Option<String>,
     },
     /// Submit a batch job: one task per index in --range.
     Submit {
@@ -172,6 +185,13 @@ enum Cmd {
         /// Only use machines with at least this much total memory (MiB).
         #[arg(long, default_value_t = 0)]
         min_mem: u64,
+        /// Whole GPUs reserved per task; the task sees only its devices
+        /// (CUDA_VISIBLE_DEVICES, CMESH_GPUS). Needs a 1.2+ coordinator.
+        #[arg(long, default_value_t = 0)]
+        gpus: u32,
+        /// Minimum VRAM (MiB) of every GPU given to a task (needs --gpus).
+        #[arg(long, value_name = "MiB", default_value_t = 0)]
+        vram: u64,
         /// Only run on workers that have this tag (repeatable).
         #[arg(long = "require")]
         require_tags: Vec<String>,
@@ -373,9 +393,17 @@ async fn run(cli: Cli) -> Result<i32> {
             state_dir,
             cache_max_bytes,
             keep_workspaces,
+            gpus,
+            gpu_ids,
         } => {
             let fingerprint = parse_fingerprint(&fingerprint)?;
             let mut info = worker::detect_node_info(name, slots, tags);
+            let ids = gpu_ids
+                .as_deref()
+                .map(gpu::parse_ids)
+                .transpose()
+                .map_err(anyhow::Error::msg)?;
+            gpu::configure(&mut info, gpus, ids.as_deref()).map_err(anyhow::Error::msg)?;
             if let Some(m) = memory {
                 info.mem_mb = if info.mem_mb == 0 {
                     m
@@ -387,6 +415,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 "worker {} ({} {}, {} cpus, {} slots, {} MiB) -> {}",
                 info.name, info.os, info.arch, info.cpus, info.slots, info.mem_mb, coordinator
             );
+            for g in &info.gpus {
+                println!("  gpu {}: {} ({})", g.index, g.name, fmt_vram(g.vram_mb));
+            }
+            if !info.tags.is_empty() {
+                println!("  tags: {}", info.tags.join(", "));
+            }
             let mut cfg = WorkerConfig::new(coordinator, fingerprint, token, info);
             cfg.state_dir = Some(state_dir.unwrap_or_else(|| default_state_dir().join("worker")));
             cfg.cache_max_bytes = cache_max_bytes;
@@ -405,6 +439,8 @@ async fn run(cli: Cli) -> Result<i32> {
             cpus,
             mem,
             min_mem,
+            gpus,
+            vram,
             require_tags,
             attempts,
             timeout,
@@ -443,8 +479,18 @@ async fn run(cli: Cli) -> Result<i32> {
                 inputs: None,
                 collect,
                 max_output_bytes,
+                gpus,
+                vram_mb: vram,
             };
             let mut job = job;
+            if vram > 0 && gpus == 0 {
+                bail!("--vram is the VRAM each assigned GPU must have; it needs --gpus");
+            }
+            if gpus > 0 {
+                // Refuse before uploading anything: an older coordinator
+                // would ignore --gpus and run the task anywhere.
+                connect(&conn).await?.require_gpus()?;
+            }
             if let Some(r) = &request_id {
                 if r.is_empty() || r.len() > MAX_REQUEST_ID {
                     bail!("--request-id must be 1 to {MAX_REQUEST_ID} bytes long");
@@ -477,10 +523,17 @@ async fn run(cli: Cli) -> Result<i32> {
             let total: u32 = workers.iter().map(|w| w.info.slots).sum();
             let busy: u32 = workers.iter().map(|w| w.busy_slots).sum();
             let mem: u64 = workers.iter().map(|w| w.info.mem_mb).sum();
+            let gpus: usize = workers.iter().map(|w| w.info.gpus.len()).sum();
+            let busy_gpus: usize = workers.iter().map(|w| w.busy_gpus.len()).sum();
             println!(
-                "WORKERS  {}   slots {busy}/{total} busy   memory {:.1} GiB",
+                "WORKERS  {}   slots {busy}/{total} busy   memory {:.1} GiB{}",
                 workers.len(),
-                mem as f64 / 1024.0
+                mem as f64 / 1024.0,
+                if gpus > 0 {
+                    format!("   gpus {busy_gpus}/{gpus} busy")
+                } else {
+                    String::new()
+                }
             );
             if workers.is_empty() {
                 println!("  (none connected)");
@@ -502,6 +555,9 @@ async fn run(cli: Cli) -> Result<i32> {
                         w.failed,
                         w.info.tags.join(",")
                     );
+                    if let Some(line) = gpu_line(w) {
+                        println!("       {line}");
+                    }
                 }
             }
             if jobs_omitted > 0 {
@@ -870,6 +926,46 @@ fn fmt_ms(ms: u64) -> String {
     }
 }
 
+fn fmt_vram(mb: u64) -> String {
+    if mb == 0 {
+        "VRAM unknown/shared".into()
+    } else {
+        format!("{:.0} GiB", mb as f64 / 1024.0)
+    }
+}
+
+/// `gpus 1/2 busy: 0 NVIDIA RTX 4090 24 GiB (busy), 1 …` for a worker with
+/// GPUs.
+fn gpu_line(w: &WorkerView) -> Option<String> {
+    if w.info.gpus.is_empty() {
+        return None;
+    }
+    let devices: Vec<String> = w
+        .info
+        .gpus
+        .iter()
+        .map(|g| {
+            format!(
+                "{} {} {}{}",
+                g.index,
+                truncate(&g.name, 32),
+                fmt_vram(g.vram_mb),
+                if w.busy_gpus.contains(&g.index) {
+                    " (busy)"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    Some(format!(
+        "gpus {}/{} busy: {}",
+        w.busy_gpus.len(),
+        w.info.gpus.len(),
+        devices.join(", ")
+    ))
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -902,6 +998,37 @@ mod tests {
         assert!(parse_bytes("x").is_err());
         assert!(parse_bytes("5Q").is_err());
         assert!(parse_bytes("99999999T").is_err());
+    }
+
+    #[test]
+    fn status_shows_gpus() {
+        let info: computemesh::protocol::NodeInfo = serde_json::from_value(serde_json::json!({
+            "name": "n", "os": "linux", "arch": "x86_64", "cpus": 8, "slots": 8,
+            "mem_mb": 0, "tags": [], "features": ["gpus"],
+            "gpus": [
+                {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vram_mb": 24564, "kind": "cuda"},
+                {"index": 1, "name": "Tesla T4", "vram_mb": 0, "kind": "cuda"}
+            ]
+        }))
+        .unwrap();
+        let mut w = WorkerView {
+            id: 1,
+            info,
+            addr: String::new(),
+            busy_slots: 0,
+            reserved_mem_mb: 0,
+            running: 0,
+            completed: 0,
+            failed: 0,
+            connected_secs: 0,
+            busy_gpus: vec![1],
+        };
+        assert_eq!(
+            gpu_line(&w).unwrap(),
+            "gpus 1/2 busy: 0 NVIDIA GeForce RTX 4090 24 GiB, 1 Tesla T4 VRAM unknown/shared (busy)"
+        );
+        w.info.gpus.clear();
+        assert!(gpu_line(&w).is_none());
     }
 
     #[test]

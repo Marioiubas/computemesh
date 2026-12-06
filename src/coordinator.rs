@@ -867,6 +867,7 @@ async fn serve_worker(
         slots = info.slots,
         mem_mb = info.mem_mb,
         tags = ?info.tags,
+        gpus = info.usable_gpus().len(),
         "worker joined"
     );
     {
@@ -1262,6 +1263,7 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) 
                         completed: w.completed,
                         failed: w.failed,
                         connected_secs: c.map(|c| c.connected.elapsed().as_secs()).unwrap_or(0),
+                        busy_gpus: w.busy_gpus.iter().copied().collect(),
                     }
                 })
                 .collect();
@@ -1444,6 +1446,7 @@ mod tests {
             inputs: None,
             collect: vec![],
             max_output_bytes: None,
+            gpus: vec![],
         };
         let mut r = crate::protocol::TaskResult::for_task(&task, "w".repeat(10_000));
         r.stdout_tail = "x".repeat(15 * 1024 * 1024);

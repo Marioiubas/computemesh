@@ -217,6 +217,11 @@ enum SessionEnd {
 /// Runs the worker until rejected (or until the connection ends, when
 /// `reconnect` is false).
 pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
+    // Every 1.2 worker can expose assigned GPUs to its tasks, even with an
+    // empty inventory (it then simply never gets GPU tasks).
+    if !cfg.info.has_feature(features::GPUS) {
+        cfg.info.features.push(features::GPUS.into());
+    }
     let local = match &cfg.state_dir {
         Some(dir) => {
             let dir = dir.clone();
@@ -443,8 +448,17 @@ async fn read_tail<R: AsyncRead + Unpin>(mut r: R) -> String {
 /// Sets a task's environment: the worker's own environment **minus every
 /// `CMESH_*` variable** (so `CMESH_WORKER_TOKEN`, `CMESH_ADMIN_TOKEN` and
 /// friends never reach a task), then the job's `env` (minus any `CMESH_*`
-/// key, which a 1.0.1 coordinator already rejects at submit), then the four
-/// variables ComputeMesh sets deliberately.
+/// key, which a 1.0.1 coordinator already rejects at submit), then the
+/// variables ComputeMesh sets deliberately. Those are set *after* the scrub,
+/// so `CMESH_GPUS` (like `CMESH_CPUS`) always carries the worker's value and
+/// can neither be inherited nor injected by a job.
+///
+/// A task that reserved GPUs (`task.gpus`) gets `CUDA_VISIBLE_DEVICES` set
+/// to exactly those device indices, with `CUDA_DEVICE_ORDER=PCI_BUS_ID` so
+/// CUDA numbers devices like `nvidia-smi` does, and `CMESH_GPUS` with the
+/// same list for non-CUDA tools. Both override any inherited or job value.
+/// Tasks without a GPU reservation see the environment unchanged (no
+/// isolation: they could still open any device).
 fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
     for (k, _) in std::env::vars_os() {
         // Lossy is fine: only the ASCII prefix matters.
@@ -463,6 +477,17 @@ fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
         .env("CMESH_TASK_INDEX", task.index.to_string())
         .env("CMESH_ATTEMPT", task.attempt.to_string())
         .env("CMESH_CPUS", task.cpus.to_string());
+    if !task.gpus.is_empty() {
+        let ids = task
+            .gpus
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+            .env("CUDA_VISIBLE_DEVICES", &ids)
+            .env("CMESH_GPUS", &ids);
+    }
 }
 
 pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
@@ -989,6 +1014,7 @@ pub fn detect_node_info(name: Option<String>, slots: Option<u32>, tags: Vec<Stri
         mem_mb: total_memory_mb().unwrap_or(0),
         tags,
         features: vec![],
+        gpus: vec![],
     }
 }
 
@@ -1046,7 +1072,26 @@ mod tests {
             inputs: None,
             collect: vec![],
             max_output_bytes: None,
+            gpus: vec![],
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn assigned_gpus_are_exposed_and_override_job_env() {
+        let mut t = task(
+            "echo $CUDA_VISIBLE_DEVICES/$CMESH_GPUS/$CUDA_DEVICE_ORDER",
+            None,
+        );
+        t.env
+            .push(("CUDA_VISIBLE_DEVICES".into(), "0,1,2,3".into()));
+        t.gpus = vec![2, 0];
+        let r = run_task(t.clone(), "w".into()).await;
+        assert_eq!(r.stdout_tail.trim(), "2,0/2,0/PCI_BUS_ID");
+        // Without a reservation the job's own value is left alone.
+        t.gpus.clear();
+        let r = run_task(t, "w".into()).await;
+        assert_eq!(r.stdout_tail.trim(), "0,1,2,3//");
     }
 
     #[cfg(unix)]
