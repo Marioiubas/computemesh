@@ -27,6 +27,7 @@ use crate::protocol::{
 };
 use crate::scheduler::{Completion, Scheduler};
 use crate::storage::{Op, OpenOptions, Storage};
+use crate::tokens::{self, Credential, Registry, TokenRef, WorkerRef};
 use crate::transport::{self, ServerIdentity, ServerStream, TlsAcceptor};
 use crate::util::AbortOnDrop;
 
@@ -60,6 +61,10 @@ const MAX_WORKER_NAME: usize = 256;
 const JOB_OUTPUT_BUDGET: u64 = 64 * 1024 * 1024;
 const OVER_BUDGET_TAIL: usize = 256;
 
+/// How long `token revoke` waits for the revoked sessions to be torn down
+/// (their tasks requeued) before answering.
+const REVOKE_SETTLE: Duration = Duration::from_secs(5);
+
 /// How often finished jobs are garbage-collected.
 const GC_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -88,6 +93,13 @@ pub struct CoordinatorConfig {
     pub artifacts: StoreConfig,
     /// Hub housekeeping (blob GC idle threshold, upload expiry).
     pub hub: HubConfig,
+    /// Accept the shared worker token from `credentials.json` (the 1.0/1.1
+    /// way to join). Turn off once every worker has its own token.
+    pub shared_worker_token: bool,
+    /// How often the `last_used` times of worker tokens are written to
+    /// disk. Uses are recorded in memory at once and batched, so a storm of
+    /// reconnects costs at most one write per interval.
+    pub token_last_used_flush: Duration,
 }
 
 impl CoordinatorConfig {
@@ -106,6 +118,8 @@ impl CoordinatorConfig {
                 ..StoreConfig::default()
             },
             hub: HubConfig::default(),
+            shared_worker_token: true,
+            token_last_used_flush: Duration::from_secs(60),
         }
     }
 }
@@ -173,6 +187,13 @@ struct Conn {
     /// Secret sent in this worker's `Welcome`; its data connections must
     /// present it (so one worker cannot act for another's leases).
     session: String,
+    /// What this worker authenticated with; revoking it ends the session.
+    credential: Credential,
+    /// Signalled when `credential` is revoked or expires: this worker's
+    /// data connections watch it and close at once. (On an ordinary
+    /// disconnect they stay open, but every request re-checks the lease, so
+    /// they can do nothing more.)
+    revoked: watch::Sender<()>,
 }
 
 struct State {
@@ -206,6 +227,8 @@ struct Shared {
     cfg: CoordinatorConfig,
     creds: Credentials,
     state: Mutex<State>,
+    /// Worker tokens. Lock order: `state` before `tokens` when both are held.
+    tokens: Mutex<Registry>,
     persister: Persister,
     hub: Arc<Hub>,
     acceptor: TlsAcceptor,
@@ -220,6 +243,15 @@ impl Shared {
     /// the scheduler leaves it consistent at each step.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn tokens(&self) -> MutexGuard<'_, Registry> {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Checks a worker token of either kind (see [`Registry::verify`]).
+    fn verify_worker(&self, token: &str) -> Option<Credential> {
+        self.tokens().verify(token, crate::scheduler::now_unix_ms())
     }
 }
 
@@ -423,8 +455,29 @@ impl Coordinator {
         }
         let restored = sched.jobs().count();
         let unfinished = sched.jobs().filter(|j| !j.is_finished()).count();
+        let registry = Registry::new(
+            storage.load_worker_tokens()?,
+            creds.worker_token.clone(),
+            cfg.shared_worker_token,
+        );
         let persister = Persister::spawn(storage)?;
-        info!(epoch, restored, unfinished, "state loaded");
+        info!(
+            epoch,
+            restored,
+            unfinished,
+            worker_tokens = registry.len(),
+            shared_worker_token = cfg.shared_worker_token,
+            "state loaded"
+        );
+        if !cfg.shared_worker_token {
+            let now = crate::scheduler::now_unix_ms();
+            if !registry.records().iter().any(|r| r.usable(now)) {
+                warn!(
+                    "the shared worker token is disabled and no usable worker token exists: \
+                     no worker can join until one is created (cmesh token create)"
+                );
+            }
+        }
 
         let listener = TcpListener::bind(addr).await?;
         Ok(Self {
@@ -441,6 +494,7 @@ impl Coordinator {
                     output_bytes: HashMap::new(),
                     submissions,
                 }),
+                tokens: Mutex::new(registry),
                 persister,
                 hub: Arc::new(Hub::new(store, cfg.hub.clone())),
                 handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
@@ -464,6 +518,12 @@ impl Coordinator {
 
     pub fn credentials(&self) -> &Credentials {
         &self.shared.creds
+    }
+
+    /// Is the shared worker token accepted (see
+    /// [`CoordinatorConfig::shared_worker_token`])?
+    pub fn shared_worker_token_enabled(&self) -> bool {
+        self.shared.cfg.shared_worker_token
     }
 
     /// The hub artifact store (for inspection: statistics, pins).
@@ -550,8 +610,26 @@ async fn housekeeping(shared: Arc<Shared>) {
     let mut tick = tokio::time::interval((timeout / 4).max(Duration::from_millis(50)));
     let mut last_gc = Instant::now();
     let mut last_blob_gc = Instant::now();
+    let mut last_flush = Instant::now();
+    let mut last_tick_ms = crate::scheduler::now_unix_ms();
     loop {
         tick.tick().await;
+        // Worker tokens: end the sessions of tokens that just expired, and
+        // write batched `last_used` times.
+        let now_ms = crate::scheduler::now_unix_ms();
+        let expired = shared.tokens().expired_between(last_tick_ms, now_ms);
+        last_tick_ms = now_ms;
+        for id in expired {
+            let n = disconnect_credential(&shared, &Credential::Token(id.clone()));
+            info!(token = %id, disconnected = n, "worker token expired");
+        }
+        if last_flush.elapsed() >= shared.cfg.token_last_used_flush {
+            last_flush = Instant::now();
+            let touched = shared.tokens().take_dirty();
+            if let Some(op) = touched {
+                shared.persister.send(vec![op]);
+            }
+        }
         let removed = {
             let mut st = shared.lock();
             for (id, c) in &st.conns {
@@ -672,9 +750,30 @@ impl Drop for PerIpSlot<'_> {
 }
 
 enum Role {
-    Worker(NodeInfo),
+    Worker(NodeInfo, Credential),
     Admin,
-    Data(Principal),
+    /// A data connection; a worker's closes when its token is revoked.
+    Data(Principal, Option<watch::Receiver<()>>),
+}
+
+/// Signals every worker session authenticated with `cred` to end (each
+/// cleans up as on any disconnect: tasks requeued per lease rules) and
+/// closes their data connections. Returns how many were signalled.
+fn disconnect_credential(shared: &Shared, cred: &Credential) -> usize {
+    let st = shared.lock();
+    let mut n = 0;
+    for (id, c) in &st.conns {
+        if &c.credential == cred {
+            info!(
+                worker = id,
+                "disconnecting worker: its token is no longer valid"
+            );
+            c.revoked.send_replace(());
+            c.kill.notify_one();
+            n += 1;
+        }
+    }
+    n
 }
 
 async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> Result<()> {
@@ -723,12 +822,14 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
             token,
             info,
         } => {
-            if !token_eq(&token, &shared.creds.worker_token) {
+            // Same answer for a wrong, unknown, revoked, expired or
+            // disabled token.
+            let Some(cred) = shared.verify_worker(&token) else {
                 warn!(%addr, "rejected worker with bad token");
                 send_msg(&mut wr, &reject("invalid token")).await?;
                 return Ok(());
-            }
-            (version, Role::Worker(info))
+            };
+            (version, Role::Worker(info, cred))
         }
         Msg::HelloClient { version, token } => {
             if !token_eq(&token, &shared.creds.admin_token) {
@@ -744,30 +845,32 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
             purpose,
         } => {
             let principal = match purpose {
-                DataPurpose::Admin if token_eq(&token, &shared.creds.admin_token) => {
-                    Some(Principal::Admin)
+                DataPurpose::Admin => {
+                    token_eq(&token, &shared.creds.admin_token).then_some((Principal::Admin, None))
                 }
                 DataPurpose::Worker {
                     worker_id,
                     session,
                     lease,
-                } if token_eq(&token, &shared.creds.worker_token) => {
+                } => shared.verify_worker(&token).and_then(|cred| {
                     // The session secret ties the data connection to the
-                    // worker connection that holds the lease.
-                    let ok = shared
-                        .lock()
-                        .conns
-                        .get(&worker_id)
-                        .is_some_and(|c| token_eq(&c.session, &session));
-                    ok.then_some(Principal::Worker {
-                        worker: worker_id,
-                        lease,
+                    // worker connection that holds the lease, and the token
+                    // must be the one that connection authenticated with.
+                    let st = shared.lock();
+                    let c = st.conns.get(&worker_id)?;
+                    (token_eq(&c.session, &session) && c.credential == cred).then(|| {
+                        (
+                            Principal::Worker {
+                                worker: worker_id,
+                                lease,
+                            },
+                            Some(c.revoked.subscribe()),
+                        )
                     })
-                }
-                _ => None,
+                }),
             };
             match principal {
-                Some(p) => (version, Role::Data(p)),
+                Some((p, revoked)) => (version, Role::Data(p, revoked)),
                 None => {
                     warn!(%addr, "rejected data connection with bad credentials");
                     send_msg(&mut wr, &reject("invalid token")).await?;
@@ -789,11 +892,29 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
     }
 
     match role {
-        Role::Worker(info) => serve_worker(shared, rd, wr, addr, info).await,
-        Role::Data(principal) => {
+        Role::Worker(info, cred) => serve_worker(shared, rd, wr, addr, info, cred).await,
+        Role::Data(principal, revoked) => {
             let hub = shared.hub.clone();
             let leases: Arc<dyn Leases> = Arc::new(CoordLeases(shared));
-            hub.serve(leases, principal, rd, wr, welcome(0, None)).await
+            let serve = hub.serve(leases, principal, rd, wr, welcome(0, None));
+            let Some(mut revoked) = revoked else {
+                return serve.await;
+            };
+            tokio::pin!(serve);
+            tokio::select! {
+                r = &mut serve => r,
+                // `Ok`: the token was revoked (a signal sent just before the
+                // session ended still counts); dropping the serve future
+                // closes this connection. `Err`: the session ended
+                // normally; per-request lease checks take over.
+                r = revoked.changed() => match r {
+                    Ok(()) => {
+                        debug!(%addr, "worker token revoked; closing its data connection");
+                        Ok(())
+                    }
+                    Err(_) => serve.await,
+                },
+            }
         }
         Role::Admin => {
             send_msg(&mut wr, &welcome(0, None)).await?;
@@ -805,6 +926,14 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
                 }
                 if matches!(req, Msg::ArtifactStatus | Msg::ArtifactGc { .. }) {
                     let resp = artifact_request(&shared, req).await;
+                    send_msg(&mut wr, &resp).await?;
+                    continue;
+                }
+                if matches!(
+                    req,
+                    Msg::TokenCreate { .. } | Msg::TokenList | Msg::TokenRevoke { .. }
+                ) {
+                    let resp = token_request(&shared, req).await;
                     send_msg(&mut wr, &resp).await?;
                     continue;
                 }
@@ -832,6 +961,7 @@ async fn serve_worker(
     mut wr: WriteHalf<ServerStream>,
     addr: SocketAddr,
     mut info: NodeInfo,
+    credential: Credential,
 ) -> Result<()> {
     let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
     info.slots = info.slots.max(1);
@@ -860,17 +990,31 @@ async fn serve_worker(
         }
     }));
 
-    info!(
-        worker = id,
-        name = %info.name,
-        %addr,
-        slots = info.slots,
-        mem_mb = info.mem_mb,
-        tags = ?info.tags,
-        "worker joined"
-    );
+    let token = match &credential {
+        Credential::Shared => "shared".to_string(),
+        Credential::Token(t) => t.clone(),
+    };
     {
         let mut st = shared.lock();
+        // A revocation between the handshake and here has already scanned
+        // `conns`; re-check under the lock so this session cannot slip in.
+        if !shared
+            .tokens()
+            .still_valid(&credential, crate::scheduler::now_unix_ms())
+        {
+            info!(worker = id, %addr, %token, "token revoked during handshake");
+            return Ok(());
+        }
+        info!(
+            worker = id,
+            name = %info.name,
+            %addr,
+            slots = info.slots,
+            mem_mb = info.mem_mb,
+            tags = ?info.tags,
+            %token,
+            "worker joined"
+        );
         st.sched.add_worker(id, info);
         let now = Instant::now();
         st.conns.insert(
@@ -882,6 +1026,8 @@ async fn serve_worker(
                 connected: now,
                 last_seen: now,
                 session,
+                credential,
+                revoked: watch::channel(()).0,
             },
         );
         dispatch(&mut st);
@@ -1240,6 +1386,126 @@ async fn artifact_request(shared: &Shared, req: Msg) -> Msg {
     }
 }
 
+/// Answers the worker-token admin requests. Create and revoke reply only
+/// once the change is committed.
+async fn token_request(shared: &Shared, req: Msg) -> Msg {
+    let err = |message: String| Msg::Error { message };
+    let now = crate::scheduler::now_unix_ms();
+    match req {
+        Msg::TokenCreate { name, expires_secs } => {
+            let expires_ms = match expires_secs {
+                None => None,
+                Some(s) if s == 0 || s > tokens::MAX_EXPIRES_SECS => {
+                    return err("expiry must be between 1 second and 100 years".into())
+                }
+                Some(s) => Some(now + s * 1000),
+            };
+            let checked = shared.tokens().check_new(name.as_deref());
+            if let Err(e) = checked {
+                return err(e);
+            }
+            let new = tokens::generate(name, now, expires_ms);
+            let ack = shared.persister.send_acked(vec![new.record.insert_op()]);
+            if let Err(e) = ack_result(ack).await {
+                return err(format!("token not created: {e}"));
+            }
+            // Usable only from here, after the commit.
+            let inserted = shared.tokens().insert(new.record.clone());
+            if let Err(e) = inserted {
+                error!(token = %new.record.id, "committed token not registered: {e}");
+                return err(format!("token not created: {e}"));
+            }
+            info!(
+                token = %new.record.id,
+                name = new.record.name.as_deref().unwrap_or(""),
+                expires_ms = ?new.record.expires_ms,
+                "worker token created"
+            );
+            Msg::TokenCreated {
+                token: new.token,
+                info: new.record.info(Vec::new()),
+            }
+        }
+        Msg::TokenList => {
+            let st = shared.lock();
+            let mut by_cred: HashMap<&Credential, Vec<WorkerRef>> = HashMap::new();
+            for (&id, c) in &st.conns {
+                let name = st
+                    .sched
+                    .worker(id)
+                    .map(|w| w.info.name.clone())
+                    .unwrap_or_default();
+                by_cred
+                    .entry(&c.credential)
+                    .or_default()
+                    .push(WorkerRef { id, name });
+            }
+            for v in by_cred.values_mut() {
+                v.sort_by_key(|w| w.id);
+            }
+            let reg = shared.tokens();
+            let tokens = reg
+                .records()
+                .into_iter()
+                .map(|r| {
+                    let workers = by_cred
+                        .remove(&Credential::Token(r.id.clone()))
+                        .unwrap_or_default();
+                    r.info(workers)
+                })
+                .collect();
+            Msg::TokenListReport {
+                tokens,
+                shared_token_enabled: reg.shared_enabled(),
+                shared_token_workers: by_cred.remove(&Credential::Shared).unwrap_or_default(),
+            }
+        }
+        Msg::TokenRevoke { token } => {
+            // Fail closed: refuse the token in memory first, then end its
+            // sessions, and only acknowledge once the revocation is on disk.
+            let resolved = {
+                let mut reg = shared.tokens();
+                reg.resolve(&token).map(|id| {
+                    let t = reg.revoke(&id, now).expect("resolved token exists");
+                    (id, t)
+                })
+            };
+            let (id, revoked_ms) = match resolved {
+                Ok(x) => x,
+                Err(e) => return err(e),
+            };
+            let cred = Credential::Token(id.clone());
+            let disconnected = disconnect_credential(shared, &cred);
+            warn!(token = %id, disconnected, "worker token revoked");
+            let ack = shared.persister.send_acked(vec![Op::RevokeWorkerToken {
+                id: id.clone(),
+                revoked_ms,
+            }]);
+            if let Err(e) = ack_result(ack).await {
+                return err(format!(
+                    "token {id} is refused and its workers were disconnected, but the \
+                     revocation was not saved and would be undone by a restart \
+                     (run the revoke again): {e}"
+                ));
+            }
+            // Wait (briefly) for the sessions to be torn down, so on reply
+            // their tasks are already requeued.
+            let deadline = Instant::now() + REVOKE_SETTLE;
+            while Instant::now() < deadline
+                && shared.lock().conns.values().any(|c| c.credential == cred)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let info = shared.tokens().get(&id).map(|r| r.info(Vec::new()));
+            match info {
+                Some(info) => Msg::TokenRevoked { info, disconnected },
+                None => err(format!("token {id} vanished")),
+            }
+        }
+        other => err(format!("unsupported request: {other:?}")),
+    }
+}
+
 /// Answers one admin request. A returned ack must be awaited (with
 /// [`settle_durable`] for the jobs listed beside it) before replying.
 fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) {
@@ -1262,6 +1528,13 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) 
                         completed: w.completed,
                         failed: w.failed,
                         connected_secs: c.map(|c| c.connected.elapsed().as_secs()).unwrap_or(0),
+                        token: c.and_then(|c| match &c.credential {
+                            Credential::Shared => None,
+                            Credential::Token(id) => Some(TokenRef {
+                                id: id.clone(),
+                                name: shared.tokens().get(id).and_then(|r| r.name.clone()),
+                            }),
+                        }),
                     }
                 })
                 .collect();

@@ -7,6 +7,7 @@ use crate::protocol::{
     features, read_msg, send_msg, ArtifactStats, DataPurpose, JobId, JobSpec, JobView, Msg,
     TaskView, WorkerView, PROTOCOL_VERSION,
 };
+use crate::tokens::{WorkerRef, WorkerTokenInfo};
 use crate::transfer::Connector;
 use crate::transport::{self, ClientStream};
 
@@ -202,6 +203,62 @@ impl Client {
                 freed_bytes,
                 remaining_bytes,
             } => Ok((deleted, freed_bytes, remaining_bytes)),
+            other => bail!("unexpected reply: {other:?}"),
+        }
+    }
+
+    /// Fails unless the coordinator announced `worker_tokens`: an older one
+    /// would close the connection on a token request.
+    pub fn require_worker_tokens(&self) -> Result<()> {
+        if !self.supports(features::WORKER_TOKENS) {
+            bail!(
+                "this coordinator does not support per-worker tokens (cmesh token); \
+                 it must run a ComputeMesh release newer than 1.1"
+            );
+        }
+        Ok(())
+    }
+
+    /// Issues a worker token; returns the token (shown only this once) and
+    /// its description.
+    pub async fn token_create(
+        &mut self,
+        name: Option<String>,
+        expires_secs: Option<u64>,
+    ) -> Result<(String, WorkerTokenInfo)> {
+        self.require_worker_tokens()?;
+        match self
+            .request(Msg::TokenCreate { name, expires_secs })
+            .await?
+        {
+            Msg::TokenCreated { token, info } => Ok((token, info)),
+            other => bail!("unexpected reply: {other:?}"),
+        }
+    }
+
+    /// Worker tokens, whether the shared token is accepted, and the workers
+    /// connected with the shared token.
+    pub async fn token_list(&mut self) -> Result<(Vec<WorkerTokenInfo>, bool, Vec<WorkerRef>)> {
+        self.require_worker_tokens()?;
+        match self.request(Msg::TokenList).await? {
+            Msg::TokenListReport {
+                tokens,
+                shared_token_enabled,
+                shared_token_workers,
+            } => Ok((tokens, shared_token_enabled, shared_token_workers)),
+            other => bail!("unexpected reply: {other:?}"),
+        }
+    }
+
+    /// Revokes a worker token by id or name; returns it and how many worker
+    /// sessions were disconnected.
+    pub async fn token_revoke(&mut self, token: &str) -> Result<(WorkerTokenInfo, usize)> {
+        self.require_worker_tokens()?;
+        let req = Msg::TokenRevoke {
+            token: token.to_string(),
+        };
+        match self.request(req).await? {
+            Msg::TokenRevoked { info, disconnected } => Ok((info, disconnected)),
             other => bail!("unexpected reply: {other:?}"),
         }
     }

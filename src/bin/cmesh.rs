@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
 use computemesh::protocol::{features, generate_token, JobSpec, JobView, MAX_REQUEST_ID};
+use computemesh::tokens::{parse_duration_secs, WorkerTokenInfo};
 use computemesh::transfer::{self, fmt_bytes};
 use computemesh::transport::parse_fingerprint;
 use computemesh::worker::{self, WorkerConfig};
@@ -110,6 +111,10 @@ enum Cmd {
         /// Largest single artifact file accepted, e.g. 64G.
         #[arg(long, value_parser = parse_bytes, default_value = "64G")]
         artifacts_max_blob_bytes: u64,
+        /// Refuse the shared worker token: only per-worker tokens
+        /// (`cmesh token create`) can join.
+        #[arg(long)]
+        no_shared_worker_token: bool,
     },
     /// Join this machine to a mesh as a worker.
     Worker {
@@ -124,7 +129,8 @@ enum Cmd {
         /// Coordinator certificate fingerprint printed by `cmesh coordinator`.
         #[arg(short, long, env = "CMESH_FINGERPRINT")]
         fingerprint: String,
-        /// Worker token printed by `cmesh coordinator`.
+        /// Worker token: the shared one printed by `cmesh coordinator`, or a
+        /// per-worker one from `cmesh token create`.
         #[arg(short, long, env = "CMESH_WORKER_TOKEN", hide_env_values = true)]
         token: String,
         /// Memory (MiB) to offer to the mesh (default: all physical memory).
@@ -234,6 +240,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ArtifactsCmd,
     },
+    /// Create, list or revoke per-worker tokens.
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
     /// Show workers and jobs.
     Status {
         #[command(flatten)]
@@ -287,6 +298,37 @@ enum ArtifactsCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Issue a worker token for one machine. It is printed once; only a
+    /// hash is kept.
+    Create {
+        #[command(flatten)]
+        conn: Conn,
+        /// Label shown in `token list` and `status`; also accepted by
+        /// `token revoke`.
+        #[arg(long)]
+        name: Option<String>,
+        /// Lifetime, e.g. 12h, 30d, 2w (default: never expires).
+        #[arg(long, value_parser = parse_duration_secs, value_name = "DURATION")]
+        expires: Option<u64>,
+    },
+    /// List worker tokens and the workers using them (never secrets).
+    List {
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Revoke a worker token now: workers using it are disconnected and
+    /// their running tasks requeued.
+    Revoke {
+        #[command(flatten)]
+        conn: Conn,
+        /// Token id or name.
+        #[arg(value_name = "ID|NAME")]
+        id_or_name: String,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     // Behave like a normal Unix CLI when the reader of stdout goes away
@@ -325,6 +367,7 @@ async fn run(cli: Cli) -> Result<i32> {
             durable_fsync,
             artifacts_max_bytes,
             artifacts_max_blob_bytes,
+            no_shared_worker_token,
         } => {
             let state_dir = state_dir.unwrap_or_else(default_state_dir);
             let mut cfg = CoordinatorConfig::new(&state_dir);
@@ -335,6 +378,7 @@ async fn run(cli: Cli) -> Result<i32> {
             cfg.max_finished_jobs = max_finished_jobs;
             cfg.finished_job_ttl = Duration::from_secs(finished_ttl_hours.saturating_mul(3600));
             cfg.durable_fsync = durable_fsync;
+            cfg.shared_worker_token = !no_shared_worker_token;
             let coord = Coordinator::bind(&listen, cfg)
                 .await
                 .with_context(|| format!("cannot start coordinator on {listen}"))?;
@@ -348,12 +392,23 @@ async fn run(cli: Cli) -> Result<i32> {
                 state_dir.display()
             );
             println!("  fingerprint:  {fp}");
-            println!("  worker token: {}", creds.worker_token);
+            if coord.shared_worker_token_enabled() {
+                println!("  worker token: {} (shared)", creds.worker_token);
+            } else {
+                println!("  worker token: shared token disabled (--no-shared-worker-token)");
+            }
             println!("  admin token:  {}\n", creds.admin_token);
-            println!(
-                "Join a machine:\n  cmesh worker -c <this-host>:{port} -f {fp} -t {}\n",
-                creds.worker_token
-            );
+            if coord.shared_worker_token_enabled() {
+                println!(
+                    "Join a machine:\n  cmesh worker -c <this-host>:{port} -f {fp} -t {}",
+                    creds.worker_token
+                );
+                println!("  (or give each machine its own, revocable token: cmesh token create --name <machine>)\n");
+            } else {
+                println!(
+                    "Join a machine with its own token:\n  cmesh token create --name <machine>\n  cmesh worker -c <this-host>:{port} -f {fp} -t <that token>\n"
+                );
+            }
             println!("Use the mesh:\n  export CMESH_COORDINATOR=<this-host>:{port} CMESH_FINGERPRINT={fp} CMESH_ADMIN_TOKEN={}", creds.admin_token);
             println!("  cmesh submit -r 1:100 --wait -- echo {{i}}\n");
             tokio::select! {
@@ -474,6 +529,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Status { conn } => {
             let mut client = connect(&conn).await?;
             let (workers, jobs, jobs_omitted) = client.status().await?;
+            let show_token = client.supports(features::WORKER_TOKENS);
             let total: u32 = workers.iter().map(|w| w.info.slots).sum();
             let busy: u32 = workers.iter().map(|w| w.busy_slots).sum();
             let mem: u64 = workers.iter().map(|w| w.info.mem_mb).sum();
@@ -485,10 +541,21 @@ async fn run(cli: Cli) -> Result<i32> {
             if workers.is_empty() {
                 println!("  (none connected)");
             } else {
-                println!("  ID   NAME                 PLATFORM         SLOTS       MEM   DONE   FAIL  TAGS");
+                println!(
+                    "  ID   NAME                 PLATFORM         SLOTS       MEM   DONE   FAIL  {}TAGS",
+                    if show_token { format!("{:<24} ", "TOKEN") } else { String::new() }
+                );
                 for w in &workers {
+                    let token = if show_token {
+                        let t = w.token.as_ref().map_or("shared".to_string(), |t| {
+                            computemesh::tokens::label(&t.id, t.name.as_deref())
+                        });
+                        format!("{:<24} ", truncate(&t, 24))
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "  {:<4} {:<20} {:<14} {:>7} {:>9} {:>6} {:>6}  {}",
+                        "  {:<4} {:<20} {:<14} {:>7} {:>9} {:>6} {:>6}  {token}{}",
                         w.id,
                         truncate(&w.info.name, 20),
                         format!("{}/{}", w.info.os, w.info.arch),
@@ -634,6 +701,65 @@ async fn run(cli: Cli) -> Result<i32> {
             } else {
                 0
             })
+        }
+        Cmd::Token {
+            cmd:
+                TokenCmd::Create {
+                    conn,
+                    name,
+                    expires,
+                },
+        } => {
+            let mut client = connect(&conn).await?;
+            let (token, info) = client.token_create(name, expires).await?;
+            eprintln!(
+                "created worker token {}{}; it is shown only now, store it safely:",
+                info.label(),
+                info.expires_ms
+                    .map(|e| format!(", expires {}", fmt_time(e)))
+                    .unwrap_or_default()
+            );
+            println!("{token}");
+            Ok(0)
+        }
+        Cmd::Token {
+            cmd: TokenCmd::List { conn },
+        } => {
+            let mut client = connect(&conn).await?;
+            let (tokens, shared_enabled, shared_workers) = client.token_list().await?;
+            print_tokens(&tokens);
+            println!(
+                "\nshared worker token: {}{}",
+                if shared_enabled {
+                    "accepted"
+                } else {
+                    "disabled"
+                },
+                if shared_workers.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", used by {}",
+                        shared_workers
+                            .iter()
+                            .map(|w| format!("{} (#{})", w.name, w.id))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            );
+            Ok(0)
+        }
+        Cmd::Token {
+            cmd: TokenCmd::Revoke { conn, id_or_name },
+        } => {
+            let mut client = connect(&conn).await?;
+            let (info, disconnected) = client.token_revoke(&id_or_name).await?;
+            println!(
+                "revoked worker token {}; {disconnected} worker session(s) disconnected",
+                info.label()
+            );
+            Ok(0)
         }
         Cmd::Artifacts {
             cmd: ArtifactsCmd::Status { conn },
@@ -860,6 +986,73 @@ fn bar(j: &JobView, width: usize) -> String {
     format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
 }
 
+fn print_tokens(tokens: &[WorkerTokenInfo]) {
+    println!("WORKER TOKENS  {}", tokens.len());
+    if tokens.is_empty() {
+        println!("  (none; create one with `cmesh token create --name <machine>`)");
+        return;
+    }
+    let now = computemesh::scheduler::now_unix_ms();
+    println!(
+        "  ID            NAME                 CREATED           LAST USED         EXPIRES           STATE     WORKERS"
+    );
+    for t in tokens {
+        let state = if t.revoked_ms.is_some() {
+            "revoked"
+        } else if t.expires_ms.is_some_and(|e| e <= now) {
+            "expired"
+        } else {
+            "active"
+        };
+        let workers = t
+            .workers
+            .iter()
+            .map(|w| format!("{} (#{})", w.name, w.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "  {:<13} {:<20} {:<17} {:<17} {:<17} {:<9} {}",
+            t.id,
+            truncate(t.name.as_deref().unwrap_or("-"), 20),
+            fmt_time(t.created_ms),
+            t.last_used_ms
+                .map(fmt_time)
+                .unwrap_or_else(|| "never".into()),
+            t.expires_ms.map(fmt_time).unwrap_or_else(|| "never".into()),
+            match t.revoked_ms {
+                Some(r) => format!("{state} {}", fmt_time(r)),
+                None => state.to_string(),
+            },
+            if workers.is_empty() {
+                "-".into()
+            } else {
+                workers
+            }
+        );
+    }
+}
+
+/// Unix milliseconds as `YYYY-MM-DD HH:MM` (UTC).
+fn fmt_time(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
 fn fmt_ms(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
@@ -902,6 +1095,13 @@ mod tests {
         assert!(parse_bytes("x").is_err());
         assert!(parse_bytes("5Q").is_err());
         assert!(parse_bytes("99999999T").is_err());
+    }
+
+    #[test]
+    fn times_are_utc_dates() {
+        assert_eq!(fmt_time(0), "1970-01-01 00:00");
+        assert_eq!(fmt_time(951_782_400_000 + 3_660_000), "2000-02-29 01:01");
+        assert_eq!(fmt_time(1_798_761_600_000), "2027-01-01 00:00");
     }
 
     #[test]

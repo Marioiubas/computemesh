@@ -61,6 +61,10 @@ pub mod features {
     /// it can stage inputs and collect outputs, so artifact jobs may be
     /// placed on it.
     pub const ARTIFACTS: &str = "artifacts";
+    /// Per-worker credentials: the coordinator accepts `cmw_…` worker
+    /// tokens, answers `TokenCreate` / `TokenList` / `TokenRevoke`, and
+    /// fills in `WorkerView.token`.
+    pub const WORKER_TOKENS: &str = "worker_tokens";
 
     /// Everything this build's coordinator supports.
     pub const ALL: &[&str] = &[
@@ -68,6 +72,7 @@ pub mod features {
         IDEMPOTENT_SUBMIT,
         BLOCKED_REASONS,
         ARTIFACTS,
+        WORKER_TOKENS,
     ];
 }
 
@@ -310,6 +315,10 @@ pub struct WorkerView {
     pub completed: u64,
     pub failed: u64,
     pub connected_secs: u64,
+    /// The per-worker token this worker connected with; `None` for the
+    /// shared worker token (and from coordinators without `worker_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<crate::tokens::TokenRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,6 +519,42 @@ pub enum Msg {
         deleted: usize,
         freed_bytes: u64,
         remaining_bytes: u64,
+    },
+
+    // ---- per-worker tokens: admin requests ------------------------------
+    // Only sent to a coordinator that announced `worker_tokens`.
+    /// A -> C: issue a worker token. -> `TokenCreated` once committed.
+    TokenCreate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Lifetime in seconds from now; `None` never expires.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_secs: Option<u64>,
+    },
+    /// The token itself is sent exactly once, here; only its hash is kept.
+    TokenCreated {
+        token: String,
+        info: crate::tokens::WorkerTokenInfo,
+    },
+    /// A -> C: list worker tokens (never their secrets).
+    TokenList,
+    TokenListReport {
+        tokens: Vec<crate::tokens::WorkerTokenInfo>,
+        /// Whether the shared worker token is accepted.
+        shared_token_enabled: bool,
+        /// Workers connected with the shared worker token right now.
+        #[serde(default)]
+        shared_token_workers: Vec<crate::tokens::WorkerRef>,
+    },
+    /// A -> C: revoke a token by id or name; its live sessions are
+    /// disconnected. -> `TokenRevoked` once committed.
+    TokenRevoke {
+        token: String,
+    },
+    TokenRevoked {
+        info: crate::tokens::WorkerTokenInfo,
+        /// Worker sessions disconnected by this revocation.
+        disconnected: usize,
     },
 
     // ---- 1.1 artifacts: data connections (docs/TRANSFER_PROTOCOL.md) -----

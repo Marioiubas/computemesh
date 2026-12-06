@@ -673,3 +673,325 @@ async fn status_explains_why_jobs_are_stuck() {
     // `cmesh job` and `--wait` progress get the same reasons.
     assert_eq!(c.job(gid).await.unwrap().blocked_reasons, g.blocked_reasons);
 }
+
+// ---- per-worker tokens ---------------------------------------------------
+
+async fn start_with(
+    dir: PathBuf,
+    addr: &str,
+    configure: impl FnOnce(&mut CoordinatorConfig),
+) -> Mesh {
+    let mut cfg = CoordinatorConfig::new(&dir);
+    cfg.heartbeat_timeout = Duration::from_secs(10);
+    configure(&mut cfg);
+    let c = Coordinator::bind(addr, cfg).await.unwrap();
+    Mesh {
+        addr: c.local_addr(),
+        fp: c.fingerprint().to_string(),
+        creds: c.credentials().clone(),
+        dir,
+        _tmp: None,
+        handle: tokio::spawn(c.run()),
+    }
+}
+
+fn token_worker(m: &Mesh, token: &str, info: NodeInfo) -> JoinHandle<anyhow::Result<()>> {
+    let mut cfg = WorkerConfig::new(m.addr.to_string(), &m.fp, token, info);
+    cfg.heartbeat = Duration::from_millis(100);
+    tokio::spawn(worker::run(cfg))
+}
+
+/// Sends a worker hello with `token` and returns the reply and the stream.
+async fn hello_worker(m: &Mesh, token: &str, name: &str) -> (Msg, transport::ClientStream) {
+    let mut s = transport::connect(&m.addr.to_string(), &m.fp)
+        .await
+        .unwrap();
+    write_msg(
+        &mut s,
+        &Msg::HelloWorker {
+            version: PROTOCOL_VERSION,
+            token: token.into(),
+            info: node(name, 1, &[]),
+        },
+    )
+    .await
+    .unwrap();
+    let reply = read_msg(&mut s).await.unwrap().unwrap();
+    (reply, s)
+}
+
+fn assert_invalid(reply: &Msg) {
+    match reply {
+        Msg::Rejected { reason } => assert_eq!(reason, "invalid token"),
+        other => panic!("expected rejection, got {other:?}"),
+    }
+}
+
+/// A worker token with the last character of its secret changed.
+fn wrong_secret(token: &str) -> String {
+    let mut t = token.to_string();
+    let last = t.pop().unwrap();
+    t.push(if last == '0' { '1' } else { '0' });
+    t
+}
+
+async fn expect_worker_refused(run: JoinHandle<anyhow::Result<()>>) {
+    let r = tokio::time::timeout(Duration::from_secs(15), run)
+        .await
+        .expect("a refused worker must stop, not retry forever")
+        .unwrap();
+    let err = r.unwrap_err();
+    assert!(err.to_string().contains("invalid token"), "{err:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_a_worker_token_disconnects_only_its_workers() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&m).await;
+    let (ta, ia) = c.token_create(Some("alpha".into()), None).await.unwrap();
+    let (tb, ib) = c
+        .token_create(Some("beta".into()), Some(3600))
+        .await
+        .unwrap();
+    assert!(ta.starts_with("cmw_") && ta.contains(&ia.id));
+    assert!(ib.expires_ms.is_some() && ia.expires_ms.is_none());
+    // Names are unique among live tokens.
+    let e = c
+        .token_create(Some("alpha".into()), None)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("already exists"), "{e:#}");
+
+    let a = token_worker(&m, &ta, node("alpha", 2, &[]));
+    let _b = token_worker(&m, &tb, node("beta", 2, &[]));
+    wait_for_workers(&mut c, 2).await;
+    let (ws, _, _) = c.status().await.unwrap();
+    for w in &ws {
+        let t = w.token.as_ref().expect("connected with a worker token");
+        assert_eq!(t.name.as_deref(), Some(w.info.name.as_str()));
+    }
+
+    let (id, _) = c.submit(job("sleep 0.4; echo ok-{i}", 16)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (ws, _, _) = c.status().await.unwrap();
+        if ws.iter().all(|w| w.busy_slots > 0) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "both workers should be busy");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (info, disconnected) = c.token_revoke("alpha").await.unwrap();
+    assert_eq!((info.id.as_str(), disconnected), (ia.id.as_str(), 1));
+    assert!(info.revoked_ms.is_some());
+    // The reply comes after the session was torn down.
+    let (ws, _, _) = c.status().await.unwrap();
+    let names: Vec<_> = ws.iter().map(|w| w.info.name.as_str()).collect();
+    assert_eq!(names, ["beta"]);
+    // alpha's worker reconnects, is refused, and stops.
+    expect_worker_refused(a).await;
+
+    // Its tasks were requeued and the job finishes on beta.
+    let (v, tasks) = wait_done(&mut c, id, Duration::from_secs(30)).await;
+    assert_eq!((v.succeeded, v.failed), (16, 0));
+    assert!(tasks.iter().any(|t| t.last.as_ref().unwrap().attempt > 1));
+
+    let (tokens, shared_enabled, shared_workers) = c.token_list().await.unwrap();
+    assert!(shared_enabled && shared_workers.is_empty());
+    let alpha = tokens.iter().find(|t| t.id == ia.id).unwrap();
+    assert!(alpha.revoked_ms.is_some() && alpha.workers.is_empty());
+    assert!(alpha.last_used_ms.is_some());
+    let beta = tokens.iter().find(|t| t.id == ib.id).unwrap();
+    assert!(beta.revoked_ms.is_none() && beta.last_used_ms.is_some());
+    assert_eq!(beta.workers.len(), 1);
+    assert_eq!(beta.workers[0].name, "beta");
+
+    // Revoked, wrong secret, unknown id, malformed: one identical answer.
+    let unknown = format!("cmw_000000000000_{}", "0".repeat(64));
+    for t in [ta.as_str(), &wrong_secret(&tb), &unknown, "cmw_x", "nope"] {
+        assert_invalid(&hello_worker(&m, t, "probe").await.0);
+    }
+    // Revoking again: by id it is idempotent, by name it says so.
+    c.token_revoke(&ia.id).await.unwrap();
+    let e = c.token_revoke("alpha").await.unwrap_err();
+    assert!(e.to_string().contains("already revoked"), "{e:#}");
+    // The name is free for a replacement machine.
+    c.token_create(Some("alpha".into()), None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_a_token_closes_its_data_connections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m = start_with(tmp.path().to_path_buf(), "127.0.0.1:0", |_| {}).await;
+    let mut c = client(&m).await;
+    let (ta, _) = c.token_create(Some("a".into()), None).await.unwrap();
+    let (tb, _) = c.token_create(Some("b".into()), None).await.unwrap();
+    let (welcome, mut ctl) = hello_worker(&m, &ta, "raw").await;
+    let Msg::Welcome {
+        id: worker_id,
+        session: Some(session),
+        ..
+    } = welcome
+    else {
+        panic!("{welcome:?}");
+    };
+    let (job_id, _) = c.submit(job("sleep 30", 1)).await.unwrap();
+    let lease = loop {
+        if let Msg::Assign { task } = read_msg(&mut ctl).await.unwrap().unwrap() {
+            break task.lease;
+        }
+    };
+    let data_hello = |token: &str| Msg::HelloData {
+        version: PROTOCOL_VERSION,
+        token: token.into(),
+        purpose: computemesh::protocol::DataPurpose::Worker {
+            worker_id,
+            session: session.clone(),
+            lease,
+        },
+    };
+    let open = |hello: Msg| {
+        let (addr, fp) = (m.addr.to_string(), m.fp.clone());
+        async move {
+            let mut s = transport::connect(&addr, &fp).await.unwrap();
+            write_msg(&mut s, &hello).await.unwrap();
+            let reply = read_msg(&mut s).await.unwrap().unwrap();
+            (reply, s)
+        }
+    };
+    // Another valid token cannot open data connections for this session.
+    assert_invalid(&open(data_hello(&tb)).await.0);
+    let (reply, mut data) = open(data_hello(&ta)).await;
+    assert!(matches!(reply, Msg::Welcome { .. }), "{reply:?}");
+
+    let (_, n) = c.token_revoke("a").await.unwrap();
+    assert_eq!(n, 1);
+    // Both the control and the data connection are closed.
+    for s in [&mut ctl, &mut data] {
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            // Skip frames already in flight (pings).
+            while let Ok(Some(_)) = read_msg(s).await {}
+        })
+        .await;
+        assert!(closed.is_ok(), "connection must be closed on revoke");
+    }
+    // The running task went back to the queue.
+    let v = c.job(job_id).await.unwrap();
+    assert_eq!((v.running, v.pending), (0, 1), "{v:?}");
+    assert_invalid(&open(data_hello(&ta)).await.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_worker_token_can_be_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m = start_with(tmp.path().to_path_buf(), "127.0.0.1:0", |cfg| {
+        cfg.shared_worker_token = false
+    })
+    .await;
+    let mut c = client(&m).await;
+    // The shared token is refused exactly like a wrong one.
+    assert_invalid(&hello_worker(&m, &m.creds.worker_token, "old").await.0);
+    expect_worker_refused(spawn_worker(&m, node("old", 1, &[]))).await;
+    // The admin token still works, and per-worker tokens do.
+    let (t, _) = c.token_create(Some("new".into()), None).await.unwrap();
+    let _w = token_worker(&m, &t, node("new", 1, &[]));
+    wait_for_workers(&mut c, 1).await;
+    let (id, _) = c.submit(job("echo {i}", 2)).await.unwrap();
+    let (v, _) = wait_done(&mut c, id, Duration::from_secs(10)).await;
+    assert_eq!(v.succeeded, 2);
+    let (_, shared_enabled, _) = c.token_list().await.unwrap();
+    assert!(!shared_enabled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_token_workers_are_listed_and_keep_working() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let _w = spawn_worker(&m, node("legacy", 1, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+    let (ws, _, _) = c.status().await.unwrap();
+    assert!(ws[0].token.is_none(), "shared token");
+    let (tokens, enabled, shared_workers) = c.token_list().await.unwrap();
+    assert!(tokens.is_empty() && enabled);
+    assert_eq!(shared_workers.len(), 1);
+    assert_eq!(shared_workers[0].name, "legacy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_tokens_and_revocations_survive_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let fast_flush = |cfg: &mut CoordinatorConfig| {
+        cfg.token_last_used_flush = Duration::from_millis(50);
+        cfg.heartbeat_timeout = Duration::from_millis(400);
+    };
+    let first = start_with(dir.clone(), "127.0.0.1:0", fast_flush).await;
+    let addr = first.addr.to_string();
+    let mut c = client(&first).await;
+    let (keep, ik) = c.token_create(Some("keep".into()), None).await.unwrap();
+    let (gone, ig) = c.token_create(Some("gone".into()), None).await.unwrap();
+    let w = token_worker(&first, &keep, node("w", 1, &[]));
+    wait_for_workers(&mut c, 1).await;
+    c.token_revoke("gone").await.unwrap();
+    // Give the batched `last_used` write time to happen.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    first.handle.abort();
+    w.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let second = start_with(dir, &addr, fast_flush).await;
+    let mut c = client(&second).await;
+    let (tokens, _, _) = c.token_list().await.unwrap();
+    assert_eq!(tokens.len(), 2);
+    let k = tokens.iter().find(|t| t.id == ik.id).unwrap();
+    assert!(k.revoked_ms.is_none() && k.last_used_ms.is_some(), "{k:?}");
+    assert_eq!(k.name.as_deref(), Some("keep"));
+    let g = tokens.iter().find(|t| t.id == ig.id).unwrap();
+    assert!(g.revoked_ms.is_some(), "revocation must survive a restart");
+    assert_invalid(&hello_worker(&second, &gone, "x").await.0);
+    let _w = token_worker(&second, &keep, node("w", 1, &[]));
+    wait_for_workers(&mut c, 1).await;
+    drop(first);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_commands_need_a_coordinator_that_supports_them() {
+    // A coordinator that predates worker tokens: it announces 1.1 features
+    // only. The client must refuse locally (an old coordinator would drop
+    // the connection on an unknown request).
+    let tmp = tempfile::tempdir().unwrap();
+    let id = transport::ServerIdentity::load_or_create(tmp.path()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let acceptor = id.acceptor();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut s = transport::accept(&acceptor, tcp).await.unwrap();
+        let _hello = read_msg(&mut s).await.unwrap();
+        let welcome = Msg::Welcome {
+            id: 0,
+            features: vec![features::ARTIFACTS.into()],
+            session: None,
+        };
+        write_msg(&mut s, &welcome).await.unwrap();
+        // No token request may arrive: the client gives up locally.
+        assert!(!matches!(read_msg(&mut s).await, Ok(Some(_))));
+    });
+    let mut c = Client::connect(&addr, id.fingerprint(), "a_token")
+        .await
+        .unwrap();
+    for e in [
+        c.token_list().await.unwrap_err(),
+        c.token_create(None, None).await.unwrap_err(),
+        c.token_revoke("x").await.unwrap_err(),
+    ] {
+        assert!(
+            e.to_string().contains("does not support per-worker tokens"),
+            "{e:#}"
+        );
+    }
+    drop(c);
+    server.await.unwrap();
+}
