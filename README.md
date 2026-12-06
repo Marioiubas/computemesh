@@ -66,7 +66,7 @@ $ cmesh coordinator
 ComputeMesh coordinator listening on 0.0.0.0:7878 (TLS, epoch 1, state in /home/me/.computemesh)
 
   fingerprint:  sha256:d3a661fa9739a509af5527529d0be131723f6f286a8c5367075c2f60bfb98f7a
-  worker token: w_<worker-token> (shared)
+  worker token: w_<worker-token>
   admin token:  a_<admin-token>
 
 Join a machine:

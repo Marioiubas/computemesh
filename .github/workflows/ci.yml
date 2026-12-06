@@ -24,6 +24,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The examples drive the real binary end to end, including parsing
+      # the coordinator's start-up banner the way user scripts do.
+      - name: Run examples
+        run: |
+          cargo build --bin cmesh
+          export CMESH="$PWD/target/debug/cmesh"
+          OUT="$RUNNER_TEMP/render-out" sh examples/render-like/run.sh
+          OUT="$RUNNER_TEMP/pipeline-out" sh examples/pipeline/run.sh 6
 
   # Builds and tests with the oldest supported Rust (`rust-version` in
   # Cargo.toml), against the committed Cargo.lock.

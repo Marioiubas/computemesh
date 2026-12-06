@@ -423,9 +423,11 @@ async fn run(cli: Cli) -> Result<i32> {
             );
             println!("  fingerprint:  {fp}");
             if coord.shared_worker_token_enabled() {
-                println!("  worker token: {} (shared)", creds.worker_token);
+                // The token stays alone on its line: scripts read it with
+                // `sed 's/^  worker token: *//'` (see examples/), as in 1.0.
+                println!("  worker token: {}", creds.worker_token);
             } else {
-                println!("  worker token: shared token disabled (--no-shared-worker-token)");
+                println!("  (shared worker token disabled: --no-shared-worker-token)");
             }
             println!("  admin token:  {}\n", creds.admin_token);
             if coord.shared_worker_token_enabled() {
