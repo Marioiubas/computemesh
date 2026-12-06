@@ -12,8 +12,8 @@
 //!   transaction (group commit), so throughput doesn't depend on fsync count.
 //! * A submission is only acknowledged to the client after its batch commits.
 //!
-//! Only state that must survive a restart is stored: job specs, cancel and
-//! finish marks, and task rows that left the initial state. Running tasks are
+//! Only state that must survive a restart is stored: job specs, cancel marks
+//! (with the reason of a cancel the coordinator decided), finish marks, and task rows that left the initial state. Running tasks are
 //! never persisted as running: after a restart their worker connections are
 //! gone, so they are pending again (at-least-once execution).
 
@@ -243,7 +243,14 @@ pub fn restore(storage: &Storage, epoch: u64) -> Result<(Scheduler, FinishMarks)
                 });
             }
             sched
-                .restore_job(stored.id, spec, stored.created_ms, stored.cancelled, tasks)
+                .restore_job_with_reason(
+                    stored.id,
+                    spec,
+                    stored.created_ms,
+                    stored.cancelled,
+                    stored.cancel_reason.clone(),
+                    tasks,
+                )
                 .map_err(anyhow::Error::msg)?;
             if let Some(ms) = stored.finished_ms {
                 sched.set_finished_unix_ms(stored.id, ms);
@@ -395,7 +402,7 @@ mod tests {
             let mut st = Storage::open(&path).unwrap();
             st.apply(&[
                 Op::insert_job_spec(1, &spec(5), 10).unwrap(),
-                Op::MarkCancelled { id: 1 },
+                Op::MarkCancelled { id: 1, reason: None },
                 Op::MarkFinished {
                     id: 1,
                     finished_ms: 20,
@@ -408,6 +415,57 @@ mod tests {
         let v = s.job(1).unwrap().view();
         assert_eq!((v.cancelled, v.finished), (5, true));
         assert_eq!(s.job(1).unwrap().finished_unix_ms, Some(20));
+    }
+
+    /// Review 1.2: a cancel reason is stored with the cancel, so it
+    /// survives a restart after retention deleted the dependency it came
+    /// from, and for an `inputs_from` staging failure (nothing to re-derive
+    /// it from). A cancelled job without a stored reason still gets one
+    /// re-derived from a retained failed dependency.
+    #[test]
+    fn stored_cancel_reasons_survive_restart_without_their_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let mut after = spec(1);
+        after.after = vec![1];
+        {
+            let mut st = Storage::open(&path).unwrap();
+            st.apply(&[
+                // Job 1 failed and was deleted by retention later.
+                Op::insert_job_spec(1, &spec(1), 1).unwrap(),
+                Op::insert_job_spec(2, &after, 1).unwrap(),
+                Op::MarkCancelled {
+                    id: 2,
+                    reason: Some("dependency job 1 failed (1 of 1 tasks failed)".into()),
+                },
+                Op::MarkFinished {
+                    id: 2,
+                    finished_ms: 5,
+                },
+                Op::insert_job_spec(3, &after, 1).unwrap(),
+                Op::MarkCancelled {
+                    id: 3,
+                    reason: Some("cannot stage the outputs of its dependencies: x".into()),
+                },
+                Op::MarkFinished {
+                    id: 3,
+                    finished_ms: 5,
+                },
+                Op::DeleteJob { id: 1 },
+            ])
+            .unwrap();
+        }
+        let st = Storage::open(&path).unwrap();
+        let (mut s, _) = restore(&st, 2).unwrap();
+        assert_eq!(
+            s.job(2).unwrap().view().cancel_reason.as_deref(),
+            Some("dependency job 1 failed (1 of 1 tasks failed)")
+        );
+        assert_eq!(
+            s.job(3).unwrap().cancel_reason.as_deref(),
+            Some("cannot stage the outputs of its dependencies: x")
+        );
+        assert!(s.take_events().is_empty(), "finished jobs are not re-decided");
     }
 
     #[test]
@@ -445,7 +503,7 @@ mod tests {
             let mut st = Storage::open(&path).unwrap();
             st.apply(&[
                 Op::insert_job_spec(1, &spec(1), 10).unwrap(),
-                Op::MarkCancelled { id: 1 },
+                Op::MarkCancelled { id: 1, reason: None },
                 Op::MarkFinished {
                     id: 1,
                     finished_ms: 20,
@@ -473,7 +531,7 @@ mod tests {
             finished_ms: 1,
         }]);
         assert!(bad.blocking_recv().unwrap().is_err());
-        let ok = p.send_acked(vec![Op::MarkCancelled { id: 4 }]);
+        let ok = p.send_acked(vec![Op::MarkCancelled { id: 4, reason: None }]);
         ok.blocking_recv().unwrap().unwrap();
         let st = Storage::open(&path).unwrap();
         let jobs = st.load_all().unwrap();

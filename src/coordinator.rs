@@ -422,7 +422,14 @@ fn handle_dep_events(
                 DepEvent::Released(job) => info!(job, "dependencies succeeded, job released"),
                 DepEvent::Cancelled { job, reason } => {
                     info!(job, %reason, "job cancelled");
-                    ops.push(Op::MarkCancelled { id: job });
+                    // The reason is stored with the cancel: after a
+                    // restart it can no longer be re-derived once the
+                    // dependency is deleted by retention, or at all for an
+                    // `inputs_from` staging failure.
+                    ops.push(Op::MarkCancelled {
+                        id: job,
+                        reason: Some(reason),
+                    });
                     let State {
                         sched, finished, ..
                     } = &mut *st;
@@ -1354,6 +1361,10 @@ async fn submit(shared: &Arc<Shared>, spec: JobSpec, request_id: Option<String>)
         Ok(x) => x,
         Err(message) => return Msg::Error { message },
     };
+    // Validated (including the raw length of the dependency lists): store
+    // them canonical, so no later view re-sorts repeats.
+    let mut spec = spec;
+    spec.normalize_dependencies();
     // Inputs must all be in the hub; pin them for the job before it exists,
     // so no blob GC can take them between this check and the first task.
     if let Some(md) = spec.inputs {
@@ -1728,7 +1739,7 @@ fn handle_client(shared: &Arc<Shared>, req: Msg) -> (Msg, Option<(Ack, Vec<JobId
                         let _ = c.tx.send(abort.into());
                     }
                 }
-                let mut ops = vec![Op::MarkCancelled { id }];
+                let mut ops = vec![Op::MarkCancelled { id, reason: None }];
                 let mut done = Vec::new();
                 let State {
                     sched, finished, ..

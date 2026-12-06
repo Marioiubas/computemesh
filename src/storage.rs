@@ -79,8 +79,10 @@ const MIGRATIONS: &[&str] = &[
          job_id     INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE
      ) WITHOUT ROWID;
      CREATE INDEX submissions_by_job ON submissions(job_id);",
-    // v3: per-worker tokens. A name is unique among tokens that are not
-    // revoked, so a retired machine's name can be reused.
+    // v3 (1.2): per-worker tokens, and why the coordinator cancelled a job
+    // on its own (a dependency did not succeed). A token name is unique
+    // among tokens that are not revoked, so a retired machine's name can be
+    // reused.
     "CREATE TABLE worker_tokens (
          id            TEXT    PRIMARY KEY,
          name          TEXT,
@@ -91,7 +93,8 @@ const MIGRATIONS: &[&str] = &[
          last_used_ms  INTEGER
      ) WITHOUT ROWID;
      CREATE UNIQUE INDEX worker_tokens_active_name ON worker_tokens(name)
-         WHERE name IS NOT NULL AND revoked_ms IS NULL;",
+         WHERE name IS NOT NULL AND revoked_ms IS NULL;
+     ALTER TABLE jobs ADD COLUMN cancel_reason TEXT;",
 ];
 
 /// Schema version this build creates and understands.
@@ -167,8 +170,10 @@ pub enum Op {
         spec_json: String,
         created_ms: u64,
     },
-    /// Set the job's `cancelled` flag. Fails if the job does not exist.
-    MarkCancelled { id: u64 },
+    /// Set the job's `cancelled` flag and, for a cancel the coordinator
+    /// decided on its own, why (a stored reason is never cleared). Fails if
+    /// the job does not exist.
+    MarkCancelled { id: u64, reason: Option<String> },
     /// Set the job's `finished_ms`. Fails if the job does not exist.
     MarkFinished { id: u64, finished_ms: u64 },
     /// Delete a job and (by cascade) its task rows. No-op if absent.
@@ -203,6 +208,9 @@ pub enum Op {
     /// Advance `last_used_ms` of worker tokens (never moves it back; unknown
     /// ids are ignored).
     TouchWorkerTokens { used: Vec<(String, u64)> },
+    /// Delete worker tokens (unknown ids are ignored). Used for tokens
+    /// revoked or expired long ago.
+    DeleteWorkerTokens { ids: Vec<String> },
 }
 
 /// A row of `worker_tokens`, as returned by [`Storage::load_worker_tokens`].
@@ -224,6 +232,8 @@ pub struct StoredJob {
     pub spec_json: String,
     pub created_ms: u64,
     pub cancelled: bool,
+    /// Why the coordinator cancelled the job on its own, if it did.
+    pub cancel_reason: Option<String>,
     pub finished_ms: Option<u64>,
     /// Only tasks that have changed state since submission, ordered by slot.
     /// Every slot not listed here is pending with no attempts or losses.
@@ -378,7 +388,7 @@ impl Storage {
     }
 
     pub fn mark_cancelled(&mut self, id: u64) -> Result<()> {
-        self.apply(&[Op::MarkCancelled { id }])
+        self.apply(&[Op::MarkCancelled { id, reason: None }])
     }
 
     pub fn mark_finished(&mut self, id: u64, finished_ms: u64) -> Result<()> {
@@ -415,7 +425,8 @@ impl Storage {
         let mut jobs = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT id, spec_json, created_ms, cancelled, finished_ms FROM jobs ORDER BY id",
+                "SELECT id, spec_json, created_ms, cancelled, finished_ms, cancel_reason \
+                 FROM jobs ORDER BY id",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
@@ -428,6 +439,7 @@ impl Storage {
                         .get::<_, Option<i64>>(4)?
                         .map(|v| to_u64(v, "finished_ms"))
                         .transpose()?,
+                    cancel_reason: r.get(5)?,
                     tasks: Vec::new(),
                 });
             }
@@ -618,10 +630,13 @@ fn apply_one(tx: &Transaction<'_>, op: &Op) -> Result<()> {
                     to_i64(*created_ms, "created_ms")?
                 ])?;
         }
-        Op::MarkCancelled { id } => {
+        Op::MarkCancelled { id, reason } => {
             let n = tx
-                .prepare_cached("UPDATE jobs SET cancelled = 1 WHERE id = ?1")?
-                .execute([to_i64(*id, "job id")?])?;
+                .prepare_cached(
+                    "UPDATE jobs SET cancelled = 1, \
+                     cancel_reason = COALESCE(?2, cancel_reason) WHERE id = ?1",
+                )?
+                .execute(params![to_i64(*id, "job id")?, reason])?;
             if n == 0 {
                 bail!("job {id} not found");
             }
@@ -706,6 +721,12 @@ fn apply_one(tx: &Transaction<'_>, op: &Op) -> Result<()> {
             )?;
             for (id, t) in used {
                 stmt.execute(params![id, to_i64(*t, "last_used_ms")?])?;
+            }
+        }
+        Op::DeleteWorkerTokens { ids } => {
+            let mut stmt = tx.prepare_cached("DELETE FROM worker_tokens WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute([id])?;
             }
         }
     }
@@ -849,13 +870,67 @@ mod tests {
         assert_eq!(s.schema_version().unwrap(), 3);
         let jobs = s.load_all().unwrap();
         assert_eq!((jobs[0].id, jobs[0].tasks.len()), (4, 1));
+        assert_eq!((jobs[0].cancelled, jobs[0].cancel_reason.as_deref()), (false, None));
         assert_eq!(s.load_submissions().unwrap(), vec![("key".to_string(), 4)]);
         assert_eq!(s.epoch().unwrap(), 7);
         assert!(s.load_worker_tokens().unwrap().is_empty());
         s.apply(&[token_op("aaaaaaaaaaaa", Some("box"))]).unwrap();
+        // The migrated jobs table stores cancel reasons.
+        s.apply(&[Op::MarkCancelled {
+            id: 4,
+            reason: Some("why".into()),
+        }])
+        .unwrap();
         drop(s);
         let s = Storage::open(&path).unwrap();
         assert_eq!(s.load_worker_tokens().unwrap().len(), 1);
+        assert_eq!(s.load_all().unwrap()[0].cancel_reason.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn cancel_reasons_are_stored_and_never_cleared() {
+        let (_d, path) = tmp();
+        let mut s = Storage::open(&path).unwrap();
+        s.apply(&[
+            Op::insert_job_spec(1, &"a", 0).unwrap(),
+            Op::insert_job_spec(2, &"b", 0).unwrap(),
+            Op::MarkCancelled {
+                id: 1,
+                reason: Some("dependency job 9 failed".into()),
+            },
+            Op::MarkCancelled { id: 2, reason: None },
+        ])
+        .unwrap();
+        // A later cancel without a reason keeps the stored one.
+        s.apply(&[Op::MarkCancelled { id: 1, reason: None }])
+            .unwrap();
+        let jobs = s.load_all().unwrap();
+        assert_eq!(
+            jobs.iter()
+                .map(|j| (j.cancelled, j.cancel_reason.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![(true, Some("dependency job 9 failed")), (true, None)]
+        );
+    }
+
+    #[test]
+    fn worker_tokens_can_be_deleted() {
+        let (_d, path) = tmp();
+        let mut s = Storage::open(&path).unwrap();
+        s.apply(&[
+            token_op("aaaaaaaaaaaa", Some("box")),
+            token_op("bbbbbbbbbbbb", None),
+        ])
+        .unwrap();
+        s.apply(&[Op::DeleteWorkerTokens {
+            ids: vec!["aaaaaaaaaaaa".into(), "unknown".into()],
+        }])
+        .unwrap();
+        let all = s.load_worker_tokens().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "bbbbbbbbbbbb");
+        // The name is free again.
+        s.apply(&[token_op("cccccccccccc", Some("box"))]).unwrap();
     }
 
     #[test]
@@ -1012,6 +1087,7 @@ mod tests {
                 spec_json: "{}".into(),
                 created_ms: 999,
                 cancelled: true,
+                cancel_reason: None,
                 finished_ms: Some(2000),
                 tasks: vec![],
             }
@@ -1104,7 +1180,7 @@ mod tests {
                 },
                 upsert(1, 0, StoredStatus::Succeeded),
                 upsert(1, 9, StoredStatus::Failed),
-                Op::MarkCancelled { id: 1 },
+                Op::MarkCancelled { id: 1, reason: None },
                 Op::SetMeta {
                     key: "k".into(),
                     value: "v".into(),
@@ -1117,7 +1193,7 @@ mod tests {
             assert_eq!(s.get_meta("k").unwrap(), None);
         }
         // The connection is still usable after a failed batch.
-        s.apply(&[Op::MarkCancelled { id: 1 }]).unwrap();
+        s.apply(&[Op::MarkCancelled { id: 1, reason: None }]).unwrap();
         assert!(s.load_all().unwrap()[0].cancelled);
         // And reopening shows the same thing.
         drop(s);

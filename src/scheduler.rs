@@ -37,7 +37,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
     features, is_reserved_env, Digest, GpuInfo, JobId, JobSpec, JobView, Lease, Msg, NodeInfo,
-    TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId, MAX_DEPENDENCIES, MAX_GPUS,
+    TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId, MAX_DEPENDENCIES,
+    MAX_DEPENDENCY_ENTRIES, MAX_GPUS,
     MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
 };
 
@@ -504,9 +505,13 @@ fn unsuccessful_reason(dep: &Job) -> String {
 pub struct Scheduler {
     workers: HashMap<WorkerId, Worker>,
     jobs: BTreeMap<JobId, Job>,
-    /// Dependency id -> jobs waiting for it to finish (entries of jobs that
-    /// finished meanwhile are skipped when it does).
+    /// Dependency id -> jobs waiting for it to finish. A waiter that
+    /// finishes first (cancelled) leaves a stale entry, counted in
+    /// `stale_dependents` and compacted away once it is half the list, so
+    /// the index stays proportional to the live waiters.
     dependents: HashMap<JobId, Vec<JobId>>,
+    /// Stale entries per `dependents` list.
+    stale_dependents: HashMap<JobId, usize>,
     /// Job id -> unfinished jobs depending on it. Such a job is never
     /// garbage collected, so dependents can always be re-evaluated after a
     /// restart and `inputs_from` outputs stay available.
@@ -694,6 +699,7 @@ impl Scheduler {
             workers: HashMap::new(),
             jobs: BTreeMap::new(),
             dependents: HashMap::new(),
+            stale_dependents: HashMap::new(),
             holders: HashMap::new(),
             events: Vec::new(),
             ready: BTreeSet::new(),
@@ -817,9 +823,10 @@ impl Scheduler {
         Ok((id, n))
     }
 
-    pub fn submit(&mut self, spec: JobSpec) -> Result<(JobId, usize), String> {
+    pub fn submit(&mut self, mut spec: JobSpec) -> Result<(JobId, usize), String> {
         let indices = validate_new(&spec)?;
         self.validate_dependencies(&spec)?;
+        spec.normalize_dependencies();
         let id = self.next_job;
         self.next_job += 1;
         let n = indices.len();
@@ -836,6 +843,13 @@ impl Scheduler {
     /// cycles), none has already finished without succeeding, and every
     /// `inputs_from` job collects outputs.
     pub fn validate_dependencies(&self, spec: &JobSpec) -> Result<(), String> {
+        let raw = spec.after.len() + spec.inputs_from.len();
+        if raw > MAX_DEPENDENCY_ENTRIES {
+            return Err(format!(
+                "too many dependency entries: {raw} (at most {MAX_DEPENDENCY_ENTRIES} \
+                 --after/--inputs-from entries, {MAX_DEPENDENCIES} distinct jobs)"
+            ));
+        }
         let deps = spec.dependencies();
         if deps.len() > MAX_DEPENDENCIES {
             return Err(format!(
@@ -964,8 +978,8 @@ impl Scheduler {
             return;
         };
         job.cancel_reason = Some(reason.clone());
-        job.waiting_on.clear();
         job.needs_inputs = false;
+        self.stop_waiting(id);
         let aborts = self.cancel_inner(id);
         debug_assert!(
             aborts.is_some_and(|(a, _)| a.is_empty()),
@@ -984,12 +998,12 @@ impl Scheduler {
             let Some(job) = self.jobs.get_mut(&id) else {
                 continue;
             };
-            // A job cancelled while waiting waits for nothing any more (its
-            // entries in `dependents` are skipped lazily).
-            job.waiting_on.clear();
             job.needs_inputs = false;
-            if std::mem::take(&mut job.holds_deps) {
-                for d in job.spec.dependencies() {
+            let deps = std::mem::take(&mut job.holds_deps).then(|| job.spec.dependencies());
+            // A job cancelled while waiting waits for nothing any more.
+            self.stop_waiting(id);
+            if let Some(deps) = deps {
+                for d in deps {
                     if let Some(n) = self.holders.get_mut(&d) {
                         *n -= 1;
                         if *n == 0 {
@@ -998,6 +1012,7 @@ impl Scheduler {
                     }
                 }
             }
+            self.stale_dependents.remove(&id);
             let Some(waiters) = self.dependents.remove(&id) else {
                 continue;
             };
@@ -1017,6 +1032,35 @@ impl Scheduler {
                         self.cancel_for_dependency(w, reason.clone());
                         work.push(w);
                     }
+                }
+            }
+        }
+    }
+
+    /// Job `id` no longer waits for anything (it finished before its
+    /// dependencies did): its entries in their `dependents` lists become
+    /// stale. A list is compacted once half of it is stale, so each entry
+    /// is dropped in amortized O(1) and the index never holds more than
+    /// twice the live waiters.
+    fn stop_waiting(&mut self, id: JobId) {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let waited = std::mem::take(&mut job.waiting_on);
+        for d in waited {
+            let Some(list) = self.dependents.get_mut(&d) else {
+                continue;
+            };
+            let stale = self.stale_dependents.entry(d).or_default();
+            *stale += 1;
+            if *stale * 2 >= list.len() {
+                let jobs = &self.jobs;
+                list.retain(|w| jobs.get(w).is_some_and(|wj| wj.waiting_on.contains(&d)));
+                if list.is_empty() {
+                    self.dependents.remove(&d);
+                    self.stale_dependents.remove(&d);
+                } else {
+                    *stale = 0;
                 }
             }
         }
@@ -1319,6 +1363,7 @@ impl Scheduler {
             self.jobs.remove(id);
             self.ready.remove(id);
             self.dependents.remove(id);
+            self.stale_dependents.remove(id);
         }
         removed
     }
@@ -1344,6 +1389,23 @@ impl Scheduler {
         spec: JobSpec,
         created_unix_ms: u64,
         cancelled: bool,
+        tasks: Vec<RestoredTask>,
+    ) -> Result<(), String> {
+        self.restore_job_with_reason(id, spec, created_unix_ms, cancelled, None, tasks)
+    }
+
+    /// [`Self::restore_job`] with the stored `cancel_reason` of a job the
+    /// scheduler cancelled on its own (persisted with the cancel since 1.2).
+    /// A cancelled job without one (a row written before reasons were
+    /// stored) falls back to a reason re-derived from a retained dependency
+    /// that did not succeed, if there is one.
+    pub fn restore_job_with_reason(
+        &mut self,
+        id: JobId,
+        spec: JobSpec,
+        created_unix_ms: u64,
+        cancelled: bool,
+        cancel_reason: Option<String>,
         tasks: Vec<RestoredTask>,
     ) -> Result<(), String> {
         if self.jobs.contains_key(&id) {
@@ -1380,15 +1442,17 @@ impl Scheduler {
         let mut job = Job::new(id, spec, all, created_unix_ms);
         job.cancelled = cancelled;
         if cancelled {
-            // Not persisted: re-derived from a dependency that is still
-            // retained and did not succeed (see docs/failure-semantics.md).
-            job.cancel_reason = job
-                .spec
-                .dependencies()
-                .iter()
-                .filter_map(|d| self.jobs.get(d))
-                .find(|dj| dj.is_finished() && !dj.all_succeeded())
-                .map(unsuccessful_reason);
+            // The stored reason; re-deriving it from a retained dependency
+            // that did not succeed is only a fallback (see
+            // docs/failure-semantics.md).
+            job.cancel_reason = cancel_reason.or_else(|| {
+                job.spec
+                    .dependencies()
+                    .iter()
+                    .filter_map(|d| self.jobs.get(d))
+                    .find(|dj| dj.is_finished() && !dj.all_succeeded())
+                    .map(unsuccessful_reason)
+            });
         }
         self.jobs.insert(id, job);
         self.next_job = self.next_job.max(id.saturating_add(1));
@@ -3347,16 +3411,17 @@ mod tests {
         }
 
         /// Rebuilds a scheduler the way `persist::restore` does: every job in
-        /// id order from its spec, cancelled flag and non-initial tasks, then
-        /// the finish time. Workers are gone (as after a coordinator restart).
+        /// id order from its spec, cancelled flag, stored cancel reason and
+        /// non-initial tasks, then the finish time. Workers are gone (as after a coordinator restart).
         fn restart(s: &Scheduler) -> Scheduler {
             let mut n = Scheduler::with_seeds(s.next_job_id(), s.next_lease());
             for j in s.jobs.values() {
-                n.restore_job(
+                n.restore_job_with_reason(
                     j.id,
                     j.spec.clone(),
                     j.created_unix_ms,
                     j.cancelled,
+                    j.cancel_reason.clone(),
                     j.snapshot_tasks(),
                 )
                 .unwrap();
@@ -3513,7 +3578,7 @@ mod tests {
             reasons: HashMap<JobId, String>,
         }
 
-        const CHECK_REASONS: bool = false;
+        const CHECK_REASONS: bool = true;
 
         impl H {
             fn events(&mut self) {

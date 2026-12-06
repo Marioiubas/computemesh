@@ -111,6 +111,11 @@ pub const MAX_COLLECT_PATTERNS: usize = 64;
 /// Most distinct dependencies (`after` plus `inputs_from`) per job.
 pub const MAX_DEPENDENCIES: usize = 64;
 
+/// Most raw entries in `after` plus `inputs_from`, repeats included (a job
+/// may name each dependency in both lists). Checked before anything is
+/// sorted, so a submit cannot make the coordinator chew on a huge list.
+pub const MAX_DEPENDENCY_ENTRIES: usize = 2 * MAX_DEPENDENCIES;
+
 /// Workspace directory under which `inputs_from` outputs are staged:
 /// `deps/<job id>/<task index>/<path>`.
 pub const DEPS_DIR: &str = "deps";
@@ -319,6 +324,15 @@ impl JobSpec {
     /// Does this job need a worker with artifact support (1.1+)?
     pub fn uses_artifacts(&self) -> bool {
         self.inputs.is_some() || !self.collect.is_empty() || !self.inputs_from.is_empty()
+    }
+
+    /// Sorts `after` and `inputs_from` and drops repeats, so the stored
+    /// spec is canonical. Neither order nor repeats mean anything.
+    pub fn normalize_dependencies(&mut self) {
+        for v in [&mut self.after, &mut self.inputs_from] {
+            v.sort_unstable();
+            v.dedup();
+        }
     }
 
     /// Every job this one waits for (`after` and `inputs_from`), sorted and
