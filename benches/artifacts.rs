@@ -211,6 +211,8 @@ fn job(command: &str, tasks: i64, inputs: Option<Digest>, collect: &[&str]) -> J
         max_output_bytes: None,
         gpus: 0,
         vram_mb: 0,
+        after: vec![],
+        inputs_from: vec![],
     }
 }
 

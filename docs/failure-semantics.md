@@ -173,6 +173,70 @@ requeued, including when a worker running one of its tasks is lost. A task that 
 between cancel and abort keeps status `Cancelled` (its output is still
 stored).
 
+Jobs that depend on the cancelled job (`--after`, `--inputs-from`) are
+cancelled with it, in the same committed batch (see below).
+
+### A dependency fails, is cancelled, or disappears
+
+*(Unreleased, `cmesh submit --after J` / `--inputs-from J`.)* A dependent
+job is accepted and committed at once, but none of its tasks is scheduled
+until **every** dependency has finished with **every** task succeeded.
+Retries count: a dependency whose failed task succeeds on its second
+attempt is a success. While it waits, `cmesh status` / `cmesh job` show
+`waiting for job 12 (3/10 tasks done)`; a waiting job is never reported as
+unschedulable.
+
+When a dependency finishes with any task failed or cancelled (including a
+`cmesh cancel` of it, or of a job *it* depends on), the coordinator cancels
+the dependent job: all its tasks become `Cancelled` (none ever ran) and
+`cmesh job` / `cmesh status` show `cancelled: dependency job 12 failed (2 of
+10 tasks failed)`. This cascades along the chain (`dependency job 13 was
+cancelled because one of its own dependencies did not succeed`). The cancel
+is written in the same storage batch as the result that caused it, after
+it. `cmesh wait` and `submit --wait` exit with status 2 for such a job.
+
+Submitting with `--after` on a job that already succeeded is satisfied
+immediately; on a job that already failed, an unknown job, or a job that
+was already deleted by retention, the submit is refused (nothing is
+created). Job ids only grow and a job can only name existing jobs, so
+dependency cycles cannot be formed. If a dependency is deleted in the
+milliseconds between that check and the commit of the new job, the new job
+is cancelled with `dependency job 12 no longer exists`.
+
+**Retention.** A finished job that an *unfinished* job depends on is never
+deleted by retention (`--finished-ttl-hours`, `--max-finished-jobs`), so
+`cmesh status` may briefly show more finished jobs than the limit. Once
+every dependent has finished, normal retention applies again. So a
+dependent never fails because its dependency expired while it waited or
+ran, and `--inputs-from` outputs stay pinned. For `--inputs-from`, the
+dependent additionally pins the dependency's output files (and its combined
+input manifest) as `job:<dependent>` when it is released; those pins live
+exactly as long as the dependent job, independently of the dependency's
+own retention.
+
+**Restart.** Dependency edges are part of the job's stored spec. On restart
+every unfinished job's dependencies are re-evaluated against the restored
+jobs: it waits for unfinished ones, runs if all succeeded, and is cancelled
+if one did not succeed or is missing. This covers a crash after the
+dependency's failure was committed but before the dependent's cancel was:
+the cancel is decided again and committed at start. The `--inputs-from`
+manifest is rebuilt; it is a pure function of the dependency outputs, so a
+job whose tasks already ran with it gets the same digest. A job cancelled
+because of a dependency gets its `cancel_reason` re-derived from that
+dependency after a restart; if the dependency has since been deleted by
+retention, the reason is no longer shown (the job stays cancelled). A job a
+user cancelled while its dependency later failed may, after a restart,
+show the dependency's failure as its reason.
+
+**Data handoff limits** (`--inputs-from`): the combined input manifest must
+fit the manifest limits (at most 1,000,000 files in total, 256 MiB of
+manifest, paths at most 1024 bytes including the `deps/<job>/<index>/`
+prefix) and must not reuse a path of the job's own `--input`s. Otherwise
+the job is cancelled with the reason (`cancel_reason: cannot stage the
+outputs of its dependencies: …`). Each task of the dependent stages
+**all** outputs of every task of the `--inputs-from` jobs, so a worker
+downloads them all (once per worker, through its cache).
+
 ### Storage failure (disk full, I/O error, database locked)
 
 The coordinator keeps running from memory. Each failed batch is logged.
@@ -318,7 +382,8 @@ have the task wait for or stop what it started.
   Reasons describe *connected* workers only, and are computed when you ask.
 * **Finished jobs expire** after `--finished-ttl-hours` (168) or beyond
   `--max-finished-jobs` (1,000), whichever comes first. Read results (and
-  `cmesh fetch` outputs) before then.
+  `cmesh fetch` outputs) before then. A job an unfinished job depends on is
+  kept until that job finishes.
 * **Workspaces are deleted** after each task (1.1). Anything a task writes
   that its `--collect` patterns do not match is gone afterwards; use
   `cmesh worker --keep-workspaces` to debug.

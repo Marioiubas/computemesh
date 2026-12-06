@@ -36,8 +36,9 @@ use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
-    features, is_reserved_env, GpuInfo, JobId, JobSpec, JobView, Lease, Msg, NodeInfo, TaskResult,
-    TaskSpec, TaskStatus, TaskView, WorkerId, MAX_GPUS, MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
+    features, is_reserved_env, Digest, GpuInfo, JobId, JobSpec, JobView, Lease, Msg, NodeInfo,
+    TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId, MAX_DEPENDENCIES, MAX_GPUS,
+    MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
 };
 
 /// Blocked reason for an artifact job when no connected worker can stage
@@ -144,6 +145,21 @@ pub struct Job {
     counts: [usize; 5],
     /// Tasks whose `worker` is set (resources still reserved).
     held: usize,
+    /// Why the scheduler cancelled this job on its own (a dependency did
+    /// not succeed, or its dependency inputs could not be prepared).
+    pub cancel_reason: Option<String>,
+    /// Dependencies that have not finished yet. While non-empty the job's
+    /// pending tasks stay out of the ready set.
+    waiting_on: BTreeSet<JobId>,
+    /// Every dependency succeeded, but the `inputs_from` manifest has not
+    /// been provided yet ([`Scheduler::provide_inputs`]).
+    needs_inputs: bool,
+    /// Effective input manifest of a job with `inputs_from` (its own
+    /// inputs plus the dependencies' outputs), once provided.
+    resolved_inputs: Option<Digest>,
+    /// This unfinished job keeps its dependencies from being garbage
+    /// collected (counted in `Scheduler::holders`).
+    holds_deps: bool,
 }
 
 impl Job {
@@ -168,9 +184,41 @@ impl Job {
             pending,
             counts,
             held: 0,
+            cancel_reason: None,
+            waiting_on: BTreeSet::new(),
+            needs_inputs: false,
+            resolved_inputs: None,
+            holds_deps: false,
         };
         job.mark_finished_if_done();
         job
+    }
+
+    /// Every task succeeded.
+    pub fn all_succeeded(&self) -> bool {
+        self.count(TaskStatus::Succeeded) == self.tasks.len()
+    }
+
+    /// Unfinished and held back by its dependencies: some has not finished
+    /// yet, or the `inputs_from` manifest is still being prepared.
+    pub fn is_waiting(&self) -> bool {
+        !self.is_finished() && (!self.waiting_on.is_empty() || self.needs_inputs)
+    }
+
+    /// May its pending tasks be scheduled?
+    fn runnable(&self) -> bool {
+        !self.cancelled && self.waiting_on.is_empty() && !self.needs_inputs
+    }
+
+    /// The input manifest its tasks run with: the spec's `inputs`, or for a
+    /// job with `inputs_from` the manifest combining them with the
+    /// dependencies' outputs (`None` until provided).
+    pub fn inputs(&self) -> Option<Digest> {
+        if self.spec.inputs_from.is_empty() {
+            self.spec.inputs
+        } else {
+            self.resolved_inputs
+        }
     }
 
     pub fn count(&self, s: TaskStatus) -> usize {
@@ -193,6 +241,8 @@ impl Job {
             no_eligible_worker: false,
             durable: false,
             blocked_reasons: Vec::new(),
+            depends_on: self.spec.dependencies(),
+            cancel_reason: self.cancel_reason.clone(),
         }
     }
 
@@ -244,11 +294,15 @@ impl Job {
         }
     }
 
-    fn mark_finished_if_done(&mut self) {
+    /// Records the finish time if the job just finished. Returns true on
+    /// that transition (exactly once per job).
+    fn mark_finished_if_done(&mut self) -> bool {
         if self.finished_at.is_none() && self.is_finished() {
             self.finished_at = Some(Instant::now());
             self.finished_unix_ms = Some(now_unix_ms());
+            return true;
         }
+        false
     }
 }
 
@@ -398,10 +452,67 @@ impl Completion {
     }
 }
 
+/// A change of a job's dependency state that the caller must act on. Taken
+/// with [`Scheduler::take_events`] after any call that can finish or create
+/// a job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepEvent {
+    /// Every dependency succeeded; the job's tasks are schedulable now.
+    Released(JobId),
+    /// Every dependency succeeded, but the job stages outputs of some of
+    /// them (`inputs_from`): build the combined input manifest from
+    /// [`Scheduler::inputs_plan`] and hand it to
+    /// [`Scheduler::provide_inputs`]. Until then nothing of it runs.
+    NeedsInputs(JobId),
+    /// The scheduler cancelled the job (a dependency did not succeed). Like
+    /// a user cancel, it must be persisted (`MarkCancelled`).
+    Cancelled { job: JobId, reason: String },
+}
+
+/// A dependency task's index and output manifest (if it reported one).
+pub type TaskOutputs = (i64, Option<Digest>);
+
+/// What a job with `inputs_from` stages, read from the scheduler while its
+/// dependencies are retained: its own input manifest plus, per dependency
+/// in id order, each task's index and output manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsPlan {
+    pub job: JobId,
+    pub base: Option<Digest>,
+    pub deps: Vec<(JobId, Vec<TaskOutputs>)>,
+}
+
+/// Why `dep` (a finished job) does not satisfy its dependents.
+fn unsuccessful_reason(dep: &Job) -> String {
+    let id = dep.id;
+    if dep.cancel_reason.is_some() {
+        format!(
+            "dependency job {id} was cancelled because one of its own dependencies did not succeed"
+        )
+    } else if dep.cancelled {
+        format!("dependency job {id} was cancelled")
+    } else {
+        format!(
+            "dependency job {id} failed ({} of {} tasks failed)",
+            dep.count(TaskStatus::Failed),
+            dep.tasks.len()
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct Scheduler {
     workers: HashMap<WorkerId, Worker>,
     jobs: BTreeMap<JobId, Job>,
+    /// Dependency id -> jobs waiting for it to finish (entries of jobs that
+    /// finished meanwhile are skipped when it does).
+    dependents: HashMap<JobId, Vec<JobId>>,
+    /// Job id -> unfinished jobs depending on it. Such a job is never
+    /// garbage collected, so dependents can always be re-evaluated after a
+    /// restart and `inputs_from` outputs stay available.
+    holders: HashMap<JobId, usize>,
+    /// Dependency events not yet taken by the caller.
+    events: Vec<DepEvent>,
     /// Jobs with a non-empty pending queue, oldest (lowest id) first.
     ready: BTreeSet<JobId>,
     next_job: JobId,
@@ -582,6 +693,9 @@ impl Scheduler {
         Self {
             workers: HashMap::new(),
             jobs: BTreeMap::new(),
+            dependents: HashMap::new(),
+            holders: HashMap::new(),
+            events: Vec::new(),
             ready: BTreeSet::new(),
             next_job: next_job.max(1),
             next_lease: next_lease.max(1),
@@ -655,6 +769,7 @@ impl Scheduler {
         // relative order. Sorting also keeps the outcome deterministic.
         held.sort_unstable_by_key(|&(key, _)| Reverse(key));
         let mut requeued = 0;
+        let mut finished = Vec::new();
         for ((job_id, slot), f) in held {
             let Some(job) = self.jobs.get_mut(&job_id) else {
                 continue;
@@ -679,7 +794,12 @@ impl Scheduler {
                     requeued += 1;
                 }
             }
-            job.mark_finished_if_done();
+            if job.mark_finished_if_done() {
+                finished.push(job_id);
+            }
+        }
+        for id in finished {
+            self.settle(id);
         }
         requeued
     }
@@ -691,6 +811,7 @@ impl Scheduler {
     /// skipped.
     pub fn reserve_job(&mut self, spec: &JobSpec) -> Result<(JobId, usize), String> {
         let n = validate_new(spec)?.len();
+        self.validate_dependencies(spec)?;
         let id = self.next_job;
         self.next_job += 1;
         Ok((id, n))
@@ -698,14 +819,271 @@ impl Scheduler {
 
     pub fn submit(&mut self, spec: JobSpec) -> Result<(JobId, usize), String> {
         let indices = validate_new(&spec)?;
+        self.validate_dependencies(&spec)?;
         let id = self.next_job;
         self.next_job += 1;
         let n = indices.len();
         let tasks = indices.into_iter().map(Task::new).collect();
         self.jobs
             .insert(id, Job::new(id, spec, tasks, now_unix_ms()));
-        self.ready.insert(id);
+        self.wire_dependencies(id);
         Ok((id, n))
+    }
+
+    /// Dependency checks for a new submission: at most
+    /// [`MAX_DEPENDENCIES`], every dependency is an existing job (so it is
+    /// older than the new one, which rules out self-dependencies and
+    /// cycles), none has already finished without succeeding, and every
+    /// `inputs_from` job collects outputs.
+    pub fn validate_dependencies(&self, spec: &JobSpec) -> Result<(), String> {
+        let deps = spec.dependencies();
+        if deps.len() > MAX_DEPENDENCIES {
+            return Err(format!(
+                "too many dependencies: {} (limit is {MAX_DEPENDENCIES})",
+                deps.len()
+            ));
+        }
+        for &d in &deps {
+            if d >= self.next_job {
+                return Err(format!(
+                    "job {d} does not exist yet: a job can only depend on jobs submitted before it"
+                ));
+            }
+            let Some(dj) = self.jobs.get(&d) else {
+                return Err(format!(
+                    "no job {d} (unknown, or already deleted by retention)"
+                ));
+            };
+            if dj.is_finished() && !dj.all_succeeded() {
+                return Err(format!(
+                    "job {d} already finished without succeeding ({} failed, {} cancelled of {} \
+                     tasks); a job depending on it would never run",
+                    dj.count(TaskStatus::Failed),
+                    dj.count(TaskStatus::Cancelled),
+                    dj.tasks.len()
+                ));
+            }
+        }
+        for d in &spec.inputs_from {
+            if self
+                .jobs
+                .get(d)
+                .is_some_and(|dj| dj.spec.collect.is_empty())
+            {
+                return Err(format!(
+                    "inputs from job {d}: it collects no outputs (submit it with --collect)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Hooks a newly inserted job into the dependency graph: an unfinished
+    /// job holds its dependencies against GC, waits for the unfinished
+    /// ones, and is cancelled at once if one is missing, not older than it,
+    /// or finished without succeeding. Otherwise it is released (made
+    /// schedulable, or asked for its `inputs_from` manifest).
+    fn wire_dependencies(&mut self, id: JobId) {
+        let Some(job) = self.jobs.get(&id) else {
+            return;
+        };
+        if job.is_finished() {
+            return;
+        }
+        let deps = job.spec.dependencies();
+        if deps.is_empty() {
+            if !job.pending.is_empty() && job.runnable() {
+                self.ready.insert(id);
+            }
+            return;
+        }
+        let mut waiting = BTreeSet::new();
+        let mut problem = None;
+        for &d in &deps {
+            if d >= id {
+                problem = Some(format!("dependency job {d} is not older than this job"));
+                break;
+            }
+            match self.jobs.get(&d) {
+                None => {
+                    problem = Some(format!("dependency job {d} no longer exists"));
+                    break;
+                }
+                Some(dj) if dj.is_finished() => {
+                    if !dj.all_succeeded() {
+                        problem = Some(unsuccessful_reason(dj));
+                        break;
+                    }
+                }
+                Some(_) => {
+                    waiting.insert(d);
+                }
+            }
+        }
+        if let Some(reason) = problem {
+            self.cancel_for_dependency(id, reason);
+            self.settle(id);
+            return;
+        }
+        for &d in &deps {
+            *self.holders.entry(d).or_default() += 1;
+        }
+        for &d in &waiting {
+            self.dependents.entry(d).or_default().push(id);
+        }
+        let job = self.jobs.get_mut(&id).expect("job exists");
+        job.holds_deps = true;
+        let done = waiting.is_empty();
+        job.waiting_on = waiting;
+        if done {
+            self.release(id);
+        }
+    }
+
+    /// Every dependency of `id` succeeded: make it schedulable, or ask for
+    /// its `inputs_from` manifest first.
+    fn release(&mut self, id: JobId) {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        if job.inputs().is_none() && !job.spec.inputs_from.is_empty() {
+            job.needs_inputs = true;
+            self.events.push(DepEvent::NeedsInputs(id));
+            return;
+        }
+        if !job.pending.is_empty() && job.runnable() {
+            self.ready.insert(id);
+        }
+        self.events.push(DepEvent::Released(id));
+    }
+
+    /// Cancels a job that has not run (it is waiting) because of its
+    /// dependencies. The caller must [`Self::settle`] it.
+    fn cancel_for_dependency(&mut self, id: JobId, reason: String) {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        job.cancel_reason = Some(reason.clone());
+        job.waiting_on.clear();
+        job.needs_inputs = false;
+        let aborts = self.cancel_inner(id);
+        debug_assert!(
+            aborts.is_some_and(|(a, _)| a.is_empty()),
+            "a waiting job has nothing running"
+        );
+        self.events.push(DepEvent::Cancelled { job: id, reason });
+    }
+
+    /// Bookkeeping once job `first` has finished: it stops holding its own
+    /// dependencies, and every job waiting for it is released (when it was
+    /// the last dependency and every task succeeded) or cancelled, which
+    /// cascades. Costs `O(dependencies + dependents)` of the jobs involved.
+    fn settle(&mut self, first: JobId) {
+        let mut work = vec![first];
+        while let Some(id) = work.pop() {
+            let Some(job) = self.jobs.get_mut(&id) else {
+                continue;
+            };
+            // A job cancelled while waiting waits for nothing any more (its
+            // entries in `dependents` are skipped lazily).
+            job.waiting_on.clear();
+            job.needs_inputs = false;
+            if std::mem::take(&mut job.holds_deps) {
+                for d in job.spec.dependencies() {
+                    if let Some(n) = self.holders.get_mut(&d) {
+                        *n -= 1;
+                        if *n == 0 {
+                            self.holders.remove(&d);
+                        }
+                    }
+                }
+            }
+            let Some(waiters) = self.dependents.remove(&id) else {
+                continue;
+            };
+            let job = &self.jobs[&id];
+            let failure = (!job.all_succeeded()).then(|| unsuccessful_reason(job));
+            for w in waiters {
+                let Some(wj) = self.jobs.get_mut(&w) else {
+                    continue;
+                };
+                if wj.is_finished() || !wj.waiting_on.remove(&id) {
+                    continue;
+                }
+                match &failure {
+                    None if wj.waiting_on.is_empty() => self.release(w),
+                    None => {}
+                    Some(reason) => {
+                        self.cancel_for_dependency(w, reason.clone());
+                        work.push(w);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dependency events since the last call, in the order they happened.
+    pub fn take_events(&mut self) -> Vec<DepEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// What job `id` stages from its dependencies, if it is waiting for its
+    /// `inputs_from` manifest. `Err` if a dependency is gone (cannot happen
+    /// while dependencies are retained, but a caller must not assume it).
+    pub fn inputs_plan(&self, id: JobId) -> Option<Result<InputsPlan, String>> {
+        let job = self.jobs.get(&id)?;
+        if !job.needs_inputs {
+            return None;
+        }
+        let mut from = job.spec.inputs_from.clone();
+        from.sort_unstable();
+        from.dedup();
+        let mut deps = Vec::with_capacity(from.len());
+        for d in from {
+            let Some(dj) = self.jobs.get(&d) else {
+                return Some(Err(format!("dependency job {d} no longer exists")));
+            };
+            let outs = dj
+                .tasks
+                .iter()
+                .map(|t| (t.index, t.last.as_ref().and_then(|r| r.outputs)))
+                .collect();
+            deps.push((d, outs));
+        }
+        Some(Ok(InputsPlan {
+            job: id,
+            base: job.spec.inputs,
+            deps,
+        }))
+    }
+
+    /// Supplies the `inputs_from` manifest of a job that
+    /// [`DepEvent::NeedsInputs`] asked for: `Ok` makes it schedulable,
+    /// `Err` cancels it with that reason (a [`DepEvent::Cancelled`]).
+    /// Returns false (and changes nothing) if the job no longer waits for
+    /// it (cancelled or deleted meanwhile).
+    pub fn provide_inputs(&mut self, id: JobId, inputs: Result<Digest, String>) -> bool {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            return false;
+        };
+        if !job.needs_inputs || job.is_finished() {
+            return false;
+        }
+        match inputs {
+            Ok(d) => {
+                job.resolved_inputs = Some(d);
+                job.needs_inputs = false;
+                self.release(id);
+            }
+            Err(e) => {
+                self.cancel_for_dependency(
+                    id,
+                    format!("cannot stage the outputs of its dependencies: {e}"),
+                );
+                self.settle(id);
+            }
+        }
+        true
     }
 
     /// Cancels a job: pending tasks become `Cancelled` and leave the queue,
@@ -714,7 +1092,19 @@ impl Scheduler {
     /// result arrives or their worker is removed. A cancelled job never
     /// requeues anything. Calling it again re-reports the aborts that are
     /// still outstanding. `None` if the job does not exist.
+    ///
+    /// Jobs depending on it are cancelled too (see [`Self::take_events`]).
     pub fn cancel(&mut self, id: JobId) -> Option<Vec<(WorkerId, Abort)>> {
+        let (aborts, finished) = self.cancel_inner(id)?;
+        if finished {
+            self.settle(id);
+        }
+        Some(aborts)
+    }
+
+    /// [`Self::cancel`] without settling dependents; the bool is true if the
+    /// job finished just now.
+    fn cancel_inner(&mut self, id: JobId) -> Option<(Vec<(WorkerId, Abort)>, bool)> {
         let job = self.jobs.get_mut(&id)?;
         job.cancelled = true;
         while let Some(slot) = job.pending.pop_front() {
@@ -740,8 +1130,8 @@ impl Scheduler {
                 ));
             }
         }
-        job.mark_finished_if_done();
-        Some(aborts)
+        let finished = job.mark_finished_if_done();
+        Some((aborts, finished))
     }
 
     /// Records a result. It is applied only if the task is in flight on
@@ -794,7 +1184,10 @@ impl Scheduler {
             }
         }
         job.tasks[slot].last = Some(Box::new(r));
-        job.mark_finished_if_done();
+        if job.mark_finished_if_done() {
+            let id = job.id;
+            self.settle(id);
+        }
         Completion::Accepted
     }
 
@@ -831,6 +1224,7 @@ impl Scheduler {
                 continue;
             };
             let need = job.spec.cpus.max(1);
+            let inputs = job.inputs();
             while free > 0 {
                 let Some(&slot) = job.pending.front() else {
                     break;
@@ -879,7 +1273,7 @@ impl Scheduler {
                         timeout_secs: spec.timeout_secs,
                         cwd: spec.cwd.clone(),
                         env: spec.env.clone(),
-                        inputs: spec.inputs,
+                        inputs,
                         collect: spec.collect.clone(),
                         max_output_bytes: spec.max_output_bytes,
                         gpus,
@@ -896,8 +1290,9 @@ impl Scheduler {
     /// Drops finished jobs: every finished job whose finish is older than
     /// `max_age`, then the oldest remaining finished jobs beyond
     /// `max_finished_jobs`. Jobs still holding worker resources (a cancelled
-    /// task whose result has not arrived) are kept until released. Returns
-    /// the removed ids, oldest first.
+    /// task whose result has not arrived) are kept until released, and so
+    /// are jobs an unfinished job depends on (`after` / `inputs_from`),
+    /// until that job finishes. Returns the removed ids, oldest first.
     ///
     /// Ages use the wall-clock `finished_unix_ms`, so they survive a
     /// restart (see [`Self::set_finished_unix_ms`]).
@@ -907,7 +1302,9 @@ impl Scheduler {
         let mut done: Vec<(u64, JobId)> = self
             .jobs
             .values()
-            .filter(|j| j.is_finished() && !j.holds_resources())
+            .filter(|j| {
+                j.is_finished() && !j.holds_resources() && !self.holders.contains_key(&j.id)
+            })
             .map(|j| (j.finished_unix_ms.unwrap_or(now), j.id))
             .collect();
         done.sort_unstable();
@@ -921,6 +1318,7 @@ impl Scheduler {
         for id in &removed {
             self.jobs.remove(id);
             self.ready.remove(id);
+            self.dependents.remove(id);
         }
         removed
     }
@@ -933,6 +1331,13 @@ impl Scheduler {
     /// lease past anything restored. A job that is already finished gets
     /// "now" as its finish time; use [`Self::set_finished_unix_ms`] to
     /// restore the original.
+    ///
+    /// Dependencies are re-evaluated against the jobs already restored (so
+    /// restore in id order): an unfinished job waits for unfinished
+    /// dependencies, is released if all succeeded, and is cancelled if one
+    /// is missing or did not succeed (a [`DepEvent::Cancelled`] the caller
+    /// must persist: the dependency's finish may have been committed
+    /// without the cancel that should have followed it).
     pub fn restore_job(
         &mut self,
         id: JobId,
@@ -974,12 +1379,21 @@ impl Scheduler {
         }
         let mut job = Job::new(id, spec, all, created_unix_ms);
         job.cancelled = cancelled;
-        if !job.pending.is_empty() {
-            self.ready.insert(id);
+        if cancelled {
+            // Not persisted: re-derived from a dependency that is still
+            // retained and did not succeed (see docs/failure-semantics.md).
+            job.cancel_reason = job
+                .spec
+                .dependencies()
+                .iter()
+                .filter_map(|d| self.jobs.get(d))
+                .find(|dj| dj.is_finished() && !dj.all_succeeded())
+                .map(unsuccessful_reason);
         }
         self.jobs.insert(id, job);
         self.next_job = self.next_job.max(id.saturating_add(1));
         self.next_lease = self.next_lease.max(max_lease.saturating_add(1));
+        self.wire_dependencies(id);
         Ok(())
     }
 
@@ -1025,7 +1439,7 @@ impl Scheduler {
         }
         self.jobs
             .values()
-            .filter(|j| !j.is_finished())
+            .filter(|j| !j.is_finished() && !j.is_waiting())
             .filter(|j| !self.workers.values().any(|w| w.eligible(&j.spec)))
             .map(|j| j.id)
             .collect()
@@ -1033,12 +1447,41 @@ impl Scheduler {
 
     /// Why job `id` cannot make progress right now (see [`blocked_reasons`]).
     /// Empty for finished or unknown jobs, for jobs some connected worker
-    /// can run, and for jobs with nothing queued.
+    /// can run, and for jobs with nothing queued. A job waiting for its
+    /// dependencies reports only those (`waiting for job 12 (3/10 tasks
+    /// done)`), never worker eligibility.
     pub fn job_blocked_reasons(&self, id: JobId) -> Vec<String> {
         let Some(job) = self.jobs.get(&id) else {
             return Vec::new();
         };
-        if job.is_finished() || job.pending.is_empty() {
+        if job.is_finished() {
+            return Vec::new();
+        }
+        if !job.waiting_on.is_empty() {
+            return job
+                .waiting_on
+                .iter()
+                .map(|d| match self.jobs.get(d) {
+                    Some(dj) => format!(
+                        "waiting for job {d} ({}/{} tasks done)",
+                        dj.count(TaskStatus::Succeeded),
+                        dj.tasks.len()
+                    ),
+                    None => format!("waiting for job {d}"),
+                })
+                .collect();
+        }
+        if job.needs_inputs {
+            let mut from = job.spec.inputs_from.clone();
+            from.sort_unstable();
+            from.dedup();
+            let from: Vec<String> = from.iter().map(|d| d.to_string()).collect();
+            return vec![format!(
+                "preparing the outputs of job {} as inputs",
+                from.join(", ")
+            )];
+        }
+        if job.pending.is_empty() {
             return Vec::new();
         }
         let infos: Vec<&NodeInfo> = self.workers.values().map(|w| &w.info).collect();
@@ -1157,6 +1600,8 @@ mod tests {
             max_output_bytes: None,
             gpus: 0,
             vram_mb: 0,
+            after: vec![],
+            inputs_from: vec![],
         }
     }
 
@@ -1267,13 +1712,46 @@ mod tests {
                 assert_eq!(job.tasks[slot].status, TaskStatus::Pending);
             }
             assert_eq!(queued.len(), job.count(TaskStatus::Pending));
-            assert_eq!(s.ready.contains(&job.id), !job.pending.is_empty());
+            assert_eq!(
+                s.ready.contains(&job.id),
+                !job.pending.is_empty() && job.runnable()
+            );
             assert_eq!(job.finished_at.is_some(), job.is_finished());
             assert_eq!(job.finished_unix_ms.is_some(), job.is_finished());
             if job.cancelled {
                 assert!(job.pending.is_empty(), "cancelled job has queued work");
             }
+            // Dependencies.
+            if job.is_finished() {
+                assert!(job.waiting_on.is_empty() && !job.needs_inputs && !job.holds_deps);
+            }
+            if job.is_waiting() {
+                assert_eq!((held, job.count(TaskStatus::Running)), (0, 0));
+                assert!(job.holds_deps);
+            }
+            if !job.waiting_on.is_empty() {
+                assert!(!job.needs_inputs);
+            }
+            for d in &job.waiting_on {
+                let dj = s.jobs.get(d).expect("awaited dependency exists");
+                assert!(!dj.is_finished(), "waiting for a finished job");
+                assert!(s.dependents[d].contains(&job.id));
+            }
+            if !job.is_finished() && !job.spec.dependencies().is_empty() && !job.cancelled {
+                assert!(
+                    job.holds_deps,
+                    "unfinished dependent holds its dependencies"
+                );
+            }
         }
+        let mut holders: HashMap<JobId, usize> = HashMap::new();
+        for job in s.jobs.values().filter(|j| j.holds_deps) {
+            for d in job.spec.dependencies() {
+                assert!(s.jobs.contains_key(&d), "held dependency exists");
+                *holders.entry(d).or_default() += 1;
+            }
+        }
+        assert_eq!(holders, s.holders, "dependency hold counts");
         for id in &s.ready {
             assert!(s.jobs.contains_key(id));
         }
@@ -2202,6 +2680,377 @@ mod tests {
         assert!(s.job(20).is_none() && s.job(21).is_none());
     }
 
+    fn after(n: i64, deps: &[JobId]) -> JobSpec {
+        let mut j = job(n);
+        j.after = deps.to_vec();
+        j
+    }
+
+    /// Runs every task of job `id` to completion with `success`, retrying
+    /// failures until the job finishes. Other jobs' assignments are
+    /// completed successfully along the way.
+    fn drive(s: &mut Scheduler, id: JobId, success: bool) {
+        for _ in 0..100 {
+            if s.job(id).unwrap().is_finished() {
+                return;
+            }
+            let a = s.schedule();
+            assert!(!a.is_empty(), "job {id} cannot progress");
+            for x in &a {
+                accept(s, x, x.task.job != id || success);
+            }
+            check_invariants(s);
+        }
+        panic!("job {id} did not finish");
+    }
+
+    #[test]
+    fn dependent_waits_until_every_dependency_succeeds() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 8, 0, &[]));
+        let (a, _) = s.submit(job(2)).unwrap();
+        let (b, _) = s.submit(job(1)).unwrap();
+        let (c, _) = s.submit(after(3, &[a, b, a])).unwrap();
+        assert_eq!(s.job(c).unwrap().view().depends_on, vec![a, b]);
+        let first = s.schedule();
+        assert_eq!(first.len(), 3, "only the dependencies run");
+        assert!(first.iter().all(|x| x.task.job != c));
+        assert!(s.job(c).unwrap().is_waiting());
+        assert_eq!(
+            s.job_blocked_reasons(c),
+            vec![
+                format!("waiting for job {a} (0/2 tasks done)"),
+                format!("waiting for job {b} (0/1 tasks done)"),
+            ]
+        );
+        check_invariants(&s);
+        accept(&mut s, &first[0], true);
+        accept(&mut s, &first[2], true);
+        assert_eq!(
+            s.job_blocked_reasons(c),
+            vec![format!("waiting for job {a} (1/2 tasks done)")]
+        );
+        assert!(s.schedule().is_empty());
+        assert!(s.take_events().is_empty());
+        accept(&mut s, &first[1], true);
+        assert_eq!(s.take_events(), vec![DepEvent::Released(c)]);
+        assert!(s.job_blocked_reasons(c).is_empty());
+        let next = s.schedule();
+        assert_eq!(next.len(), 3);
+        assert!(next.iter().all(|x| x.task.job == c));
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn waiting_job_is_not_reported_unschedulable() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 2, 0, &[]));
+        let (a, _) = s.submit(job(1)).unwrap();
+        let mut gpu = after(1, &[a]);
+        gpu.require_tags = vec!["gpu".into()];
+        let (b, _) = s.submit(gpu).unwrap();
+        assert!(s.unschedulable_jobs().is_empty());
+        assert_eq!(
+            s.job_blocked_reasons(b),
+            vec![format!("waiting for job {a} (0/1 tasks done)")]
+        );
+        drive(&mut s, a, true);
+        // Released: now its own requirements are what blocks it.
+        assert_eq!(s.unschedulable_jobs(), vec![b]);
+        assert_eq!(
+            s.job_blocked_reasons(b),
+            vec!["requires tag gpu: no connected worker has it"]
+        );
+    }
+
+    #[test]
+    fn dependency_failure_cancels_dependents_transitively() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 4, 0, &[]));
+        let (a, _) = s.submit(job(2)).unwrap();
+        let (ok, _) = s.submit(job(1)).unwrap();
+        let (b, _) = s.submit(after(3, &[a, ok])).unwrap();
+        let (c, _) = s.submit(after(2, &[b])).unwrap();
+        let (d, _) = s.submit(after(1, &[ok])).unwrap();
+        drive(&mut s, a, false);
+        let events = s.take_events();
+        let reason_b = format!("dependency job {a} failed (2 of 2 tasks failed)");
+        assert!(events.contains(&DepEvent::Cancelled {
+            job: b,
+            reason: reason_b.clone()
+        }));
+        assert!(events.contains(&DepEvent::Cancelled {
+            job: c,
+            reason: format!(
+                "dependency job {b} was cancelled because one of its own dependencies did not succeed"
+            )
+        }));
+        assert!(events.contains(&DepEvent::Released(d)), "{events:?}");
+        let vb = s.job(b).unwrap().view();
+        assert!(vb.finished && s.job(b).unwrap().cancelled);
+        assert_eq!((vb.cancelled, vb.cancel_reason), (3, Some(reason_b)));
+        assert!(s.job(c).unwrap().is_finished());
+        assert!(s.job(d).unwrap().view().cancel_reason.is_none());
+        check_invariants(&s);
+        // Nothing holds the failed job or the cancelled ones any more.
+        let gone = s.gc(0, Duration::from_secs(3600));
+        for j in [a, b, c] {
+            assert!(gone.contains(&j), "{gone:?}");
+        }
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn cancelling_a_dependency_cancels_dependents() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 1, 0, &[]));
+        let (a, _) = s.submit(job(2)).unwrap();
+        let (b, _) = s.submit(after(1, &[a])).unwrap();
+        let running = s.schedule();
+        assert_eq!(running.len(), 1);
+        let aborts = s.cancel(a).unwrap();
+        assert_eq!(
+            aborts.len(),
+            1,
+            "the running task of the dependency is aborted"
+        );
+        assert_eq!(
+            s.take_events(),
+            vec![DepEvent::Cancelled {
+                job: b,
+                reason: format!("dependency job {a} was cancelled")
+            }]
+        );
+        assert!(s.job(b).unwrap().is_finished());
+        // Cancelling a waiting job directly: no reason, nothing to abort.
+        let (c, _) = s.submit(job(1)).unwrap();
+        let (e, _) = s.submit(after(1, &[c])).unwrap();
+        assert!(s.cancel(e).unwrap().is_empty());
+        assert!(s.job(e).unwrap().view().cancel_reason.is_none());
+        assert!(s.take_events().is_empty());
+        check_invariants(&s);
+        // Its dependency is no longer held by it.
+        s.remove_worker(1);
+        s.add_worker(2, node("b", 1, 0, &[]));
+        drive(&mut s, c, true);
+        assert!(s.gc(0, Duration::ZERO).contains(&c));
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn dependency_validation_at_submit() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 4, 0, &[]));
+        let (a, _) = s.submit(job(1)).unwrap();
+        // Unknown, future (self) and deleted ids are rejected; no id is
+        // consumed by a rejected submission.
+        let next = s.next_job_id();
+        assert!(s
+            .submit(after(1, &[99]))
+            .unwrap_err()
+            .contains("does not exist yet"));
+        assert!(s
+            .reserve_job(&after(1, &[next]))
+            .unwrap_err()
+            .contains("does not exist yet"));
+        assert_eq!(s.next_job_id(), next);
+        assert!(s.submit(after(1, &[0])).unwrap_err().contains("no job 0"));
+        let many: Vec<JobId> = (0..=MAX_DEPENDENCIES as u64).collect();
+        assert!(s.submit(after(1, &many)).unwrap_err().contains("too many"));
+        // inputs_from needs a collecting dependency.
+        let mut from = job(1);
+        from.inputs_from = vec![a];
+        assert!(s.submit(from).unwrap_err().contains("collects no outputs"));
+        // An already successful dependency is satisfied at once.
+        drive(&mut s, a, true);
+        let (b, _) = s.submit(after(2, &[a])).unwrap();
+        assert_eq!(s.take_events(), vec![DepEvent::Released(b)]);
+        assert_eq!(s.schedule().len(), 2);
+        // An already failed one is refused.
+        let (f, _) = s.submit(job(1)).unwrap();
+        drive(&mut s, f, false);
+        let err = s.submit(after(1, &[f])).unwrap_err();
+        assert!(err.contains("already finished without succeeding"), "{err}");
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn gc_keeps_dependencies_of_unfinished_jobs() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 1, 0, &[]));
+        let (a, _) = s.submit(job(1)).unwrap();
+        drive(&mut s, a, true);
+        let (b, _) = s.submit(after(2, &[a])).unwrap();
+        let hour = Duration::from_secs(3600);
+        assert!(s.gc(0, Duration::ZERO).is_empty(), "a is needed by b");
+        assert!(s.set_finished_unix_ms(a, 0));
+        assert!(s.gc(0, hour).is_empty(), "even past its age limit");
+        drive(&mut s, b, true);
+        assert_eq!(s.gc(0, hour), vec![a, b]);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn inputs_from_waits_for_its_manifest() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, artifact_node("a", 4));
+        let mut render = job(2);
+        render.collect = vec!["out/*".into()];
+        let (r, _) = s.submit(render).unwrap();
+        let mut combine = job(1);
+        combine.inputs_from = vec![r];
+        combine.inputs = Some(Digest::of_bytes(b"own inputs"));
+        let (c, _) = s.submit(combine.clone()).unwrap();
+        assert!(s.inputs_plan(c).is_none(), "not released yet");
+        let a = s.schedule();
+        assert_eq!(a.len(), 2);
+        for (i, x) in a.iter().enumerate() {
+            let mut res = result(x, true);
+            res.outputs = Some(Digest::of_bytes(&[i as u8]));
+            assert!(s.complete(x.worker, res).is_accepted());
+        }
+        assert_eq!(s.take_events(), vec![DepEvent::NeedsInputs(c)]);
+        assert!(s.schedule().is_empty(), "nothing runs before the manifest");
+        assert_eq!(
+            s.job_blocked_reasons(c),
+            vec![format!("preparing the outputs of job {r} as inputs")]
+        );
+        assert!(s.unschedulable_jobs().is_empty());
+        let plan = s.inputs_plan(c).unwrap().unwrap();
+        assert_eq!(plan.base, combine.inputs);
+        assert_eq!(
+            plan.deps,
+            vec![(
+                r,
+                vec![
+                    (1, Some(Digest::of_bytes(&[0]))),
+                    (2, Some(Digest::of_bytes(&[1])))
+                ]
+            )]
+        );
+        check_invariants(&s);
+        let md = Digest::of_bytes(b"combined");
+        assert!(s.provide_inputs(c, Ok(md)));
+        assert!(!s.provide_inputs(c, Ok(md)), "only once");
+        assert_eq!(s.take_events(), vec![DepEvent::Released(c)]);
+        assert_eq!(s.job(c).unwrap().inputs(), Some(md));
+        let a = s.schedule();
+        assert_eq!(a.len(), 1);
+        assert_eq!(
+            a[0].task.inputs,
+            Some(md),
+            "tasks stage the combined manifest"
+        );
+        check_invariants(&s);
+
+        // A manifest that cannot be built cancels the job and its
+        // dependents.
+        let (c2, _) = s.submit(combine).unwrap();
+        let (d, _) = s.submit(after(1, &[c2])).unwrap();
+        assert_eq!(s.take_events(), vec![DepEvent::NeedsInputs(c2)]);
+        assert!(s.provide_inputs(c2, Err("too many files".into())));
+        let ev = s.take_events();
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_eq!(
+            s.job(c2).unwrap().cancel_reason.as_deref(),
+            Some("cannot stage the outputs of its dependencies: too many files")
+        );
+        assert!(s.job(d).unwrap().is_finished());
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn inputs_from_jobs_only_go_to_artifact_workers() {
+        let mut spec = job(1);
+        spec.inputs_from = vec![1];
+        assert!(spec.uses_artifacts());
+        assert!(!node_eligible(&node("old", 4, 0, &[]), &spec));
+        assert!(node_eligible(&artifact_node("new", 4), &spec));
+    }
+
+    #[test]
+    fn restore_reevaluates_dependencies() {
+        let created = now_unix_ms();
+        let failed = |slot| RestoredTask {
+            slot,
+            status: TaskStatus::Failed,
+            attempts: 2,
+            losses: 0,
+            last: None,
+        };
+        let ok = |slot| RestoredTask {
+            slot,
+            status: TaskStatus::Succeeded,
+            attempts: 0,
+            losses: 0,
+            last: None,
+        };
+        let mut s = Scheduler::new();
+        // Job 1 failed and its finish was committed, but the crash came
+        // before the cancel of job 3 (which depends on it) was.
+        s.restore_job(1, job(1), created, false, vec![failed(0)])
+            .unwrap();
+        // Job 2 succeeded.
+        s.restore_job(2, job(2), created, false, vec![ok(0), ok(1)])
+            .unwrap();
+        s.restore_job(3, after(1, &[1, 2]), created, false, vec![])
+            .unwrap();
+        // Job 4 waits for 2 only: released. Job 5 waits for 4: waiting.
+        s.restore_job(4, after(2, &[2]), created, false, vec![ok(0)])
+            .unwrap();
+        s.restore_job(5, after(1, &[4]), created, false, vec![])
+            .unwrap();
+        // Job 7 depends on job 6, which no longer exists.
+        s.restore_job(7, after(1, &[6]), created, false, vec![])
+            .unwrap();
+        // A corrupt edge to a younger job is refused, too.
+        s.restore_job(8, after(1, &[9]), created, false, vec![])
+            .unwrap();
+        // A cancelled dependent shows why (re-derived).
+        s.restore_job(10, after(1, &[1]), created, true, vec![])
+            .unwrap();
+        let ev = s.take_events();
+        assert_eq!(
+            ev,
+            vec![
+                DepEvent::Cancelled {
+                    job: 3,
+                    reason: "dependency job 1 failed (1 of 1 tasks failed)".into()
+                },
+                DepEvent::Released(4),
+                DepEvent::Cancelled {
+                    job: 7,
+                    reason: "dependency job 6 no longer exists".into()
+                },
+                DepEvent::Cancelled {
+                    job: 8,
+                    reason: "dependency job 9 is not older than this job".into()
+                },
+            ]
+        );
+        assert!(s.job(3).unwrap().cancelled && s.job(3).unwrap().is_finished());
+        assert!(s.job(5).unwrap().is_waiting());
+        assert_eq!(
+            s.job(10).unwrap().cancel_reason.as_deref(),
+            Some("dependency job 1 failed (1 of 1 tasks failed)")
+        );
+        check_invariants(&s);
+        s.add_worker(1, node("a", 8, 0, &[]));
+        let a = s.schedule();
+        assert_eq!(
+            a.iter()
+                .map(|x| (x.task.job, x.task.slot))
+                .collect::<Vec<_>>(),
+            vec![(4, 1)]
+        );
+        accept(&mut s, &a[0], true);
+        assert_eq!(s.take_events(), vec![DepEvent::Released(5)]);
+        // Job 2 is held by nothing any more, job 4 by job 5.
+        let gone = s.gc(0, Duration::ZERO);
+        assert!(gone.contains(&2) && !gone.contains(&4), "{gone:?}");
+        check_invariants(&s);
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;
@@ -2232,6 +3081,8 @@ mod tests {
                 attempts: u32,
                 gpus: u32,
                 vram: u64,
+                /// Depend on these earlier jobs (picked modulo the count).
+                deps: Vec<usize>,
             },
             Schedule,
             Complete {
@@ -2260,8 +3111,20 @@ mod tests {
                     |(slots, mem, gpu, devices)| Op::AddWorker { slots, mem, gpu, devices }
                 ),
                 1 => any::<usize>().prop_map(Op::RemoveWorker),
-                2 => (1i64..=6, 1u32..=3, task_mem, any::<bool>(), 1u32..=3, gpus, want_vram)
-                    .prop_map(|(n, cpus, mem, gpu, attempts, gpus, vram)| Op::Submit {
+                2 => (
+                    1i64..=6,
+                    1u32..=3,
+                    task_mem,
+                    any::<bool>(),
+                    1u32..=3,
+                    gpus,
+                    want_vram,
+                    prop_oneof![
+                        2 => Just(vec![]),
+                        1 => proptest::collection::vec(any::<usize>(), 1..=3),
+                    ],
+                )
+                    .prop_map(|(n, cpus, mem, gpu, attempts, gpus, vram, deps)| Op::Submit {
                         n,
                         cpus,
                         mem,
@@ -2269,6 +3132,7 @@ mod tests {
                         attempts,
                         gpus,
                         vram: if gpus == 0 { 0 } else { vram },
+                        deps,
                     }),
                 4 => Just(Op::Schedule),
                 6 => (any::<usize>(), any::<bool>(), mode)
@@ -2329,6 +3193,7 @@ mod tests {
                         attempts,
                         gpus,
                         vram,
+                        deps,
                     } => {
                         let mut j = job(n);
                         j.cpus = cpus;
@@ -2339,7 +3204,17 @@ mod tests {
                         if gpu {
                             j.require_tags = vec!["gpu".into()];
                         }
-                        self.jobs.push(self.s.submit(j).unwrap().0);
+                        if !self.jobs.is_empty() {
+                            j.after = deps
+                                .iter()
+                                .map(|i| self.jobs[i % self.jobs.len()])
+                                .collect();
+                        }
+                        // A dependency that already failed is refused.
+                        match self.s.submit(j) {
+                            Ok((id, _)) => self.jobs.push(id),
+                            Err(e) => assert!(e.contains("without succeeding"), "{e}"),
+                        }
                     }
                     Op::Schedule => {
                         self.schedule();

@@ -103,6 +103,9 @@ impl Client {
         if job.gpus > 0 || job.vram_mb > 0 {
             self.require_gpus()?;
         }
+        if !job.after.is_empty() || !job.inputs_from.is_empty() {
+            self.require_dependencies()?;
+        }
         match self.request(Msg::Submit { job, request_id }).await? {
             Msg::Submitted { id, tasks } => Ok((id, tasks)),
             other => bail!("unexpected reply: {other:?}"),
@@ -188,6 +191,20 @@ impl Client {
             bail!(
                 "this coordinator does not support GPU reservations (--gpus, --vram); \
                  it must run ComputeMesh 1.2 or newer"
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless the coordinator announced the `dependencies` feature:
+    /// an older coordinator would drop `after` / `inputs_from` and run the
+    /// job at once, before its dependencies finished.
+    pub fn require_dependencies(&self) -> Result<()> {
+        if !self.supports(features::DEPENDENCIES) {
+            bail!(
+                "this coordinator does not support job dependencies (--after, --inputs-from); \
+                 it would run the job immediately. Upgrade the coordinator to a ComputeMesh \
+                 release with dependency support"
             );
         }
         Ok(())

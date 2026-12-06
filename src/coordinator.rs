@@ -25,7 +25,7 @@ use crate::protocol::{
     JobSpec, JobView, Lease, Msg, NodeInfo, TaskStatus, WorkerId, WorkerView, MAX_COLLECT_PATTERNS,
     MAX_HELLO_FRAME, MAX_REQUEST_ID, PROTOCOL_VERSION,
 };
-use crate::scheduler::{Completion, Scheduler};
+use crate::scheduler::{Completion, DepEvent, InputsPlan, Scheduler};
 use crate::storage::{Op, OpenOptions, Storage};
 use crate::tokens::{self, Credential, Registry, TokenRef, WorkerRef};
 use crate::transport::{self, ServerIdentity, ServerStream, TlsAcceptor};
@@ -368,11 +368,13 @@ impl Leases for CoordLeases {
     fn running(&self, worker: WorkerId, lease: Lease) -> Option<LeaseInfo> {
         let st = self.0.lock();
         let (job, slot) = st.sched.running_lease(worker, lease)?;
-        let spec = &st.sched.job(job)?.spec;
+        let j = st.sched.job(job)?;
+        let spec = &j.spec;
         Some(LeaseInfo {
             job,
             slot,
-            inputs: spec.inputs,
+            // With `inputs_from`, the combined manifest the task stages.
+            inputs: j.inputs(),
             collects: !spec.collect.is_empty(),
             max_output_bytes: spec.max_output_bytes,
         })
@@ -381,7 +383,7 @@ impl Leases for CoordLeases {
 
 /// Checks the 1.1 artifact fields of a new job.
 fn validate_artifact_spec(spec: &JobSpec) -> Result<(), String> {
-    if spec.inputs.is_some() && spec.cwd.is_some() {
+    if (spec.inputs.is_some() || !spec.inputs_from.is_empty()) && spec.cwd.is_some() {
         return Err("a job with inputs runs in its own workspace; it cannot also set cwd".into());
     }
     if spec.collect.len() > MAX_COLLECT_PATTERNS {
@@ -396,6 +398,86 @@ fn validate_artifact_spec(spec: &JobSpec) -> Result<(), String> {
         return Err("max_output_bytes must be at least 1".into());
     }
     Ok(())
+}
+
+/// Acts on the scheduler's dependency events. Call with the state lock
+/// held after any scheduler call that can finish or create a job. Cancels
+/// the scheduler decided on its own are appended to `ops` (with the finish
+/// marks they cause in `done`) for the caller's storage batch, after the
+/// transition that caused them; `inputs_from` manifests it asked for are
+/// built in the background ([`prepare_inputs`]).
+fn handle_dep_events(
+    shared: &Arc<Shared>,
+    st: &mut State,
+    ops: &mut Vec<Op>,
+    done: &mut Vec<JobId>,
+) {
+    loop {
+        let events = st.sched.take_events();
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            match ev {
+                DepEvent::Released(job) => info!(job, "dependencies succeeded, job released"),
+                DepEvent::Cancelled { job, reason } => {
+                    info!(job, %reason, "job cancelled");
+                    ops.push(Op::MarkCancelled { id: job });
+                    let State {
+                        sched, finished, ..
+                    } = &mut *st;
+                    if let Some(j) = sched.job(job) {
+                        if finished.check(j, ops) {
+                            done.push(job);
+                        }
+                    }
+                }
+                DepEvent::NeedsInputs(job) => match st.sched.inputs_plan(job) {
+                    Some(Ok(plan)) => {
+                        tokio::spawn(prepare_inputs(shared.clone(), plan));
+                    }
+                    // Cancels it; the resulting event is handled next round.
+                    Some(Err(e)) => {
+                        st.sched.provide_inputs(job, Err(e));
+                    }
+                    None => {}
+                },
+            }
+        }
+    }
+}
+
+/// Builds the combined input manifest of a job with `inputs_from` (off the
+/// state lock: it reads and writes the artifact store) and hands it to the
+/// scheduler, which then runs the job, or cancels it with the reason.
+async fn prepare_inputs(shared: Arc<Shared>, plan: InputsPlan) {
+    let job = plan.job;
+    let hub = shared.hub.clone();
+    let r =
+        tokio::task::spawn_blocking(move || crate::dependencies::build_inputs(&hub.store, &plan))
+            .await
+            .unwrap_or_else(|e| Err(format!("internal error: {e}")));
+    if let Err(e) = &r {
+        warn!(job, "cannot stage the outputs of its dependencies: {e}");
+    }
+    let gone = {
+        let mut st = shared.lock();
+        let gone = st.sched.job(job).is_none();
+        st.sched.provide_inputs(job, r);
+        let mut ops = Vec::new();
+        let mut done = Vec::new();
+        handle_dep_events(&shared, &mut st, &mut ops, &mut done);
+        if !ops.is_empty() {
+            persist_ops(&shared, ops, done);
+        }
+        dispatch(&mut st);
+        gone
+    };
+    if gone {
+        // Deleted while the manifest was built: drop what was pinned for it.
+        let hub = shared.hub.clone();
+        let _ = tokio::task::spawn_blocking(move || hub.store.unpin(&hub::job_owner(job))).await;
+    }
 }
 
 pub struct Coordinator {
@@ -550,6 +632,11 @@ impl Coordinator {
             // durable.
             let mut ops = Vec::new();
             let mut done = Vec::new();
+            // Restoring re-evaluated every dependency: persist the cancels
+            // whose cause was committed before the crash but not the cancel
+            // itself, and rebuild the `inputs_from` manifests of released
+            // jobs (deterministic, so the same digests as before).
+            handle_dep_events(&self.shared, &mut st, &mut ops, &mut done);
             {
                 let State {
                     sched, finished, ..
@@ -1151,6 +1238,7 @@ async fn serve_worker(
                             done.push(job);
                         }
                     }
+                    handle_dep_events(&shared, &mut st, &mut ops, &mut done);
                     persist_and_publish(&shared, ops, done, pubs);
                 }
                 dispatch(&mut st);
@@ -1204,6 +1292,7 @@ async fn serve_worker(
             }
         }
     }
+    handle_dep_events(&shared, &mut st, &mut ops, &mut done);
     persist_ops(&shared, ops, done);
     info!(worker = id, requeued, "worker left");
     dispatch(&mut st);
@@ -1219,7 +1308,7 @@ async fn serve_worker(
 /// job, and a repeat that arrives while the first attempt is still being
 /// committed waits for its outcome (so two concurrent submits with one key
 /// create one job).
-async fn submit(shared: &Shared, spec: JobSpec, request_id: Option<String>) -> Msg {
+async fn submit(shared: &Arc<Shared>, spec: JobSpec, request_id: Option<String>) -> Msg {
     let mut claim = None;
     if let Some(rid) = request_id {
         if rid.is_empty() || rid.len() > MAX_REQUEST_ID {
@@ -1336,6 +1425,14 @@ async fn submit(shared: &Shared, spec: JobSpec, request_id: Option<String>) -> M
             .insert(c.rid.clone(), Submission::Done { id, tasks });
     }
     info!(job = id, %name, tasks, "job submitted");
+    // A dependency may have finished (or been deleted) while the submission
+    // was being committed: the job is then released or cancelled at once.
+    let mut ops = Vec::new();
+    let mut done = Vec::new();
+    handle_dep_events(shared, &mut st, &mut ops, &mut done);
+    if !ops.is_empty() {
+        persist_ops(shared, ops, done);
+    }
     dispatch(&mut st);
     drop(st);
     drop(claim);
@@ -1509,7 +1606,7 @@ async fn token_request(shared: &Shared, req: Msg) -> Msg {
 
 /// Answers one admin request. A returned ack must be awaited (with
 /// [`settle_durable`] for the jobs listed beside it) before replying.
-fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) {
+fn handle_client(shared: &Arc<Shared>, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) {
     let mut st = shared.lock();
     match req {
         Msg::Submit { .. } => unreachable!("handled by submit()"),
@@ -1641,6 +1738,9 @@ fn handle_client(shared: &Shared, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) 
                         done.push(id);
                     }
                 }
+                // Jobs depending on it are cancelled with it, in the same
+                // acknowledged batch.
+                handle_dep_events(shared, &mut st, &mut ops, &mut done);
                 let ack = shared.persister.send_acked(ops);
                 (Msg::Ok, Some((ack, done)))
             }

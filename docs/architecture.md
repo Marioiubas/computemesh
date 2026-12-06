@@ -41,6 +41,7 @@ inputs and outputs between clients and workers (see
 | `src/artifacts/` | Content-addressed blob store, manifests, staging and collection (ADR 0001, [ARTIFACT_STORE.md](ARTIFACT_STORE.md)). One per node. |
 | `src/hub.rs` | 1.1: the coordinator's artifact hub: data-connection server, authorization rules, output checks, lease-fenced publication, pin reconciliation at start. |
 | `src/transfer.rs` | 1.1: client side of data connections: input upload (`submit --input`), output download (`fetch`), worker fetch into and upload from its local cache. |
+| `src/dependencies.rs` | Job dependencies (`--inputs-from`): builds a dependent job's combined input manifest from its dependencies' published outputs (`deps/<job>/<index>/…`). The waiting / release / cascade logic itself is in the scheduler, which reports `DepEvent`s the coordinator persists. |
 
 ## Data flow of one task
 
@@ -148,7 +149,7 @@ made by the call, `T` = tasks in a job.
 | Operation | Cost | Notes |
 |---|---|---|
 | `schedule` | `O(J + (A + J) · W)` | Returns at once when no worker has a free slot. Never walks queued tasks it cannot place, so queue length does not matter. |
-| `complete` | `O(1)` expected | Hash lookups, one queue push on retry. |
+| `complete` | `O(1)` expected | Hash lookups, one queue push on retry. When it finishes a job: plus `O(dependencies + dependents)` of that job, once (dependents are indexed by dependency id; nothing scans all jobs). |
 | `submit` | `O(T)` | Allocates one 56-byte `Task` and one queue entry per task. |
 | `cancel` | `O(T)` | Drains the queue; scans tasks only if some are still running. |
 | `remove_worker` | `O(H log H)` | `H` = tasks the worker held. |

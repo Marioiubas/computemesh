@@ -89,6 +89,7 @@ like 1.0.0":
 | `artifacts` (1.1) | Artifact store: `HelloData` data connections, `ArtifactStatus`/`ArtifactGc`, `JobSpec.inputs`/`collect`/`max_output_bytes`, `TaskResult.outputs`, `JobQuery.offset`, `Welcome.session` for workers | Refuse `--input`, `--collect`, `fetch`, `artifacts`: a 1.0 coordinator would drop the fields (and close the connection on the new message types) |
 | `gpus` (1.2) | GPU reservations: `JobSpec.gpus`/`vram_mb` are honoured, `TaskSpec.gpus` names the reserved devices, `WorkerView.busy_gpus` | Refuse `--gpus`/`--vram`: an older coordinator would ignore the fields and run the task on any machine without reserving a device |
 | `worker_tokens` (1.2) | Per-worker tokens: `cmw_…` tokens accepted in `HelloWorker`/`HelloData`, `TokenCreate`/`TokenList`/`TokenRevoke`, `WorkerView.token` | Refuse `cmesh token …` with a clear error before sending anything (an older coordinator would close the connection on the new message types); `status` shows no TOKEN column |
+| `dependencies` (1.2) | `JobSpec.after` / `JobSpec.inputs_from` are honoured; `JobView.depends_on` / `cancel_reason` are filled in | Refuse `--after` and `--inputs-from`: an older coordinator would drop the fields and **run the job at once**, before its dependencies finished |
 
 Workers announce their own capabilities in `NodeInfo.features` (1.1+,
 default `[]`): `artifacts` makes them eligible for jobs with inputs or
@@ -187,16 +188,41 @@ truncates names to 128 bytes.
 | `max_output_bytes` | u64? | null | 1.1: output limit per task (default 16 GiB) |
 | `gpus` | u32 | 0 | 1.2: whole GPUs reserved per task (at most 64) |
 | `vram_mb` | u64 | 0 | 1.2: eligibility: every assigned GPU has at least this much VRAM (requires `gpus ≥ 1`; devices with unknown VRAM never qualify) |
+| `after` | [u64] | [] | `dependencies`: jobs that must finish with every task succeeded before any task of this job is scheduled |
+| `inputs_from` | [u64] | [] | `dependencies`: like `after`, and every task's workspace gets each of these jobs' collected outputs at `deps/<job id>/<task index>/<path>`. Incompatible with `cwd` |
 
 The three 1.1 fields are omitted from the JSON when unset, so a job without
-artifacts serialises exactly as in 1.0. A job with `inputs` or `collect` is
-only placed on workers whose `NodeInfo.features` contains `artifacts`
+artifacts serialises exactly as in 1.0. A job with `inputs`, `collect` or
+`inputs_from` is only placed on workers whose `NodeInfo.features` contains `artifacts`
 (otherwise `blocked_reasons` says `needs artifact support: no connected
 worker runs ComputeMesh 1.1+ with artifacts enabled`). The two 1.2 fields
 are likewise omitted when 0; a job with `gpus > 0` is only placed on a
 worker with the `gpus` feature that has that many free devices with enough
 VRAM (otherwise e.g. `needs 2 gpus with 16000 MiB VRAM: no connected
 worker has them`).
+
+**Dependencies** (`after`, `inputs_from`, omitted when empty). At submit,
+at most 64 distinct dependencies; each must be an existing job (so it was
+submitted earlier and has a lower id: a job cannot depend on itself and
+cycles cannot be formed), must not have finished without succeeding, and an
+`inputs_from` job must `collect` something. Anything else is an `error`
+reply and nothing is created. The job is committed and acknowledged at
+once, but stays pending (`blocked_reasons`: `waiting for job 12 (3/10
+tasks done)`, never an eligibility reason or `no_eligible_worker`) until
+every dependency finished with all tasks succeeded. If one fails, is
+cancelled, or is gone, the coordinator cancels the job (`cancel_reason`
+says why) and, transitively, the jobs that depend on it. A dependency is
+never deleted by retention while an unfinished job depends on it. For
+`inputs_from`, once the dependencies succeeded the coordinator writes one
+input manifest combining the job's own `inputs` with every output manifest
+of every task of each `inputs_from` job (`blocked_reasons`: `preparing the
+outputs of job 12 as inputs` meanwhile), pins it and its blobs `job:<id>`,
+and sends it as `TaskSpec.inputs`. Only that manifest is new: the files are
+the blobs the dependencies already published. The combined manifest obeys
+the manifest limits (at most 1,000,000 entries, 256 MiB, paths of at most
+1024 bytes after the `deps/<job>/<index>/` prefix, no path also used by the
+job's own inputs); if it cannot be built, the job is cancelled with that
+reason.
 
 `TaskSpec` (in `assign`): `job`, `slot` (0-based position in the job),
 `index` (the `{i}` value), `attempt` (1-based: failed attempts + losses +
@@ -252,6 +278,16 @@ successful authentication; written to disk in batches, see
   MiB of memory: largest worker offers 8000`, or `no single connected
   worker has all of: …` when each requirement is met by some worker but not
   all by one. Empty otherwise. The text is for humans and may change.
+
+With the `dependencies` feature (both omitted when empty):
+
+* `depends_on: [u64]`: the job's dependencies (`after` and `inputs_from`,
+  sorted, without duplicates).
+* `cancel_reason: string?`: set when the coordinator cancelled the job on
+  its own, e.g. `dependency job 12 failed (2 of 10 tasks failed)`,
+  `dependency job 12 was cancelled`, `dependency job 12 no longer exists`,
+  `cannot stage the outputs of its dependencies: …`. Null for a job a user
+  cancelled.
 
 `TaskView`: `slot`, `index`, `status`, `attempts` (failed attempts so far),
 `worker` (name), `last` (`TaskResult` or null; tails are empty unless
@@ -311,6 +347,13 @@ are only sent after `artifacts` was announced. Per-worker tokens (after
 messages, sent only after `worker_tokens` was announced. A per-worker token
 presented to an older coordinator is simply an `invalid token`.
 
+are only sent after `artifacts` was announced. Job dependencies (1.2)
+stay on version 2: `JobSpec.after`/`inputs_from` and
+`JobView.depends_on`/`cancel_reason` are optional fields, gated by the
+`dependencies` feature. Because a coordinator without it would *silently*
+run a dependent job at once, the CLI and `Client::submit` refuse to send
+dependencies to it rather than degrade.
+
 **Compatibility of 1.1 with 1.0.x**, for jobs without artifacts:
 
 * *1.0.x worker or CLI → 1.1 coordinator:* unchanged. The coordinator
@@ -348,9 +391,13 @@ migration: job specs and task results are stored as JSON and gain only
 optional fields, and artifact pins live in the store's own
 `<state_dir>/artifacts/index.db`. (A 1.0.1 coordinator can open a 1.1
 database, but would ignore artifact fields of jobs submitted under 1.1;
-don't downgrade with artifact jobs in flight.) 1.2 needs no migration
-either: the GPU fields live in the job spec JSON, and device reservations,
-like slot reservations, are never persisted (a restored running task is
-requeued and gets devices anew). A 1.0.0 database
+don't downgrade with artifact jobs in flight.) 1.2 adds one migration,
+schema 3 (the `worker_tokens` table for per-worker tokens; an older
+coordinator refuses a schema-3 database, so downgrading means restoring
+a backup). GPU fields and dependency edges need none: they live in the
+job spec JSON. Device reservations, like slot reservations, are never
+persisted (a restored running task is requeued and gets devices anew),
+and everything derived from dependencies (waiting, release, the
+`inputs_from` manifest, cancel reasons) is recomputed on restore. A 1.0.0 database
 is migrated in place on first start; after that, 1.0.0 refuses to open it,
 so downgrading means restoring a backup of the state directory.

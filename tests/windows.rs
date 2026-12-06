@@ -83,6 +83,8 @@ fn job(command: &str, n: i64) -> JobSpec {
         max_output_bytes: None,
         gpus: 0,
         vram_mb: 0,
+        after: vec![],
+        inputs_from: vec![],
     }
 }
 
