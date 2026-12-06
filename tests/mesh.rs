@@ -1338,3 +1338,125 @@ async fn token_last_used_survives_a_clean_shutdown() {
     );
     drop(first);
 }
+
+/// The graceful path `cmesh coordinator` takes on Ctrl-C/SIGTERM: stop
+/// serving, then wait for every pending write (here the batched
+/// `last_used`) to commit before returning, so a restart right away sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_until_commits_pending_writes_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let coord = Coordinator::bind("127.0.0.1:0", CoordinatorConfig::new(&dir))
+        .await
+        .unwrap();
+    let m = Mesh {
+        addr: coord.local_addr(),
+        fp: coord.fingerprint().to_string(),
+        creds: coord.credentials().clone(),
+        dir: dir.clone(),
+        _tmp: None,
+        handle: tokio::spawn(std::future::pending()),
+    };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let run = tokio::spawn(coord.run_until(async {
+        let _ = stop_rx.await;
+    }));
+    let mut c = client(&m).await;
+    let (tok, info) = c.token_create(None, None).await.unwrap();
+    let w = token_worker(&m, &tok, node("w", 1, &[]));
+    wait_for_workers(&mut c, 1).await;
+    stop_tx.send(()).unwrap();
+    run.await.unwrap().unwrap();
+    w.abort();
+    m.handle.abort();
+
+    // No grace period: run_until returned after the commit.
+    let second = start_with(dir, "127.0.0.1:0", |_| {}).await;
+    let mut c = client(&second).await;
+    let (tokens, _, _) = c.token_list().await.unwrap();
+    let t = tokens.iter().find(|t| t.id == info.id).unwrap();
+    assert!(t.last_used_ms.is_some(), "{t:?}");
+}
+
+/// Review 1.2 end to end: the reason a dependent was cancelled is stored
+/// with the cancel, so it survives a restart after retention deleted the
+/// failed dependency (and `cmesh wait` keeps exiting 2 for it).
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_reason_survives_retention_of_its_dependency_and_a_restart() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let (dir, addr) = (first.dir.clone(), first.addr);
+    let _w = spawn_worker(&first, node("w", 2, &[]));
+    let mut c = client(&first).await;
+    wait_for_workers(&mut c, 1).await;
+    let mut f = job("exit 3", 1);
+    f.max_attempts = 1;
+    let (fid, _) = c.submit(f).await.unwrap();
+    let (g, _) = c.submit(after("true", 1, &[fid])).await.unwrap();
+    let (vg, _) = wait_done(&mut c, g, Duration::from_secs(20)).await;
+    let reason = format!("dependency job {fid} failed (1 of 1 tasks failed)");
+    assert_eq!(vg.cancel_reason.as_deref(), Some(reason.as_str()));
+    wait_until(&mut c, g, Duration::from_secs(10), |v| v.durable).await;
+    first.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // What retention does once nothing depends on the failed job any more.
+    computemesh::storage::Storage::open(&dir.join(computemesh::coordinator::STATE_DB))
+        .unwrap()
+        .delete_job(fid)
+        .unwrap();
+
+    let second = start(dir, &addr.to_string(), Duration::from_secs(5)).await;
+    let mut c = client(&second).await;
+    assert!(c.job(fid).await.is_err(), "the dependency is gone");
+    let vg = c.job(g).await.unwrap();
+    assert!(vg.finished && vg.cancelled == 1, "{vg:?}");
+    assert_eq!(vg.cancel_reason.as_deref(), Some(reason.as_str()));
+    drop(first);
+}
+
+/// Review 1.2: tokens revoked longer ago than the retention are deleted by
+/// housekeeping (and stay refused), so they stop counting toward the
+/// stored-token bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_revoked_tokens_are_purged() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let mut c = client(&first).await;
+    let (old, old_info) = c.token_create(Some("old".into()), None).await.unwrap();
+    let (_keep, keep_info) = c.token_create(Some("keep".into()), None).await.unwrap();
+    c.token_revoke(&old_info.id).await.unwrap();
+    first.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let dir = first.dir.clone();
+    let second = start_with(dir.clone(), "127.0.0.1:0", |cfg| {
+        cfg.token_retention = Duration::from_millis(1);
+    })
+    .await;
+    let mut c = client(&second).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (tokens, _, _) = c.token_list().await.unwrap();
+        if tokens.len() == 1 {
+            assert_eq!(tokens[0].id, keep_info.id);
+            break;
+        }
+        assert!(Instant::now() < deadline, "never purged: {tokens:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (reply, _s) = hello_worker(&second, &old, "w").await;
+    assert_invalid(&reply);
+    second.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The delete was committed: still gone after a restart with the
+    // default retention.
+    let third = start_with(dir, "127.0.0.1:0", |_| {}).await;
+    let mut c = client(&third).await;
+    let (tokens, _, _) = c.token_list().await.unwrap();
+    assert_eq!(
+        tokens.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+        vec![keep_info.id]
+    );
+    drop(first);
+}

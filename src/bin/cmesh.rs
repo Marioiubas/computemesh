@@ -441,10 +441,14 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             println!("Use the mesh:\n  export CMESH_COORDINATOR=<this-host>:{port} CMESH_FINGERPRINT={fp} CMESH_ADMIN_TOKEN={}", creds.admin_token);
             println!("  cmesh submit -r 1:100 --wait -- echo {{i}}\n");
-            tokio::select! {
-                r = coord.run() => r?,
-                _ = tokio::signal::ctrl_c() => println!("shutting down"),
-            }
+            // A clean stop (Ctrl-C, or SIGTERM on Unix) waits for pending
+            // writes, such as the batched `last_used` times of worker tokens.
+            coord
+                .run_until(async {
+                    shutdown_signal().await;
+                    println!("shutting down");
+                })
+                .await?;
             Ok(0)
         }
         Cmd::Worker {
@@ -1054,6 +1058,22 @@ fn print_summary(job: &JobView) {
     if job.failed > 0 && job.finished {
         println!("  inspect failures: cmesh job {} --failed --output", job.id);
     }
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM on Unix (what service managers send).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Exit code of `cmesh wait` / `submit --wait` for a finished job: 2 if a

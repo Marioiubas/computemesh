@@ -34,6 +34,11 @@ use crate::util::AbortOnDrop;
 /// Connections allowed to sit in the unauthenticated handshake at once, in
 /// total and per source IP (so one host cannot lock everyone else out).
 const MAX_PENDING_HANDSHAKES: usize = 256;
+
+/// Most `inputs_from` manifests built at once. Each build reads every
+/// dependency output manifest and can hold hundreds of MiB, and after a
+/// restart every released job asks for one at the same moment.
+const MAX_CONCURRENT_INPUT_BUILDS: usize = 2;
 const MAX_PENDING_PER_IP: usize = 16;
 /// How long a new connection waits for a free handshake slot.
 const HANDSHAKE_QUEUE_WAIT: Duration = Duration::from_secs(2);
@@ -100,6 +105,9 @@ pub struct CoordinatorConfig {
     /// disk. Uses are recorded in memory at once and batched, so a storm of
     /// reconnects costs at most one write per interval.
     pub token_last_used_flush: Duration,
+    /// Worker tokens revoked or expired longer ago than this are deleted
+    /// (a deleted token stays refused; it just leaves `cmesh token list`).
+    pub token_retention: Duration,
 }
 
 impl CoordinatorConfig {
@@ -120,6 +128,7 @@ impl CoordinatorConfig {
             hub: HubConfig::default(),
             shared_worker_token: true,
             token_last_used_flush: Duration::from_secs(60),
+            token_retention: Duration::from_secs(30 * 24 * 3600),
         }
     }
 }
@@ -233,6 +242,8 @@ struct Shared {
     hub: Arc<Hub>,
     acceptor: TlsAcceptor,
     handshakes: Arc<Semaphore>,
+    /// Bounds concurrent `inputs_from` manifest builds.
+    input_builds: Arc<Semaphore>,
     pending_per_ip: Mutex<HashMap<std::net::IpAddr, usize>>,
     next_id: AtomicU64,
 }
@@ -249,9 +260,11 @@ impl Shared {
         self.tokens.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Checks a worker token of either kind (see [`Registry::verify`]).
-    fn verify_worker(&self, token: &str) -> Option<Credential> {
-        self.tokens().verify(token, crate::scheduler::now_unix_ms())
+    /// Checks a worker token of either kind (see
+    /// [`Registry::verify_detailed`]). The rejection is for our log only.
+    fn verify_worker(&self, token: &str) -> Result<Credential, tokens::Rejection> {
+        self.tokens()
+            .verify_detailed(token, crate::scheduler::now_unix_ms())
     }
 }
 
@@ -460,10 +473,11 @@ fn handle_dep_events(
 async fn prepare_inputs(shared: Arc<Shared>, plan: InputsPlan) {
     let job = plan.job;
     let hub = shared.hub.clone();
-    let r =
-        tokio::task::spawn_blocking(move || crate::dependencies::build_inputs(&hub.store, &plan))
-            .await
-            .unwrap_or_else(|e| Err(format!("internal error: {e}")));
+    let r = gated_blocking(&shared.input_builds, move || {
+        crate::dependencies::build_inputs(&hub.store, &plan)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("internal error: {e}")));
     if let Err(e) = &r {
         warn!(job, "cannot stage the outputs of its dependencies: {e}");
     }
@@ -485,6 +499,25 @@ async fn prepare_inputs(shared: Arc<Shared>, plan: InputsPlan) {
         let hub = shared.hub.clone();
         let _ = tokio::task::spawn_blocking(move || hub.store.unpin(&hub::job_owner(job))).await;
     }
+}
+
+/// Runs `f` on the blocking pool once `gate` has a permit, holding it until
+/// `f` returns. Waiting costs a parked task, not a blocking thread.
+async fn gated_blocking<T: Send + 'static>(
+    gate: &Arc<Semaphore>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let permit = gate
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 pub struct Coordinator {
@@ -587,6 +620,7 @@ impl Coordinator {
                 persister,
                 hub: Arc::new(Hub::new(store, cfg.hub.clone())),
                 handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+                input_builds: Arc::new(Semaphore::new(MAX_CONCURRENT_INPUT_BUILDS)),
                 pending_per_ip: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 cfg,
@@ -627,8 +661,12 @@ impl Coordinator {
 
     /// Serves until the returned future is dropped. Every connection task is
     /// owned by this future, so dropping it disconnects all workers and
-    /// clients (they will reconnect to the next coordinator).
+    /// clients (they will reconnect to the next coordinator). Dropping it
+    /// also queues the batched `last_used` times of worker tokens for the
+    /// storage thread, which commits them before it exits; use
+    /// [`Self::run_until`] to also wait for that commit.
     pub async fn run(self) -> Result<()> {
+        let _flush = FlushOnDrop(self.shared.clone());
         let mut tasks = JoinSet::new();
         tasks.spawn(housekeeping(self.shared.clone()));
         {
@@ -686,6 +724,42 @@ impl Coordinator {
     }
 }
 
+impl Coordinator {
+    /// Serves until `shutdown` resolves, then stops serving (as dropping
+    /// [`Self::run`] does) and waits until everything queued for storage,
+    /// including the batched `last_used` times of worker tokens, is
+    /// committed. This is how `cmesh coordinator` stops on Ctrl-C/SIGTERM.
+    pub async fn run_until(self, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+        let shared = self.shared.clone();
+        tokio::select! {
+            r = self.run() => r?,
+            () = shutdown => {}
+        }
+        flush_storage(&shared).await
+    }
+}
+
+/// Queues the pending `last_used` updates and waits for the commit of
+/// everything queued so far (batches commit in order).
+async fn flush_storage(shared: &Shared) -> Result<()> {
+    let touched = shared.tokens().take_dirty();
+    let ack = shared.persister.send_acked(touched.into_iter().collect());
+    ack_result(ack).await.map_err(anyhow::Error::msg)
+}
+
+/// Owned by [`Coordinator::run`]: when that future is dropped (shutdown,
+/// abort), the batched `last_used` times are handed to the storage thread,
+/// which drains its queue before it stops.
+struct FlushOnDrop(Arc<Shared>);
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        if let Some(op) = self.0.tokens().take_dirty() {
+            self.0.persister.send(vec![op]);
+        }
+    }
+}
+
 fn create_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     #[cfg(unix)]
@@ -705,6 +779,7 @@ async fn housekeeping(shared: Arc<Shared>) {
     let mut last_gc = Instant::now();
     let mut last_blob_gc = Instant::now();
     let mut last_flush = Instant::now();
+    let mut last_token_purge: Option<Instant> = None;
     let mut last_tick_ms = crate::scheduler::now_unix_ms();
     loop {
         tick.tick().await;
@@ -722,6 +797,15 @@ async fn housekeeping(shared: Arc<Shared>) {
             let touched = shared.tokens().take_dirty();
             if let Some(op) = touched {
                 shared.persister.send(vec![op]);
+            }
+        }
+        if last_token_purge.is_none_or(|t| t.elapsed() >= GC_INTERVAL) {
+            last_token_purge = Some(Instant::now());
+            let retention = u64::try_from(shared.cfg.token_retention.as_millis()).unwrap_or(u64::MAX);
+            let ids = shared.tokens().purge(now_ms.saturating_sub(retention));
+            if !ids.is_empty() {
+                info!(tokens = ids.len(), "deleted long revoked or expired worker tokens");
+                shared.persister.send(vec![Op::DeleteWorkerTokens { ids }]);
             }
         }
         let removed = {
@@ -870,6 +954,43 @@ fn disconnect_credential(shared: &Shared, cred: &Credential) -> usize {
     n
 }
 
+/// Ties a data connection authenticated as `cred` to the live session of
+/// worker `worker_id`: the session secret must match and the token must be
+/// the one that session authenticated with. Returns the session's revoke
+/// signal.
+///
+/// The token was checked before this, without the state lock, so it may
+/// have been revoked since, and the revoke may already have signalled the
+/// session (before we subscribed). So subscribe first, then re-check the
+/// token under the state lock: a revoke is applied to the registry before
+/// it signals sessions (which needs the state lock), so it is either seen
+/// here or signalled to the receiver returned.
+fn attach_data_session(
+    shared: &Shared,
+    cred: &Credential,
+    worker_id: WorkerId,
+    session: &str,
+) -> Result<watch::Receiver<()>, String> {
+    let st = shared.lock();
+    let c = st
+        .conns
+        .get(&worker_id)
+        .ok_or_else(|| format!("no worker session {worker_id}"))?;
+    if !token_eq(&c.session, session) || &c.credential != cred {
+        return Err(format!(
+            "session secret or token does not match worker {worker_id}"
+        ));
+    }
+    let revoked = c.revoked.subscribe();
+    if !shared
+        .tokens()
+        .still_valid(cred, crate::scheduler::now_unix_ms())
+    {
+        return Err("token revoked or expired during the handshake".into());
+    }
+    Ok(revoked)
+}
+
 async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> Result<()> {
     tcp.set_nodelay(true)?;
 
@@ -918,16 +1039,19 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
         } => {
             // Same answer for a wrong, unknown, revoked, expired or
             // disabled token.
-            let Some(cred) = shared.verify_worker(&token) else {
-                warn!(%addr, "rejected worker with bad token");
-                send_msg(&mut wr, &reject("invalid token")).await?;
-                return Ok(());
+            let cred = match shared.verify_worker(&token) {
+                Ok(cred) => cred,
+                Err(why) => {
+                    warn!(%addr, reason = %why, "rejected worker");
+                    send_msg(&mut wr, &reject("invalid token")).await?;
+                    return Ok(());
+                }
             };
             (version, Role::Worker(info, cred))
         }
         Msg::HelloClient { version, token } => {
             if !token_eq(&token, &shared.creds.admin_token) {
-                warn!(%addr, "rejected client with bad token");
+                warn!(%addr, reason = "wrong admin token", "rejected client");
                 send_msg(&mut wr, &reject("invalid token")).await?;
                 return Ok(());
             }
@@ -940,33 +1064,34 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
         } => {
             let principal = match purpose {
                 DataPurpose::Admin => {
-                    token_eq(&token, &shared.creds.admin_token).then_some((Principal::Admin, None))
+                    if token_eq(&token, &shared.creds.admin_token) {
+                        Ok((Principal::Admin, None))
+                    } else {
+                        Err("wrong admin token".to_string())
+                    }
                 }
                 DataPurpose::Worker {
                     worker_id,
                     session,
                     lease,
-                } => shared.verify_worker(&token).and_then(|cred| {
-                    // The session secret ties the data connection to the
-                    // worker connection that holds the lease, and the token
-                    // must be the one that connection authenticated with.
-                    let st = shared.lock();
-                    let c = st.conns.get(&worker_id)?;
-                    (token_eq(&c.session, &session) && c.credential == cred).then(|| {
-                        (
+                } => shared
+                    .verify_worker(&token)
+                    .map_err(|why| why.to_string())
+                    .and_then(|cred| {
+                        let revoked = attach_data_session(&shared, &cred, worker_id, &session)?;
+                        Ok((
                             Principal::Worker {
                                 worker: worker_id,
                                 lease,
                             },
-                            Some(c.revoked.subscribe()),
-                        )
-                    })
-                }),
+                            Some(revoked),
+                        ))
+                    }),
             };
             match principal {
-                Some((p, revoked)) => (version, Role::Data(p, revoked)),
-                None => {
-                    warn!(%addr, "rejected data connection with bad credentials");
+                Ok((p, revoked)) => (version, Role::Data(p, revoked)),
+                Err(why) => {
+                    warn!(%addr, reason = %why, "rejected data connection");
                     send_msg(&mut wr, &reject("invalid token")).await?;
                     return Ok(());
                 }
@@ -1121,7 +1246,7 @@ async fn serve_worker(
                 connected: now,
                 last_seen: now,
                 session,
-                credential,
+                credential: credential.clone(),
                 revoked: watch::channel(()).0,
             },
         );
@@ -1139,11 +1264,7 @@ async fn serve_worker(
         }
     }));
 
-    loop {
-        let msg = tokio::select! {
-            m = in_rx.recv() => match m { Some(m) => m, None => break },
-            _ = kill.notified() => break,
-        };
+    while let Some(msg) = next_worker_msg(&mut in_rx, &kill).await {
         if let Some(c) = shared.lock().conns.get_mut(&id) {
             c.last_seen = Instant::now();
         }
@@ -1180,6 +1301,16 @@ async fn serve_worker(
             other => other,
         };
         let mut st = shared.lock();
+        // A revoke may have landed while the outputs were checked: its
+        // session is over, so no result of it is accepted from here on.
+        if matches!(msg, Msg::TaskDone { .. })
+            && !shared
+                .tokens()
+                .still_valid(&credential, crate::scheduler::now_unix_ms())
+        {
+            debug!(worker = id, "result after the token was revoked, dropped");
+            break;
+        }
         match msg {
             Msg::Heartbeat { .. } => {}
             Msg::TaskDone { mut result } => {
@@ -1304,6 +1435,20 @@ async fn serve_worker(
     info!(worker = id, requeued, "worker left");
     dispatch(&mut st);
     Ok(())
+}
+
+/// The next message of a worker session, or `None` once it must end (its
+/// connection closed, or `kill`: eviction, revocation, write failure).
+/// `biased`, kill first: once a session is told to end, frames it had
+/// already queued (say results sent just before its token was revoked) are
+/// not processed. The message branch is still polled every time `kill` is
+/// not signalled, so it cannot starve.
+async fn next_worker_msg(in_rx: &mut mpsc::Receiver<Msg>, kill: &Notify) -> Option<Msg> {
+    tokio::select! {
+        biased;
+        _ = kill.notified() => None,
+        m = in_rx.recv() => m,
+    }
 }
 
 /// Persists a submission and only then makes it runnable, so a client that is
@@ -1803,6 +1948,101 @@ fn bound_result(r: &mut crate::protocol::TaskResult, tail: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 1.2: every released `inputs_from` job used to build its
+    /// manifest at once (all of them right after a restart).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn input_builds_are_bounded() {
+        use std::sync::atomic::AtomicUsize;
+        let gate = Arc::new(Semaphore::new(MAX_CONCURRENT_INPUT_BUILDS));
+        let now = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut set = JoinSet::new();
+        for _ in 0..12 {
+            let (gate, now, peak) = (gate.clone(), now.clone(), peak.clone());
+            set.spawn(async move {
+                gated_blocking(&gate, move || {
+                    let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+                .unwrap()
+            });
+        }
+        while set.join_next().await.is_some() {}
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            (1..=MAX_CONCURRENT_INPUT_BUILDS).contains(&peak),
+            "{peak} builds ran at once"
+        );
+    }
+
+    /// Review 1.2: a session told to end (revoked token, eviction) must not
+    /// have frames it had queued processed; `select!` without `biased`
+    /// picks either ready branch at random.
+    #[tokio::test]
+    async fn a_killed_worker_session_processes_no_queued_message() {
+        for _ in 0..200 {
+            let (tx, mut rx) = mpsc::channel(4);
+            let kill = Notify::new();
+            tx.send(Msg::Heartbeat { running: 0 }).await.unwrap();
+            kill.notify_one();
+            assert!(next_worker_msg(&mut rx, &kill).await.is_none());
+        }
+        // Without a kill, messages flow.
+        let (tx, mut rx) = mpsc::channel(4);
+        let kill = Notify::new();
+        tx.send(Msg::Heartbeat { running: 0 }).await.unwrap();
+        assert!(next_worker_msg(&mut rx, &kill).await.is_some());
+        drop(tx);
+        assert!(next_worker_msg(&mut rx, &kill).await.is_none());
+    }
+
+    /// Review 1.2: the data handshake checks the token, then attaches to
+    /// the worker session. A revoke that completes in between (registry
+    /// updated, sessions signalled) used to be missed: the receiver was
+    /// subscribed after the signal, so the data connection stayed open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn data_connection_cannot_attach_after_a_revoke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = Coordinator::bind("127.0.0.1:0", CoordinatorConfig::new(tmp.path()))
+            .await
+            .unwrap();
+        let shared = c.shared.clone();
+        let new = tokens::generate(None, 1, None);
+        let id = new.record.id.clone();
+        shared.tokens().insert(new.record).unwrap();
+        let cred = Credential::Token(id.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        shared.lock().conns.insert(
+            7,
+            Conn {
+                tx,
+                kill: Arc::new(Notify::new()),
+                addr: "127.0.0.1:1".parse().unwrap(),
+                connected: now,
+                last_seen: now,
+                session: "s3cret".into(),
+                credential: cred.clone(),
+                revoked: watch::channel(()).0,
+            },
+        );
+        // Handshake step 1: the token is valid.
+        assert_eq!(shared.verify_worker(&new.token), Ok(cred.clone()));
+        let mut ok = attach_data_session(&shared, &cred, 7, "s3cret").unwrap();
+        assert!(!ok.has_changed().unwrap());
+        assert!(attach_data_session(&shared, &cred, 7, "wrong").is_err());
+        // The revoke runs completely before step 2 ...
+        shared.tokens().revoke(&id, 2);
+        assert_eq!(disconnect_credential(&shared, &cred), 1);
+        assert!(ok.has_changed().unwrap(), "an attached one is signalled");
+        // ... so step 2 refuses instead of attaching to a missed signal.
+        let e = attach_data_session(&shared, &cred, 7, "s3cret").unwrap_err();
+        assert!(e.contains("revoked"), "{e}");
+    }
 
     #[test]
     fn keep_tail_respects_utf8() {

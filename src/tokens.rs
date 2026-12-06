@@ -45,9 +45,14 @@ pub const ID_HEX: usize = 12;
 pub const SECRET_HEX: usize = 64;
 /// Longest token name.
 pub const MAX_NAME: usize = 64;
-/// Most worker tokens (including revoked ones) a coordinator keeps, so a
-/// `token list` reply always fits in one frame.
+/// Most worker tokens that are not revoked. Revoked tokens do not count, so
+/// revoking frees room for a new one.
 pub const MAX_TOKENS: usize = 10_000;
+/// Most worker tokens kept in all, revoked ones included, so a `token list`
+/// reply always fits in one frame. Tokens revoked or expired longer than
+/// the retention ago (`CoordinatorConfig::token_retention`, 30 days by
+/// default) are deleted by housekeeping, which frees room again.
+pub const MAX_STORED_TOKENS: usize = 2 * MAX_TOKENS;
 /// Longest accepted `--expires` (100 years).
 pub const MAX_EXPIRES_SECS: u64 = 100 * 365 * 24 * 3600;
 
@@ -241,6 +246,42 @@ pub fn generate(name: Option<String>, created_ms: u64, expires_ms: Option<u64>) 
     }
 }
 
+/// Why a worker token was refused. Only ever logged by the coordinator,
+/// never sent to the peer; it names a token by its (non-secret) id at most.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    /// Has the `cmw_` prefix but is not `cmw_<12 hex>_<64 hex>`.
+    Malformed,
+    /// Well formed, but no token has this id (never created, or purged).
+    UnknownId(String),
+    /// A known id with the wrong secret.
+    WrongSecret(String),
+    /// The right token, revoked.
+    Revoked(String),
+    /// The right token, expired.
+    Expired(String),
+    /// Not a per-worker token and not the shared token.
+    WrongShared,
+    /// The shared token, refused by `--no-shared-worker-token`.
+    SharedDisabled,
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Rejection::Malformed => write!(f, "malformed worker token"),
+            Rejection::UnknownId(id) => write!(f, "unknown worker token id {id}"),
+            Rejection::WrongSecret(id) => write!(f, "wrong secret for worker token {id}"),
+            Rejection::Revoked(id) => write!(f, "worker token {id} is revoked"),
+            Rejection::Expired(id) => write!(f, "worker token {id} has expired"),
+            Rejection::WrongShared => write!(f, "wrong shared worker token"),
+            Rejection::SharedDisabled => {
+                write!(f, "shared worker token refused (--no-shared-worker-token)")
+            }
+        }
+    }
+}
+
 /// In-memory copy of the `worker_tokens` table plus the shared-token policy.
 pub struct Registry {
     by_id: HashMap<String, Record>,
@@ -294,6 +335,15 @@ impl Registry {
     /// (`last_used_ms`, flushed later) and returns what it authenticated as.
     /// Every failure is the same `None`, reached through the same work.
     pub fn verify(&mut self, token: &str, now_ms: u64) -> Option<Credential> {
+        self.verify_detailed(token, now_ms).ok()
+    }
+
+    /// [`Self::verify`], saying why a token was refused. The [`Rejection`]
+    /// is for the coordinator's own log only: peers always get the same
+    /// `invalid token`. It is worked out *after* the constant-time
+    /// comparison, from values every path computes, so the work done up to
+    /// the comparison does not depend on why the token is wrong.
+    pub fn verify_detailed(&mut self, token: &str, now_ms: u64) -> Result<Credential, Rejection> {
         if is_worker_token(token) {
             let hash = hash_token(token);
             let id = parse_id(token);
@@ -301,15 +351,27 @@ impl Registry {
             let expected = rec.map_or(&self.dummy, |r| &r.hash);
             let hash_ok = ct_eq(&hash, expected);
             let usable = rec.is_some_and(|r| r.usable(now_ms));
-            if !(hash_ok && usable) {
-                return None;
-            }
-            let id = id?.to_string();
+            let (Some(id), true, true) = (id, hash_ok, usable) else {
+                return Err(match (id, rec) {
+                    (None, _) => Rejection::Malformed,
+                    (Some(id), None) => Rejection::UnknownId(id.to_string()),
+                    (Some(id), Some(_)) if !hash_ok => Rejection::WrongSecret(id.to_string()),
+                    (Some(id), Some(r)) if r.revoked_ms.is_some() => {
+                        Rejection::Revoked(id.to_string())
+                    }
+                    (Some(id), Some(_)) => Rejection::Expired(id.to_string()),
+                });
+            };
+            let id = id.to_string();
             self.touch(&id, now_ms);
-            Some(Credential::Token(id))
+            Ok(Credential::Token(id))
         } else {
             let ok = token_eq(token, &self.shared_token);
-            (ok && self.shared_enabled).then_some(Credential::Shared)
+            match (ok, self.shared_enabled) {
+                (true, true) => Ok(Credential::Shared),
+                (true, false) => Err(Rejection::SharedDisabled),
+                (false, _) => Err(Rejection::WrongShared),
+            }
         }
     }
 
@@ -362,8 +424,21 @@ impl Registry {
                 ));
             }
         }
-        if self.by_id.len() >= MAX_TOKENS {
-            return Err(format!("at most {MAX_TOKENS} worker tokens can exist"));
+        let active = self
+            .by_id
+            .values()
+            .filter(|r| r.revoked_ms.is_none())
+            .count();
+        if active >= MAX_TOKENS {
+            return Err(format!(
+                "at most {MAX_TOKENS} worker tokens can exist (revoke unused ones first)"
+            ));
+        }
+        if self.by_id.len() >= MAX_STORED_TOKENS {
+            return Err(format!(
+                "at most {MAX_STORED_TOKENS} worker tokens are kept, revoked ones included; \
+                 revoked and expired tokens are deleted after the retention period"
+            ));
         }
         Ok(())
     }
@@ -403,6 +478,27 @@ impl Registry {
     pub fn revoke(&mut self, id: &str, now_ms: u64) -> Option<u64> {
         let r = self.by_id.get_mut(id)?;
         Some(*r.revoked_ms.get_or_insert(now_ms))
+    }
+
+    /// Forgets tokens revoked or expired at or before `before_ms` and
+    /// returns their ids (sorted) to delete from storage. A forgotten
+    /// token stays refused: its id is simply unknown from then on.
+    pub fn purge(&mut self, before_ms: u64) -> Vec<String> {
+        let mut gone: Vec<String> = self
+            .by_id
+            .values()
+            .filter(|r| {
+                r.revoked_ms.is_some_and(|t| t <= before_ms)
+                    || r.expires_ms.is_some_and(|t| t <= before_ms)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        gone.sort();
+        for id in &gone {
+            self.by_id.remove(id);
+            self.dirty.remove(id);
+        }
+        gone
     }
 
     /// Ids of tokens that expired in `(after_ms, now_ms]`.
@@ -510,6 +606,52 @@ mod tests {
         assert_eq!(r.verify("", 10), None);
     }
 
+    /// Review 1.2: the coordinator log says why a token was refused (the
+    /// peer still gets the same answer); the reason never holds the secret.
+    #[test]
+    fn rejections_say_why_without_the_secret() {
+        let mut r = registry(true);
+        let tok = add(&mut r, Some("a"), Some(100));
+        let id = parse_id(&tok).unwrap().to_string();
+        let mut wrong = tok.clone();
+        let last = wrong.pop().unwrap();
+        wrong.push(if last == '0' { '1' } else { '0' });
+        let unknown = generate(None, 0, None).token;
+        let unknown_id = parse_id(&unknown).unwrap().to_string();
+        assert_eq!(r.verify_detailed("cmw_nope", 1), Err(Rejection::Malformed));
+        assert_eq!(
+            r.verify_detailed(&unknown, 1),
+            Err(Rejection::UnknownId(unknown_id))
+        );
+        assert_eq!(
+            r.verify_detailed(&wrong, 1),
+            Err(Rejection::WrongSecret(id.clone()))
+        );
+        assert_eq!(
+            r.verify_detailed(&tok, 100),
+            Err(Rejection::Expired(id.clone()))
+        );
+        r.revoke(&id, 50);
+        assert_eq!(
+            r.verify_detailed(&tok, 60),
+            Err(Rejection::Revoked(id.clone()))
+        );
+        assert_eq!(r.verify_detailed("nope", 1), Err(Rejection::WrongShared));
+        let mut off = registry(false);
+        assert_eq!(
+            off.verify_detailed("w_shared_secret_token", 1),
+            Err(Rejection::SharedDisabled)
+        );
+        let secret = &tok[TOKEN_PREFIX.len() + ID_HEX + 1..];
+        for e in [
+            Rejection::WrongSecret(id.clone()),
+            Rejection::Revoked(id.clone()),
+            Rejection::Expired(id),
+        ] {
+            assert!(!e.to_string().contains(secret), "{e}");
+        }
+    }
+
     #[test]
     fn shared_token_can_be_disabled() {
         let mut r = registry(false);
@@ -560,6 +702,61 @@ mod tests {
             assert!(validate_name(bad).is_err(), "{bad:?}");
         }
         validate_name("render-01.lab_A").unwrap();
+    }
+
+    /// Review 1.2: revoked tokens used to count toward the cap and could
+    /// never be deleted, so a long-lived coordinator eventually could not
+    /// create tokens at all.
+    #[test]
+    fn revoked_tokens_free_the_cap_and_are_purged() {
+        let mut r = registry(true);
+        let mut ids = Vec::new();
+        for _ in 0..MAX_TOKENS {
+            let t = generate(None, 1, None);
+            ids.push(t.record.id.clone());
+            r.insert(t.record).unwrap();
+        }
+        assert!(r.check_new(None).is_err(), "cap on usable tokens");
+        r.revoke(&ids[0], 10);
+        r.check_new(None).unwrap();
+        // Revoked tokens still count toward the hard bound on stored ones.
+        for (i, id) in ids.iter().enumerate().skip(1) {
+            r.revoke(id, 10 + i as u64);
+        }
+        let mut last = String::new();
+        for _ in 0..MAX_TOKENS {
+            let t = generate(None, 1, None);
+            last = t.record.id.clone();
+            r.insert(t.record).unwrap();
+        }
+        r.revoke(&last, 1_000_000);
+        assert_eq!(r.len(), MAX_STORED_TOKENS);
+        let e = r.check_new(None).unwrap_err();
+        assert!(e.contains("retention"), "{e}");
+        // Purging what was revoked by t=10..=12 frees room again.
+        assert_eq!(r.purge(12), {
+            let mut v = ids[..3].to_vec();
+            v.sort();
+            v
+        });
+        assert_eq!(r.len(), MAX_STORED_TOKENS - 3);
+        r.check_new(None).unwrap();
+        // An expired token is purged too; a usable one never is.
+        let mut r = registry(true);
+        let old = add(&mut r, Some("old"), Some(100));
+        let keep = add(&mut r, Some("keep"), None);
+        r.verify(&old, 50);
+        assert!(r.purge(99).is_empty());
+        assert_eq!(r.purge(100), vec![parse_id(&old).unwrap().to_string()]);
+        assert_eq!(r.verify(&old, 50), None, "a purged token stays refused");
+        assert!(r.verify(&keep, 10_000).is_some());
+        assert_eq!(
+            r.take_dirty(),
+            Some(Op::TouchWorkerTokens {
+                used: vec![(parse_id(&keep).unwrap().to_string(), 10_000)]
+            }),
+            "a purged token's pending last_used is dropped"
+        );
     }
 
     #[test]
