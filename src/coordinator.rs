@@ -108,6 +108,11 @@ pub struct CoordinatorConfig {
     /// Worker tokens revoked or expired longer ago than this are deleted
     /// (a deleted token stays refused; it just leaves `cmesh token list`).
     pub token_retention: Duration,
+    /// Most task slots any one worker may claim (at most
+    /// [`crate::protocol::MAX_WORKER_SLOTS`]). Workers report their own
+    /// capacity, so this bounds how much of the queue a single worker
+    /// token can take.
+    pub max_worker_slots: u32,
 }
 
 impl CoordinatorConfig {
@@ -129,6 +134,7 @@ impl CoordinatorConfig {
             shared_worker_token: true,
             token_last_used_flush: Duration::from_secs(60),
             token_retention: Duration::from_secs(30 * 24 * 3600),
+            max_worker_slots: crate::protocol::MAX_WORKER_SLOTS,
         }
     }
 }
@@ -149,21 +155,36 @@ impl Credentials {
         }
     }
 
-    fn load_or_create(dir: &Path, rotate: bool) -> Result<Self> {
+    /// Reads the credentials stored in `dir`, if any.
+    pub fn load(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join(CREDENTIALS_FILE);
-        if !rotate && path.exists() {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let c: Credentials = serde_json::from_str(&text)
-                .with_context(|| format!("corrupt credentials file {}", path.display()))?;
-            if c.worker_token.len() < 16 || c.admin_token.len() < 16 {
-                bail!("credentials in {} are too short", path.display());
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let c: Credentials = serde_json::from_str(&text)
+            .with_context(|| format!("corrupt credentials file {}", path.display()))?;
+        if c.worker_token.len() < 16 || c.admin_token.len() < 16 {
+            bail!("credentials in {} are too short", path.display());
+        }
+        Ok(Some(c))
+    }
+
+    /// The stored credentials, or new ones. The flag is `true` when they
+    /// were just created (first start or `--rotate-credentials`).
+    fn load_or_create(dir: &Path, rotate: bool) -> Result<(Self, bool)> {
+        if !rotate {
+            if let Some(c) = Self::load(dir)? {
+                return Ok((c, false));
             }
-            return Ok(c);
         }
         let c = Self::generate();
-        write_private(&path, serde_json::to_string_pretty(&c)?.as_bytes())?;
-        Ok(c)
+        write_private(
+            &dir.join(CREDENTIALS_FILE),
+            serde_json::to_string_pretty(&c)?.as_bytes(),
+        )?;
+        Ok((c, true))
     }
 }
 
@@ -525,6 +546,7 @@ pub struct Coordinator {
     shared: Arc<Shared>,
     fingerprint: String,
     epoch: u64,
+    credentials_created: bool,
 }
 
 impl Coordinator {
@@ -533,7 +555,8 @@ impl Coordinator {
     pub async fn bind(addr: impl ToSocketAddrs, cfg: CoordinatorConfig) -> Result<Self> {
         create_private_dir(&cfg.state_dir)?;
         let identity = ServerIdentity::load_or_create(&cfg.state_dir)?;
-        let creds = Credentials::load_or_create(&cfg.state_dir, cfg.rotate_credentials)?;
+        let (creds, credentials_created) =
+            Credentials::load_or_create(&cfg.state_dir, cfg.rotate_credentials)?;
 
         let mut storage = Storage::open_with(
             &cfg.state_dir.join(STATE_DB),
@@ -606,6 +629,7 @@ impl Coordinator {
             listener,
             fingerprint: identity.fingerprint().to_string(),
             epoch,
+            credentials_created,
             shared: Arc::new(Shared {
                 creds,
                 acceptor: identity.acceptor(),
@@ -641,6 +665,12 @@ impl Coordinator {
 
     pub fn credentials(&self) -> &Credentials {
         &self.shared.creds
+    }
+
+    /// Were the credentials created by this start (first start or
+    /// `--rotate-credentials`)? Only then does the CLI print them.
+    pub fn credentials_created(&self) -> bool {
+        self.credentials_created
     }
 
     /// Is the shared worker token accepted (see
@@ -900,8 +930,25 @@ struct PerIpSlot<'a> {
     ip: std::net::IpAddr,
 }
 
+/// The key handshakes are counted under: the address itself for IPv4, its
+/// /64 network for IPv6 (1.2.1). One IPv6 host usually controls a whole /64,
+/// so counting single addresses would not limit it at all.
+fn handshake_bucket(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                std::net::IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
+}
+
 impl<'a> PerIpSlot<'a> {
     fn acquire(shared: &'a Shared, ip: std::net::IpAddr) -> Option<Self> {
+        let ip = handshake_bucket(ip);
         let mut m = shared
             .pending_per_ip
             .lock()
@@ -1187,7 +1234,9 @@ async fn serve_worker(
     credential: Credential,
 ) -> Result<()> {
     let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-    info.slots = info.slots.max(1);
+    if let Some(what) = info.sanitize_claims(shared.cfg.max_worker_slots) {
+        warn!(worker = id, %addr, name = %info.name, "worker claims limited: {what}");
+    }
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let kill = Arc::new(Notify::new());
     let session = generate_token();
@@ -1952,6 +2001,21 @@ fn bound_result(r: &mut crate::protocol::TaskResult, tail: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1.2.1: IPv6 peers share a handshake budget per /64; IPv4 and
+    /// IPv4-mapped peers per address.
+    #[test]
+    fn handshake_buckets() {
+        let a: std::net::IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: std::net::IpAddr = "2001:db8:1:2:ffff:1:2:3".parse().unwrap();
+        let c: std::net::IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(handshake_bucket(a), handshake_bucket(b));
+        assert_ne!(handshake_bucket(a), handshake_bucket(c));
+        let v4: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+        let mapped: std::net::IpAddr = "::ffff:192.168.1.10".parse().unwrap();
+        assert_eq!(handshake_bucket(v4), v4);
+        assert_eq!(handshake_bucket(mapped), v4);
+    }
 
     /// Review 1.2: every released `inputs_from` job used to build its
     /// manifest at once (all of them right after a restart).

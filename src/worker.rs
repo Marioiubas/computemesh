@@ -143,6 +143,14 @@ impl Local {
     /// leases that are dead now.
     fn open(cfg: &WorkerConfig, dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        // Cached inputs and task workspaces are private to the worker's user
+        // (1.2.1; earlier versions used the umask, usually 0755).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("restricting {}", dir.display()))?;
+        }
         if cfg.cache_max_bytes < crate::artifacts::DEFAULT_MAX_OUTPUT_BYTES {
             warn!(
                 cache_max_bytes = cfg.cache_max_bytes,
@@ -235,14 +243,26 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
         None => None,
     };
     let mut backoff = Duration::from_millis(500);
+    let mut failures: u32 = 0;
     loop {
         match session(&cfg, local.as_ref()).await {
             Ok(SessionEnd::Rejected(reason)) => bail!("coordinator rejected worker: {reason}"),
             Ok(SessionEnd::Lost) => {
                 warn!("lost connection to coordinator");
                 backoff = Duration::from_millis(500);
+                failures = 0;
             }
-            Err(e) => debug!("connect to {} failed: {e:#}", cfg.coordinator),
+            Err(e) => {
+                // Visible at the default level (1.2.1): a wrong address or a
+                // firewall used to look like a silent hang. The first failure
+                // and then every 10th is a warning; the rest stay debug.
+                if failures.is_multiple_of(10) {
+                    warn!(attempts = failures + 1, "{e:#} (retrying)");
+                } else {
+                    debug!("connect to {} failed: {e:#}", cfg.coordinator);
+                }
+                failures = failures.saturating_add(1);
+            }
         }
         if !cfg.reconnect {
             return Ok(());

@@ -8,6 +8,50 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.2.1] - unreleased
+
+**Security fixes.** No protocol or database changes; 1.2.0 workers, clients
+and databases work unchanged.
+
+### Security
+
+- **A worker can no longer claim the whole queue.** Workers report their
+  own capacity, and the coordinator only required at least one slot, so a
+  single worker token (shared or per-worker) claiming billions of slots was
+  handed every queued task. The coordinator now caps each worker's claimed
+  slots at `--max-worker-slots` (default and maximum 1024; set it to your
+  largest machine's core count), and caps CPUs, memory, tag count and
+  length and the name. Changed claims are logged.
+- **Tokens are printed only when created.** `cmesh coordinator` used to
+  print both tokens on every start, so they ended up in service logs. On
+  later starts they are hidden; `cmesh coordinator --show-credentials`
+  prints them. Scripts that read the tokens from the banner of an existing
+  state directory must use `--show-credentials` instead.
+- **Workers warn when their tasks can read a coordinator's credentials**
+  (a worker running as the coordinator's OS user). The README no longer
+  suggests running a worker on the coordinator's machine as the same user.
+- **The worker state directory is created private (0700)** on Unix, so
+  other local users cannot read cached inputs or task workspaces.
+- **macOS: cloned inputs are verified.** Staging an input by APFS clone
+  skipped the hash check, so a task that rewrote a cached file in place
+  could feed changed bytes to later tasks on that worker.
+- **Handshake limits per IPv6 /64.** The per-address limit on pending
+  handshakes now counts an IPv6 /64 as one address.
+
+### Fixed
+
+- A worker that cannot reach the coordinator now says so at the default
+  log level (first failure, then every 10th), instead of appearing to hang.
+- The README's first example ran Blender on a `scene.blend` that was never
+  shipped to the workers, so every task failed. Examples now ship their
+  files with `--input`, and the README explains where tasks run.
+- The coordinator banner names this machine's hostname instead of
+  `<this-host>`.
+- Releases are built only after the test suite passes on the tag, and each
+  release binary runs a coordinator, a worker and a job before it is
+  packaged.
+- A timing-dependent artifact test failed on loaded machines.
+
 ## [1.2.0] - 2026-12-06
 
 **Pipelines and hardware.** Jobs can depend on other jobs and receive their

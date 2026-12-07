@@ -14,22 +14,28 @@ machine according to its hardware, survives machines (and itself) crashing,
 and tells you what failed and why.
 
 ```bash
-cmesh submit -r 1:300 --wait -- blender -b scene.blend -o //out/ -f {i}
+cmesh submit --input ./sweep.py --collect 'out/*.json' -r 0:999 --wait \
+  -- python3 sweep.py --seed {i} --out out/{i}.json
+cmesh fetch 1          # -> ./cmesh-job-1/<i>/out/<i>.json
 ```
 
 <p align="center">
   <img src="docs/img/demo.svg" width="860" alt="Terminal recording: cmesh submit spreads 48 one-second tasks over three workers with 4 slots each and finishes in 4.1 seconds, then cmesh status lists the workers and jobs">
 </p>
 
-Since 1.1 jobs can carry their own files: inputs are uploaded once,
-cached on every worker, copied into a fresh workspace per task, and the
-outputs come back with `cmesh fetch`:
+Jobs carry their own files: `--input` files are uploaded once, cached on
+every worker and copied into a fresh workspace per task, and `--collect`
+outputs come back with `cmesh fetch`. The same works for a Blender render:
 
 ```bash
 cmesh submit --input ./scene.blend --input ./textures --collect 'renders/*.png' \
   -r 1:300 --wait -- blender -b scene.blend -o ./renders/frame_ -f {i}
 cmesh fetch 1          # -> ./cmesh-job-1/<frame>/renders/frame_<frame>.png
 ```
+
+A task only sees the files shipped with `--input` (or already present on
+the worker machine): a path like `scene.blend` without `--input` is looked
+up on the worker, not on your machine.
 
 Good fits: Blender/ffmpeg frame rendering, Monte Carlo simulations,
 parameter sweeps and backtests, hyper-parameter search, batch inference,
@@ -72,7 +78,7 @@ One binary, `cmesh`, for every role. Install it on each machine:
 curl -fsSL https://raw.githubusercontent.com/Marioiubas/computemesh/main/install.sh | sh
 
 # Any platform with Rust 1.88+
-cargo install computemesh
+cargo install --locked computemesh
 ```
 
 Windows: download `cmesh-<version>-x86_64-pc-windows-msvc.zip` from the
@@ -106,8 +112,12 @@ The identity, tokens and job database live in `--state-dir` (default
 `~/.computemesh`), so the fingerprint and tokens stay the same across
 restarts.
 
-**2. Join every machine** (including the coordinator's, if it should work
-too). The worker token lets a machine join; it cannot submit jobs.
+**2. Join every machine.** The worker token lets a machine join; it cannot
+submit jobs. To also use the coordinator's machine for work, run its worker
+as a **separate OS user** (e.g. `sudo useradd -m cmesh-worker` on Linux, or
+a second user account on macOS/Windows): tasks run with the worker user's
+rights, and a task running as the coordinator's user could read the
+coordinator's state directory.
 
 ```bash
 export CMESH_COORDINATOR=192.168.1.10:7878
@@ -144,10 +154,14 @@ and `{job}` by the job id:
 ```bash
 export CMESH_COORDINATOR=192.168.1.10:7878 CMESH_FINGERPRINT=sha256:d3a6… CMESH_ADMIN_TOKEN=a_<admin-token>
 
-cmesh submit -r 1:300 --wait -- blender -b scene.blend -o //out/ -f {i}
-cmesh submit -r 0:999 --cpus 2 --timeout 600 -- python sim.py --seed {i}
-cmesh submit -r 1:8 --gpus 1 --vram 16000 --mem 12000 -- python train.py --fold {i}
+cmesh submit -r 1:100 --wait -- echo {i}       # runs in the worker's directory
+cmesh submit --input ./sim.py -r 0:999 --cpus 2 --timeout 600 -- python3 sim.py --seed {i}
+cmesh submit --input ./train.py --input ./data -r 1:8 --gpus 1 --vram 16000 --mem 12000 \
+  -- python3 train.py --fold {i}
 ```
+
+Without `--input`, a task runs in the directory the worker was started
+from, so any file it names must already be on that machine.
 
 `--mem 12000` **reserves** 12 GB per running task, so a 32 GB machine runs
 at most two of them at once. `--min-mem 64000` instead only *filters*

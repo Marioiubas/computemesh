@@ -968,6 +968,48 @@ fn stage_copies_with_modes_both_paths() {
     }
 }
 
+/// 1.2.1: a cached blob rewritten in place (e.g. by a task running as the
+/// worker's user) is never staged, on either path. The copy path checks it
+/// while reading; the macOS clone path hashes the clone.
+#[test]
+fn stage_refuses_tampered_blob_both_paths() {
+    for allow_clone in [true, false] {
+        let t = tempfile::tempdir().unwrap();
+        let s = open_store(t.path(), cfg());
+        let m = manifest_of(&s, &[("in.txt", b"original bytes", false)]);
+        let d = m.blob_digests().into_iter().next().unwrap();
+        let blob = s.blob_path_for_staging(&d);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blob, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut p = fs::metadata(&blob).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            fs::set_permissions(&blob, p).unwrap();
+        }
+        fs::write(&blob, b"tampered bytes").unwrap();
+        let ws = t.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        assert!(
+            stage_with(&s, &m, &ws, allow_clone).is_err(),
+            "tampered blob staged (allow_clone={allow_clone})"
+        );
+        // The clone path removes its clone. (The copy path detects the
+        // mismatch at the end of the read; a failed staging never runs
+        // the task, and the worker discards the workspace.)
+        if allow_clone {
+            assert!(
+                fs::read(ws.join("in.txt")).map_or(true, |b| b != b"tampered bytes"),
+                "tampered clone left in the workspace"
+            );
+        }
+    }
+}
+
 #[test]
 fn stage_refuses_unsafe_destinations() {
     let t = tempfile::tempdir().unwrap();

@@ -1460,3 +1460,42 @@ async fn long_revoked_tokens_are_purged() {
     );
     drop(first);
 }
+
+/// 1.2.1 (security review): a worker reports its own capacity. One claiming
+/// four billion slots used to be handed every queued task; the coordinator
+/// now caps the claim (`--max-worker-slots`), so an honest worker still gets
+/// work.
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_cannot_claim_the_whole_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m = start_with(tmp.path().to_path_buf(), "127.0.0.1:0", |cfg| {
+        cfg.max_worker_slots = 4;
+    })
+    .await;
+    let _rogue = spawn_worker(&m, node("rogue", 4_000_000_000, &["gpu"]));
+    let _honest = spawn_worker(&m, node("honest", 2, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 2).await;
+
+    let (ws, _, _) = c.status().await.unwrap();
+    let rogue = ws.iter().find(|w| w.info.name == "rogue").unwrap();
+    assert_eq!(rogue.info.slots, 4, "claim must be capped");
+
+    let (id, _) = c.submit(job("sleep 0.5; echo ok-{i}", 30)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (ws, _, _) = c.status().await.unwrap();
+        let busy = |n: &str| ws.iter().find(|w| w.info.name == n).unwrap().busy_slots;
+        assert!(busy("rogue") <= 4);
+        if busy("honest") > 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the honest worker never got work"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = c.cancel(id).await;
+    drop(tmp);
+}
