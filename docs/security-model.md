@@ -54,7 +54,7 @@ they grant exactly what the shared worker token grants.
 | Used by | `cmesh worker` (`-t` / `CMESH_WORKER_TOKEN`) | `cmesh submit/status/job/wait/cancel` (`-t` / `CMESH_ADMIN_TOKEN`) |
 | Permits | Joining the mesh, receiving tasks, reporting results for tasks assigned to that connection | Submitting jobs (= running any command on every worker), reading status and task output, cancelling jobs |
 | Does not permit | Submitting, reading status or other workers' output, cancelling | Joining as a worker |
-| If leaked | An attacker can join, **receive the commands, environment and input files of jobs it is assigned**, and fail or fake the results (and outputs) of those tasks. It cannot run commands on your machines or read other tasks' inputs. A leaked per-worker token is revoked on its own (`cmesh token revoke`). | An attacker can run any command on every worker, and can also issue worker tokens for itself. Treat it like an SSH private key. |
+| If leaked | An attacker can join and **receive a share of all queued work, up to `--max-worker-slots` tasks at a time** (it reports its own capacity and tags): the commands, environment and input files of those tasks, whose results and outputs it can fail or fake. Faked outputs flow into jobs that use them with `--inputs-from`. It cannot run commands on your machines. A leaked per-worker token is revoked on its own (`cmesh token revoke`). Before 1.2.1 a worker's slot claim was not capped, so one worker could take every queued task. | An attacker can run any command on every worker, and can also issue worker tokens for itself. Treat it like an SSH private key. |
 
 Tokens are compared in constant time. A wrong token, or a worker token used
 as an admin token (or the reverse), is rejected with `invalid token`.
@@ -66,8 +66,17 @@ Practical advice:
   do not pass `CMESH_*` variables on to tasks (see below).
 * Give worker tokens to machines and the admin token only to people;
   prefer one per-worker token per machine.
-* The coordinator prints both tokens on every start, so don't run it where
-  its stdout is logged somewhere less protected than the state directory.
+* Set `cmesh coordinator --max-worker-slots` to your largest machine's
+  core count, so no single worker token can claim more than that.
+* Since 1.2.1 the coordinator prints the tokens only when it creates them
+  (first start, `--rotate-credentials`); on later starts they are hidden.
+  `cmesh coordinator --show-credentials` prints them again.
+* **Never run a worker as the coordinator's OS user.** Tasks run with the
+  worker user's rights, and that user can read the coordinator's state
+  directory: the admin token in `credentials.json`, the TLS key and every
+  job's commands. To use the coordinator's machine for work, run its
+  worker as a separate user. `cmesh worker` warns when it can read a
+  coordinator's credentials.
 
 ## Per-worker tokens
 

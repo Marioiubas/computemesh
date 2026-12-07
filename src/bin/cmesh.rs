@@ -119,6 +119,17 @@ enum Cmd {
         /// (`cmesh token create`) can join.
         #[arg(long)]
         no_shared_worker_token: bool,
+        /// Most task slots one worker may claim (1 to 1024). Workers report
+        /// their own capacity; set this to your largest machine's core
+        /// count so a leaked worker token cannot take the whole queue.
+        #[arg(long, default_value_t = computemesh::protocol::MAX_WORKER_SLOTS,
+              value_parser = clap::value_parser!(u32).range(1..=computemesh::protocol::MAX_WORKER_SLOTS as i64))]
+        max_worker_slots: u32,
+        /// Print the stored fingerprint and tokens, then exit. On restarts
+        /// the coordinator does not print its tokens (they would end up in
+        /// service logs); use this to see them again.
+        #[arg(long)]
+        show_credentials: bool,
     },
     /// Join this machine to a mesh as a worker.
     Worker {
@@ -398,8 +409,13 @@ async fn run(cli: Cli) -> Result<i32> {
             artifacts_max_bytes,
             artifacts_max_blob_bytes,
             no_shared_worker_token,
+            max_worker_slots,
+            show_credentials,
         } => {
             let state_dir = state_dir.unwrap_or_else(default_state_dir);
+            if show_credentials {
+                return show_coordinator_credentials(&state_dir);
+            }
             let mut cfg = CoordinatorConfig::new(&state_dir);
             cfg.artifacts.max_total_bytes = artifacts_max_bytes;
             cfg.artifacts.max_blob_bytes = artifacts_max_blob_bytes;
@@ -409,6 +425,7 @@ async fn run(cli: Cli) -> Result<i32> {
             cfg.finished_job_ttl = Duration::from_secs(finished_ttl_hours.saturating_mul(3600));
             cfg.durable_fsync = durable_fsync;
             cfg.shared_worker_token = !no_shared_worker_token;
+            cfg.max_worker_slots = max_worker_slots;
             let coord = Coordinator::bind(&listen, cfg)
                 .await
                 .with_context(|| format!("cannot start coordinator on {listen}"))?;
@@ -422,26 +439,50 @@ async fn run(cli: Cli) -> Result<i32> {
                 state_dir.display()
             );
             println!("  fingerprint:  {fp}");
+            // Secrets are printed only when they were just created (first
+            // start or --rotate-credentials), so a coordinator run as a
+            // service does not write them to its log on every restart.
+            let show = coord.credentials_created();
+            let hidden = "(unchanged; see `cmesh coordinator --show-credentials`)";
+            let worker_token = if show {
+                creds.worker_token.as_str()
+            } else {
+                "<worker-token>"
+            };
+            let admin_token = if show {
+                creds.admin_token.as_str()
+            } else {
+                "<admin-token>"
+            };
             if coord.shared_worker_token_enabled() {
                 // The token stays alone on its line: scripts read it with
                 // `sed 's/^  worker token: *//'` (see examples/), as in 1.0.
-                println!("  worker token: {}", creds.worker_token);
+                if show {
+                    println!("  worker token: {}", creds.worker_token);
+                } else {
+                    println!("  worker token: {hidden}");
+                }
             } else {
                 println!("  (shared worker token disabled: --no-shared-worker-token)");
             }
-            println!("  admin token:  {}\n", creds.admin_token);
+            if show {
+                println!("  admin token:  {}\n", creds.admin_token);
+            } else {
+                println!("  admin token:  {hidden}\n");
+            }
+            let host = this_host_hint();
             if coord.shared_worker_token_enabled() {
                 println!(
-                    "Join a machine:\n  cmesh worker -c <this-host>:{port} -f {fp} -t {}",
-                    creds.worker_token
+                    "Join a machine:\n  cmesh worker -c {host}:{port} -f {fp} -t {worker_token}"
                 );
-                println!("  (or give each machine its own, revocable token: cmesh token create --name <machine>)\n");
+                println!("  (or give each machine its own, revocable token: cmesh token create --name <machine>)");
+                println!("  To also work on this machine, run its worker as a separate OS user.\n");
             } else {
                 println!(
-                    "Join a machine with its own token:\n  cmesh token create --name <machine>\n  cmesh worker -c <this-host>:{port} -f {fp} -t <that token>\n"
+                    "Join a machine with its own token:\n  cmesh token create --name <machine>\n  cmesh worker -c {host}:{port} -f {fp} -t <that token>\n"
                 );
             }
-            println!("Use the mesh:\n  export CMESH_COORDINATOR=<this-host>:{port} CMESH_FINGERPRINT={fp} CMESH_ADMIN_TOKEN={}", creds.admin_token);
+            println!("Use the mesh:\n  export CMESH_COORDINATOR={host}:{port} CMESH_FINGERPRINT={fp} CMESH_ADMIN_TOKEN={admin_token}");
             println!("  cmesh submit -r 1:100 --wait -- echo {{i}}\n");
             // A clean stop (Ctrl-C, or SIGTERM on Unix) waits for pending
             // writes, such as the batched `last_used` times of worker tokens.
@@ -493,7 +534,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 println!("  tags: {}", info.tags.join(", "));
             }
             let mut cfg = WorkerConfig::new(coordinator, fingerprint, token, info);
-            cfg.state_dir = Some(state_dir.unwrap_or_else(|| default_state_dir().join("worker")));
+            let worker_dir = state_dir.unwrap_or_else(|| default_state_dir().join("worker"));
+            warn_if_coordinator_readable(&worker_dir);
+            cfg.state_dir = Some(worker_dir);
             cfg.cache_max_bytes = cache_max_bytes;
             cfg.keep_workspaces = keep_workspaces;
             tokio::select! {
@@ -1263,6 +1306,66 @@ fn truncate(s: &str, n: usize) -> String {
         let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
         t.push('…');
         t
+    }
+}
+
+/// `cmesh coordinator --show-credentials`: prints what a fresh start prints,
+/// from the state directory, without starting.
+fn show_coordinator_credentials(state_dir: &std::path::Path) -> Result<i32> {
+    let creds = computemesh::coordinator::Credentials::load(state_dir)?.with_context(|| {
+        format!(
+            "no credentials in {} (start the coordinator once to create them)",
+            state_dir.display()
+        )
+    })?;
+    let fp = computemesh::transport::ServerIdentity::load_or_create(state_dir)?
+        .fingerprint()
+        .to_string();
+    println!("  fingerprint:  {fp}");
+    println!("  worker token: {}", creds.worker_token);
+    println!("  admin token:  {}", creds.admin_token);
+    Ok(0)
+}
+
+/// What to tell other machines to connect to: this machine's hostname
+/// (resolvable on most home networks), or a placeholder.
+fn this_host_hint() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+        })
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty() && h.len() <= 253)
+        .unwrap_or_else(|| "<this-host>".to_string())
+}
+
+/// Warns when this worker's tasks could read a coordinator's credentials:
+/// tasks run as the worker's OS user, so a worker sharing the coordinator's
+/// user hands every task the admin token (1.2.1).
+fn warn_if_coordinator_readable(worker_dir: &std::path::Path) {
+    let mut candidates = vec![default_state_dir()];
+    if let Ok(d) = std::env::var("CMESH_STATE_DIR") {
+        candidates.push(PathBuf::from(d));
+    }
+    if let Some(parent) = worker_dir.parent() {
+        candidates.push(parent.to_path_buf());
+    }
+    for dir in candidates {
+        let creds = dir.join("credentials.json");
+        if std::fs::File::open(&creds).is_ok() {
+            eprintln!(
+                "WARNING: this worker's tasks can read the coordinator credentials in {}.\n\
+                 \x20        Any task could take the admin token and run commands on every machine.\n\
+                 \x20        Run the worker as a separate OS user (see README, \"Join every machine\").",
+                creds.display()
+            );
+            return;
+        }
     }
 }
 

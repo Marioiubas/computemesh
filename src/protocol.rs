@@ -99,6 +99,20 @@ pub const MAX_GPUS: usize = 64;
 /// Longest GPU name kept by the coordinator, in bytes.
 pub const MAX_GPU_NAME: usize = 128;
 
+/// Most task slots a worker may claim, whatever it reports (1.2.1). The
+/// coordinator can lower it with `--max-worker-slots`.
+pub const MAX_WORKER_SLOTS: u32 = 1024;
+/// Most logical CPUs a worker may report.
+pub const MAX_WORKER_CPUS: u32 = 4096;
+/// Most memory a worker may claim, in MiB (64 TiB).
+pub const MAX_WORKER_MEM_MB: u64 = 64 * 1024 * 1024;
+/// Most tags a worker may advertise; tags beyond it are ignored.
+pub const MAX_WORKER_TAGS: usize = 64;
+/// Longest tag kept, in bytes; longer tags are ignored.
+pub const MAX_WORKER_TAG: usize = 64;
+/// Longest worker name kept, in bytes.
+pub const MAX_WORKER_NAME: usize = 128;
+
 /// Largest raw chunk of a data stream (see [`write_chunk`]).
 pub const MAX_CHUNK: usize = 1024 * 1024;
 
@@ -165,6 +179,51 @@ impl NodeInfo {
         } else {
             &[]
         }
+    }
+
+    /// Bounds what a worker claims about itself (1.2.1). A worker reports its
+    /// own capacity, so without this a single worker token could claim
+    /// billions of slots and be handed every queued task. Slots are clamped
+    /// to `1..=max_slots` (itself at most [`MAX_WORKER_SLOTS`]), CPUs and
+    /// memory to their maxima, the name is truncated, and duplicate,
+    /// empty or over-long tags, and tags beyond [`MAX_WORKER_TAGS`], are
+    /// dropped. Returns a description of what was changed, if anything.
+    pub fn sanitize_claims(&mut self, max_slots: u32) -> Option<String> {
+        let max_slots = max_slots.clamp(1, MAX_WORKER_SLOTS);
+        let mut changed = Vec::new();
+        let slots = self.slots.clamp(1, max_slots);
+        if slots != self.slots {
+            changed.push(format!("slots {} -> {slots}", self.slots));
+            self.slots = slots;
+        }
+        if self.cpus > MAX_WORKER_CPUS {
+            changed.push(format!("cpus {} -> {MAX_WORKER_CPUS}", self.cpus));
+            self.cpus = MAX_WORKER_CPUS;
+        }
+        if self.mem_mb > MAX_WORKER_MEM_MB {
+            changed.push(format!(
+                "memory {} MiB -> {MAX_WORKER_MEM_MB} MiB",
+                self.mem_mb
+            ));
+            self.mem_mb = MAX_WORKER_MEM_MB;
+        }
+        if self.name.len() > MAX_WORKER_NAME {
+            let mut end = MAX_WORKER_NAME;
+            while !self.name.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.name.truncate(end);
+            changed.push("name truncated".into());
+        }
+        let before = self.tags.len();
+        let mut seen = std::collections::HashSet::new();
+        self.tags
+            .retain(|t| !t.is_empty() && t.len() <= MAX_WORKER_TAG && seen.insert(t.clone()));
+        self.tags.truncate(MAX_WORKER_TAGS);
+        if self.tags.len() != before {
+            changed.push(format!("{} tags dropped", before - self.tags.len()));
+        }
+        (!changed.is_empty()).then(|| changed.join(", "))
     }
 
     /// Makes a worker-supplied inventory safe to schedule on: dropped
@@ -871,6 +930,54 @@ pub fn generate_token() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// 1.2.1: a worker cannot claim unbounded capacity.
+    #[test]
+    fn worker_claims_are_bounded() {
+        let mut n = NodeInfo {
+            name: "x".repeat(500),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            cpus: u32::MAX,
+            slots: 4_000_000_000,
+            mem_mb: u64::MAX,
+            tags: (0..100)
+                .map(|i| format!("t{i}"))
+                .chain(["".into(), "t1".into(), "y".repeat(65)])
+                .collect(),
+            features: vec![],
+            gpus: vec![],
+        };
+        let what = n.sanitize_claims(32).expect("changes reported");
+        assert!(what.contains("slots"), "{what}");
+        assert_eq!(n.slots, 32);
+        assert_eq!(n.cpus, MAX_WORKER_CPUS);
+        assert_eq!(n.mem_mb, MAX_WORKER_MEM_MB);
+        assert_eq!(n.name.len(), MAX_WORKER_NAME);
+        assert_eq!(n.tags.len(), MAX_WORKER_TAGS);
+        assert!(n
+            .tags
+            .iter()
+            .all(|t| !t.is_empty() && t.len() <= MAX_WORKER_TAG));
+        // The coordinator's limit can never exceed the hard cap.
+        n.slots = 5000;
+        n.sanitize_claims(u32::MAX);
+        assert_eq!(n.slots, MAX_WORKER_SLOTS);
+        // An honest worker is left alone, and 0 slots become 1.
+        let mut ok = NodeInfo {
+            slots: 8,
+            tags: vec!["gpu".into()],
+            name: "w".into(),
+            cpus: 8,
+            mem_mb: 16000,
+            ..n.clone()
+        };
+        assert_eq!(ok.sanitize_claims(MAX_WORKER_SLOTS), None);
+        ok.slots = 0;
+        ok.sanitize_claims(MAX_WORKER_SLOTS);
+        assert_eq!(ok.slots, 1);
+    }
+
     use super::*;
 
     fn spec(start: i64, end: i64, step: i64) -> JobSpec {

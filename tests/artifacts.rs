@@ -1205,7 +1205,10 @@ async fn an_upload_finishing_after_its_lease_ended_leaves_nothing_pinned() {
 /// an upload is in flight; the upload completing afterwards pins nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_evicted_workers_late_upload_is_unpinned_and_collectable() {
-    let m = coordinator(Duration::from_millis(400)).await;
+    // The rogue never heartbeats, so it must still be connected when its
+    // data connection opens: 400 ms was too short on a loaded machine (the
+    // eviction came first and the upload was refused), 2 s is not.
+    let m = coordinator(Duration::from_secs(2)).await;
     let mut c = client(&m).await;
     let mut j = job("true", 1);
     j.collect = vec!["out/*".into()];

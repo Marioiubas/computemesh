@@ -135,7 +135,20 @@ fn stage_file(
     let mut reader = store.open(&e.digest)?; // GC guard for the whole copy
     let cloned = allow_clone && try_clone(reader.file(), &target)?;
     let file = if cloned {
-        super::manifest::open_nofollow(&target)?
+        let mut f = super::manifest::open_nofollow(&target)?;
+        // A clone bypasses the store's read-time verification, and a task
+        // (same OS user) could have rewritten the cached blob in place, so
+        // hash the clone (1.2.1). Cheap next to a transfer.
+        let (actual, size) = super::digest::hash_reader(&mut f)?;
+        if actual != e.digest || size != e.size {
+            drop(f);
+            let _ = fs::remove_file(&target);
+            return Err(ArtifactError::DigestMismatch {
+                expected: e.digest,
+                actual,
+            });
+        }
+        f
     } else {
         let mut out = fs::OpenOptions::new()
             .write(true)
