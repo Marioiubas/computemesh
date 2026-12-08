@@ -37,8 +37,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
     features, is_reserved_env, Digest, GpuInfo, JobId, JobSpec, JobView, Lease, Msg, NodeInfo,
-    TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId, MAX_DEPENDENCIES, MAX_DEPENDENCY_ENTRIES,
-    MAX_GPUS, MAX_TASKS_PER_JOB, RESERVED_ENV_PREFIX,
+    Probe, ReplicaState, TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId, MAX_DEPENDENCIES,
+    MAX_DEPENDENCY_ENTRIES, MAX_GPUS, MAX_PROBE_LEN, MAX_REPLICAS, MAX_TASKS_PER_JOB,
+    RESERVED_ENV_PREFIX,
 };
 
 /// Blocked reason for an artifact job when no connected worker can stage
@@ -49,6 +50,17 @@ pub const NEEDS_ARTIFACTS: &str =
 /// A task is abandoned after its worker vanishes this many times. Guards
 /// against a command that reliably crashes the machine running it.
 pub const MAX_LOSSES: u32 = 5;
+
+/// A service replica that ran at least this long before exiting is
+/// restarted after the shortest wait; shorter runs double the wait.
+pub const STABLE_RUN: Duration = Duration::from_secs(60);
+
+/// Wait before restarting a replica that exited `streak` times in a row
+/// after short runs: 1 s, 2 s, 4 s, ... up to `max_secs`.
+pub fn restart_backoff(streak: u32, max_secs: u64) -> Duration {
+    let secs = 1u64.checked_shl(streak.min(20)).unwrap_or(u64::MAX);
+    Duration::from_secs(secs.min(max_secs.max(1)))
+}
 
 /// Milliseconds since the UNIX epoch, as stored in [`Job::created_unix_ms`].
 pub fn now_unix_ms() -> u64 {
@@ -91,6 +103,12 @@ pub struct Task {
     pub lease: Lease,
     /// Last accepted result (boxed: most tasks of a huge queue have none).
     pub last: Option<Box<TaskResult>>,
+    /// Service replicas: health of the current run, as its worker reported.
+    pub replica: Option<ReplicaState>,
+    /// Service replicas: `host:port` of the current run.
+    pub endpoint: Option<String>,
+    /// Service replicas: exits in a row after short runs (restart backoff).
+    pub crash_streak: u32,
 }
 
 impl Task {
@@ -103,6 +121,9 @@ impl Task {
             worker: None,
             lease: 0,
             last: None,
+            replica: None,
+            endpoint: None,
+            crash_streak: 0,
         }
     }
 
@@ -243,6 +264,23 @@ impl Job {
             blocked_reasons: Vec::new(),
             depends_on: self.spec.dependencies(),
             cancel_reason: self.cancel_reason.clone(),
+            service: self.spec.service.is_some(),
+            endpoints: self
+                .tasks
+                .iter()
+                .filter(|t| {
+                    t.status == TaskStatus::Running && t.replica == Some(ReplicaState::Ready)
+                })
+                .filter_map(|t| t.endpoint.clone())
+                .collect(),
+            restarts: if self.spec.service.is_some() {
+                self.tasks
+                    .iter()
+                    .map(|t| t.attempts)
+                    .fold(0, u32::saturating_add)
+            } else {
+                0
+            },
         }
     }
 
@@ -329,6 +367,9 @@ pub struct Worker {
     /// GPU indices reserved by the tasks in `inflight` (their union; no
     /// index is ever held by two tasks).
     pub busy_gpus: BTreeSet<u32>,
+    /// Address service clients reach this worker at (its connection's IP),
+    /// used for replica endpoints.
+    pub host: Option<String>,
 }
 
 impl Worker {
@@ -524,6 +565,9 @@ pub struct Scheduler {
     /// Pending-queue elements examined by `schedule` (cost probe for tests
     /// and metrics; never reset).
     queue_touches: u64,
+    /// Service replicas waiting out their restart backoff: `Pending`, but
+    /// not in their job's queue until the time passes.
+    delayed: BTreeSet<(Instant, JobId, usize)>,
 }
 
 impl Default for Scheduler {
@@ -568,6 +612,47 @@ fn validate_new(spec: &JobSpec) -> Result<Vec<i64>, String> {
     if spec.vram_mb > 0 && spec.gpus == 0 {
         return Err("a VRAM requirement (--vram) needs --gpus of at least 1".into());
     }
+    if let Some(svc) = &spec.service {
+        if spec.task_count() > MAX_REPLICAS as u64 {
+            return Err(format!("at most {MAX_REPLICAS} replicas per service"));
+        }
+        if spec.timeout_secs.is_some() {
+            return Err("a service has no timeout: its replicas run until stopped".into());
+        }
+        if !spec.collect.is_empty() {
+            return Err("a service cannot collect outputs (--collect)".into());
+        }
+        if let Some(h) = &svc.health {
+            let text = match &h.probe {
+                Probe::Http { path } => {
+                    if !path.starts_with('/')
+                        || path.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        return Err(format!("invalid health check path {path:?}"));
+                    }
+                    path.as_str()
+                }
+                Probe::Exec { command } => {
+                    if command.trim().is_empty() {
+                        return Err("the health check command is empty".into());
+                    }
+                    command.as_str()
+                }
+                Probe::Tcp => "",
+            };
+            if text.len() > MAX_PROBE_LEN {
+                return Err(format!("health check longer than {MAX_PROBE_LEN} bytes"));
+            }
+            if !svc.port && !matches!(h.probe, Probe::Exec { .. }) {
+                return Err("an http or tcp health check needs --port".into());
+            }
+            if h.interval_secs == 0 || h.timeout_secs == 0 || h.failure_threshold == 0 {
+                return Err(
+                    "health check interval, timeout and threshold must be at least 1".into(),
+                );
+            }
+        }
+    }
     validate(spec)
 }
 
@@ -579,6 +664,7 @@ fn node_eligible(n: &NodeInfo, spec: &JobSpec) -> bool {
         && spec.require_tags.iter().all(|t| n.tags.contains(t))
         && (!spec.uses_artifacts() || n.has_feature(features::ARTIFACTS))
         && (spec.gpus == 0 || gpus_fitting(n, spec) >= spec.gpus as usize)
+        && (spec.service.is_none() || n.has_feature(features::SERVICES))
 }
 
 /// Human-readable GPU requirement of `spec`, e.g. `2 gpus with 16000 MiB
@@ -705,6 +791,7 @@ impl Scheduler {
             next_job: next_job.max(1),
             next_lease: next_lease.max(1),
             queue_touches: 0,
+            delayed: BTreeSet::new(),
         }
     }
 
@@ -758,8 +845,66 @@ impl Scheduler {
                 completed: 0,
                 failed: 0,
                 busy_gpus: BTreeSet::new(),
+                host: None,
             },
         );
+    }
+
+    /// Records the address service clients reach worker `id` at (an IP
+    /// address, as the coordinator sees its connection).
+    pub fn set_worker_host(&mut self, id: WorkerId, ip: std::net::IpAddr) {
+        if let Some(w) = self.workers.get_mut(&id) {
+            w.host = Some(match ip {
+                std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                    Some(v4) => v4.to_string(),
+                    None => format!("[{v6}]"),
+                },
+                v4 => v4.to_string(),
+            });
+        }
+    }
+
+    /// Applies a worker's report on a replica's health. Like a result, it
+    /// counts only from the worker holding that replica under `lease`.
+    /// Returns true if anything changed.
+    pub fn set_replica_status(
+        &mut self,
+        from: WorkerId,
+        job: JobId,
+        slot: usize,
+        lease: Lease,
+        state: ReplicaState,
+        port: Option<u16>,
+    ) -> bool {
+        let Some(w) = self.workers.get(&from) else {
+            return false;
+        };
+        let Some(j) = self.jobs.get_mut(&job) else {
+            return false;
+        };
+        if j.spec.service.is_none() {
+            return false;
+        }
+        let Some(t) = j.tasks.get_mut(slot) else {
+            return false;
+        };
+        if t.worker != Some(from) || t.lease != lease || t.status != TaskStatus::Running {
+            return false;
+        }
+        let endpoint = match (port, &w.host) {
+            (Some(p), Some(h)) => Some(format!("{h}:{p}")),
+            _ => t.endpoint.clone(),
+        };
+        let changed = t.replica != Some(state) || t.endpoint != endpoint;
+        t.replica = Some(state);
+        t.endpoint = endpoint;
+        changed
+    }
+
+    /// When the next delayed replica restart is due, if any. The caller
+    /// should run [`Self::schedule`] then.
+    pub fn next_restart_due(&self) -> Option<Instant> {
+        self.delayed.first().map(|&(at, _, _)| at)
     }
 
     /// Removes a worker, frees everything it held and puts its running tasks
@@ -787,7 +932,10 @@ impl Scheduler {
             job.unhold(slot);
             if job.tasks[slot].status == TaskStatus::Running {
                 job.tasks[slot].losses += 1;
-                if job.tasks[slot].losses >= MAX_LOSSES {
+                job.tasks[slot].replica = None;
+                job.tasks[slot].endpoint = None;
+                // A service keeps its replicas whatever happens to workers.
+                if job.tasks[slot].losses >= MAX_LOSSES && job.spec.service.is_none() {
                     job.set_status(slot, TaskStatus::Failed);
                 } else if job.cancelled {
                     job.set_status(slot, TaskStatus::Cancelled);
@@ -1153,6 +1301,15 @@ impl Scheduler {
         while let Some(slot) = job.pending.pop_front() {
             job.set_status(slot, TaskStatus::Cancelled);
         }
+        if job.spec.service.is_some() {
+            // Replicas waiting out a restart backoff are pending but not
+            // queued; their `delayed` entries are skipped once cancelled.
+            for slot in 0..job.tasks.len() {
+                if job.tasks[slot].status == TaskStatus::Pending {
+                    job.set_status(slot, TaskStatus::Cancelled);
+                }
+            }
+        }
         self.ready.remove(&id);
         let mut aborts = Vec::new();
         if job.held > 0 {
@@ -1210,6 +1367,29 @@ impl Scheduler {
             job.tasks[slot].last = Some(Box::new(r));
             return Completion::Released;
         }
+        if let Some(svc) = &job.spec.service {
+            // A replica that exits, however it exits, is started again.
+            if r.success {
+                w.completed += 1;
+            } else {
+                w.failed += 1;
+            }
+            let t = &mut job.tasks[slot];
+            t.attempts = t.attempts.saturating_add(1);
+            t.replica = None;
+            t.endpoint = None;
+            if r.duration_ms >= STABLE_RUN.as_millis() as u64 {
+                t.crash_streak = 0;
+            } else {
+                t.crash_streak = t.crash_streak.saturating_add(1);
+            }
+            // 1 s after a stable run or a first quick exit, then doubling.
+            let wait = restart_backoff(t.crash_streak.saturating_sub(1), svc.max_backoff_secs);
+            t.last = Some(Box::new(r));
+            job.set_status(slot, TaskStatus::Pending);
+            self.delayed.insert((Instant::now() + wait, job.id, slot));
+            return Completion::Accepted;
+        }
         if r.success {
             w.completed += 1;
             job.set_status(slot, TaskStatus::Succeeded);
@@ -1254,6 +1434,20 @@ impl Scheduler {
     /// workers)` and it returns immediately when no worker has a free slot;
     /// queue length does not matter.
     pub fn schedule(&mut self) -> Vec<Assignment> {
+        let now = Instant::now();
+        while let Some(&first) = self.delayed.first() {
+            if first.0 > now {
+                break;
+            }
+            self.delayed.pop_first();
+            let (_, job_id, slot) = first;
+            if let Some(job) = self.jobs.get_mut(&job_id) {
+                if !job.cancelled && job.tasks[slot].status == TaskStatus::Pending {
+                    job.pending.push_back(slot);
+                    self.ready.insert(job_id);
+                }
+            }
+        }
         let mut out = Vec::new();
         let mut free: u64 = self.workers.values().map(|w| w.free_slots() as u64).sum();
         let mut cursor = Bound::Unbounded;
@@ -1302,6 +1496,8 @@ impl Scheduler {
                 let task = &mut job.tasks[slot];
                 task.worker = Some(wid);
                 task.lease = lease;
+                task.replica = None;
+                task.endpoint = None;
                 let spec = &job.spec;
                 out.push(Assignment {
                     worker: wid,
@@ -1320,6 +1516,7 @@ impl Scheduler {
                         collect: spec.collect.clone(),
                         max_output_bytes: spec.max_output_bytes,
                         gpus,
+                        service: spec.service.clone(),
                     },
                 });
             }
@@ -1583,6 +1780,11 @@ impl Scheduler {
             .by_ref()
             .take(limit)
             .map(|(slot, t)| TaskView {
+                replica: t.replica.filter(|_| t.status == TaskStatus::Running),
+                endpoint: t
+                    .endpoint
+                    .clone()
+                    .filter(|_| t.status == TaskStatus::Running),
                 slot,
                 index: t.index,
                 status: t.status,
@@ -1665,6 +1867,7 @@ mod tests {
             vram_mb: 0,
             after: vec![],
             inputs_from: vec![],
+            service: None,
         }
     }
 
@@ -1691,6 +1894,153 @@ mod tests {
             s.complete(a.worker, result(a, success)),
             Completion::Accepted
         );
+    }
+
+    fn service(n: i64) -> JobSpec {
+        JobSpec {
+            service: Some(crate::protocol::ServiceSpec {
+                port: true,
+                health: None,
+                max_backoff_secs: 300,
+            }),
+            max_attempts: 1,
+            ..job(n)
+        }
+    }
+
+    fn service_node(name: &str, slots: u32) -> NodeInfo {
+        let mut n = node(name, slots, 1024, &[]);
+        n.features.push(features::SERVICES.into());
+        n
+    }
+
+    #[test]
+    fn service_replicas_restart_with_backoff_and_stop_when_cancelled() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, service_node("a", 4));
+        let (id, n) = s.submit(service(2)).unwrap();
+        assert_eq!(n, 2);
+        let a = s.schedule();
+        assert_eq!(a.len(), 2);
+        assert!(a.iter().all(|x| x.task.service.is_some()));
+        // A replica that exits, even successfully, is not finished: it waits
+        // out its backoff, then runs again with a new lease.
+        accept(&mut s, &a[0], true);
+        check_invariants(&s);
+        let v = s.job(id).unwrap().view();
+        assert!(!v.finished && v.service);
+        assert_eq!((v.pending, v.running, v.restarts), (1, 1, 1));
+        assert!(s.schedule().is_empty(), "restarted before its backoff");
+        let due = s.next_restart_due().unwrap();
+        assert!(due > Instant::now() && due <= Instant::now() + Duration::from_secs(1));
+        // Let the backoff pass.
+        let entry = s.delayed.pop_first().unwrap();
+        s.delayed.insert((Instant::now(), entry.1, entry.2));
+        let again = s.schedule();
+        assert_eq!(again.len(), 1);
+        assert!(again[0].task.lease > a[0].task.lease);
+        check_invariants(&s);
+        // A second quick exit doubles the wait.
+        accept(&mut s, &again[0], false);
+        let due = s.next_restart_due().unwrap();
+        assert!(due > Instant::now() + Duration::from_millis(1500));
+        // Stopping cancels the waiting replica and kills the running one.
+        let aborts = s.cancel(id).unwrap();
+        assert_eq!(aborts.len(), 1);
+        check_invariants(&s);
+        s.complete(a[1].worker, result(&a[1], false));
+        assert!(s.job(id).unwrap().is_finished());
+        assert!(s.schedule().is_empty());
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn restart_backoff_doubles_up_to_the_cap() {
+        assert_eq!(restart_backoff(0, 300), Duration::from_secs(1));
+        assert_eq!(restart_backoff(3, 300), Duration::from_secs(8));
+        assert_eq!(restart_backoff(30, 300), Duration::from_secs(300));
+        assert_eq!(restart_backoff(5, 0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn replicas_survive_any_number_of_worker_losses() {
+        let mut s = Scheduler::new();
+        let (id, _) = s.submit(service(1)).unwrap();
+        for i in 0..(MAX_LOSSES + 2) as u64 {
+            s.add_worker(i, service_node("w", 1));
+            assert_eq!(s.schedule().len(), 1);
+            assert_eq!(s.remove_worker(i), 1, "loss {i} requeues the replica");
+        }
+        assert_eq!(s.job(id).unwrap().view().pending, 1);
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn services_need_service_workers() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("old", 4, 1024, &[]));
+        let (id, _) = s.submit(service(1)).unwrap();
+        assert!(s.schedule().is_empty(), "a 1.2 worker cannot run a replica");
+        assert!(!s.job_blocked_reasons(id).is_empty());
+        s.add_worker(2, service_node("new", 4));
+        assert_eq!(s.schedule()[0].worker, 2);
+    }
+
+    #[test]
+    fn replica_status_is_lease_fenced_and_builds_endpoints() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, service_node("a", 4));
+        s.set_worker_host(1, "::ffff:10.0.0.5".parse().unwrap());
+        let (id, _) = s.submit(service(1)).unwrap();
+        let a = s.schedule().remove(0);
+        let t = &a.task;
+        assert!(!s.set_replica_status(2, id, 0, t.lease, ReplicaState::Ready, Some(8080)));
+        assert!(!s.set_replica_status(1, id, 0, t.lease + 1, ReplicaState::Ready, Some(8080)));
+        assert!(s.set_replica_status(1, id, 0, t.lease, ReplicaState::Starting, Some(8080)));
+        assert!(
+            s.job(id).unwrap().view().endpoints.is_empty(),
+            "not ready yet"
+        );
+        assert!(s.set_replica_status(1, id, 0, t.lease, ReplicaState::Ready, None));
+        assert_eq!(s.job(id).unwrap().view().endpoints, vec!["10.0.0.5:8080"]);
+        assert!(s.set_replica_status(1, id, 0, t.lease, ReplicaState::Unhealthy, None));
+        assert!(s.job(id).unwrap().view().endpoints.is_empty());
+        // Plain jobs ignore replica reports.
+        let (plain, _) = s.submit(job(1)).unwrap();
+        let p = s.schedule().remove(0);
+        assert!(!s.set_replica_status(1, plain, 0, p.task.lease, ReplicaState::Ready, Some(1)));
+    }
+
+    #[test]
+    fn service_specs_are_validated() {
+        let mut s = Scheduler::new();
+        let mut bad = service(MAX_REPLICAS as i64 + 1);
+        assert!(s.submit(bad.clone()).unwrap_err().contains("replicas"));
+        bad = service(1);
+        bad.timeout_secs = Some(5);
+        assert!(s.submit(bad).unwrap_err().contains("timeout"));
+        let mut bad = service(1);
+        bad.service.as_mut().unwrap().health = Some(crate::protocol::HealthCheck {
+            probe: Probe::Http {
+                path: "/x\r\nEvil: 1".into(),
+            },
+            interval_secs: 5,
+            timeout_secs: 3,
+            failure_threshold: 3,
+            start_period_secs: 0,
+        });
+        assert!(s.submit(bad).unwrap_err().contains("path"));
+        let mut bad = service(1);
+        let svc = bad.service.as_mut().unwrap();
+        svc.port = false;
+        svc.health = Some(crate::protocol::HealthCheck {
+            probe: Probe::Tcp,
+            interval_secs: 5,
+            timeout_secs: 3,
+            failure_threshold: 3,
+            start_period_secs: 0,
+        });
+        assert!(s.submit(bad).unwrap_err().contains("--port"));
     }
 
     /// Checks every structural invariant of the scheduler. Used by the unit
@@ -1774,7 +2124,21 @@ mod tests {
                 assert!(queued.insert(slot), "slot queued twice");
                 assert_eq!(job.tasks[slot].status, TaskStatus::Pending);
             }
-            assert_eq!(queued.len(), job.count(TaskStatus::Pending));
+            // Service replicas waiting out a restart backoff are pending but
+            // not queued; each is in `delayed` once.
+            let waiting: HashSet<usize> = s
+                .delayed
+                .iter()
+                .filter(|&&(_, j, slot)| {
+                    j == job.id && job.tasks[slot].status == TaskStatus::Pending
+                })
+                .map(|&(_, _, slot)| slot)
+                .collect();
+            assert!(
+                waiting.is_disjoint(&queued),
+                "replica both queued and delayed"
+            );
+            assert_eq!(queued.len() + waiting.len(), job.count(TaskStatus::Pending));
             assert_eq!(
                 s.ready.contains(&job.id),
                 !job.pending.is_empty() && job.runnable()

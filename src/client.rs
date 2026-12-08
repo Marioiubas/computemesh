@@ -196,6 +196,17 @@ impl Client {
         Ok(())
     }
 
+    /// Fails unless the coordinator announced the `services` feature: an
+    /// older coordinator would run a service once, as a plain job.
+    pub fn require_services(&self) -> Result<()> {
+        if !self.supports(features::SERVICES) {
+            bail!(
+                "this coordinator does not support services; it must run ComputeMesh 1.3 or newer"
+            );
+        }
+        Ok(())
+    }
+
     /// Fails unless the coordinator announced the `dependencies` feature:
     /// an older coordinator would drop `after` / `inputs_from` and run the
     /// job at once, before its dependencies finished.

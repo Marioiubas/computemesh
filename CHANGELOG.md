@@ -8,6 +8,32 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+
+- **Services** ([docs/services.md](docs/services.md)): `cmesh service
+  run|list|stop`.
+  - Replicas are long-running processes. When one exits it is started again,
+    with exponential backoff, until the service is stopped.
+  - Each replica can get a free port (`--port`), which gives it an endpoint
+    (`worker:port`).
+  - Health checks (`--health http:/path|tcp|exec:<command>`) control whether
+    a replica is listed as an endpoint, and restart a replica that keeps
+    failing.
+  - Replicas use the same placement and resource reservations as tasks:
+    `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.
+- **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model
+  with `llama-server`. The model is shipped to the worker, and readiness comes
+  from `/health`.
+- Protocol:
+  - a `services` feature
+  - `JobSpec.service`
+  - `TaskSpec.service`
+  - the `ReplicaStatus` message
+  - the `JobView.service`, `JobView.endpoints` and `JobView.restarts` fields
+  - the `TaskView.replica` and `TaskView.endpoint` fields
+
+  Older clients, coordinators and workers are unaffected.
+
 ## [1.2.1] - 2026-12-08
 
 **Security fixes.** No protocol or database changes; 1.2.0 workers, clients

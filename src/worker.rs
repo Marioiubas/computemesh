@@ -258,6 +258,10 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
     if !cfg.info.has_feature(features::GPUS) {
         cfg.info.features.push(features::GPUS.into());
     }
+    // 1.3: every worker can run service replicas (ports, health checks).
+    if !cfg.info.has_feature(features::SERVICES) {
+        cfg.info.features.push(features::SERVICES.into());
+    }
     let local = match &cfg.state_dir {
         Some(dir) => {
             let dir = dir.clone();
@@ -423,14 +427,50 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                 break;
             }
             m = in_rx.recv() => match m.inspect(|_| last_inbound = Instant::now()) {
-                Some(Msg::Assign { task }) => {
+                Some(Msg::Assign { mut task }) => {
                     debug!(job = task.job, index = task.index, attempt = task.attempt, lease = task.lease, "running task");
                     let key = (task.job, task.slot, task.lease);
-                    let h = if task.uses_workspace() {
-                        running.spawn(run_workspace_task(task.clone(), name.clone(), ctx.clone()))
-                    } else {
-                        let (t, n) = (task.clone(), name.clone());
-                        running.spawn(async move { (run_task(t, n).await, None) })
+                    // Service replicas (1.3) get a port and a health checker
+                    // that can kill them.
+                    let svc = task.service.clone();
+                    let port = match &svc {
+                        Some(s) if s.port => match crate::service::assign_port(&mut task) {
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                let mut r = TaskResult::for_task(&task, name.clone());
+                                r.error = Some(format!("failed to start: no free port: {e}"));
+                                if out_tx.send(Msg::TaskDone { result: r }).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        },
+                        _ => None,
+                    };
+                    let (kill_tx, kill_rx) = match svc {
+                        Some(_) => {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            (Some(tx), Some(rx))
+                        }
+                        None => (None, None),
+                    };
+                    let run: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>> =
+                        if task.uses_workspace() {
+                            Box::pin(run_workspace_task(task.clone(), name.clone(), ctx.clone(), kill_rx))
+                        } else {
+                            let (t, n) = (task.clone(), name.clone());
+                            Box::pin(async move { (run_task_killable(t, n, kill_rx).await, None) })
+                        };
+                    let h = match (svc, kill_tx) {
+                        (Some(svc), Some(kill)) => running.spawn(crate::service::supervise(
+                            run,
+                            task.clone(),
+                            svc,
+                            port,
+                            out_tx.clone(),
+                            kill,
+                        )),
+                        _ => running.spawn(run),
                     };
                     handles.insert(key, (h, task));
                 }
@@ -508,7 +548,7 @@ async fn wait_stop(stop: Option<tokio::sync::watch::Receiver<bool>>) {
     }
 }
 
-fn shell(command: &str) -> Command {
+pub(crate) fn shell(command: &str) -> Command {
     #[cfg(windows)]
     {
         // Pass the command to cmd verbatim. Rust's default argument quoting
@@ -564,7 +604,7 @@ async fn read_tail<R: AsyncRead + Unpin>(mut r: R) -> String {
 /// same list for non-CUDA tools. Both override any inherited or job value.
 /// Tasks without a GPU reservation see the environment unchanged (no
 /// isolation: they could still open any device).
-fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
+pub(crate) fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
     for (k, _) in std::env::vars_os() {
         // Lossy is fine: only the ASCII prefix matters.
         if is_reserved_env(&k.to_string_lossy()) {
@@ -577,6 +617,9 @@ fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
         } else {
             cmd.env(k, v);
         }
+    }
+    if let Some(port) = crate::service::task_port(task) {
+        cmd.env("CMESH_PORT", port);
     }
     cmd.env("CMESH_JOB", task.job.to_string())
         .env("CMESH_TASK_INDEX", task.index.to_string())
@@ -596,10 +639,20 @@ fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
 }
 
 pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
+    run_task_killable(task, worker, None).await
+}
+
+/// [`run_task`] that also ends when `kill` fires (a service replica whose
+/// health check failed); the message becomes the result's error.
+pub(crate) async fn run_task_killable(
+    task: TaskSpec,
+    worker: String,
+    kill: Option<tokio::sync::oneshot::Receiver<String>>,
+) -> TaskResult {
     let deadline = task
         .timeout_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
-    run_process(&task, worker, None, deadline).await
+    run_process(&task, worker, None, deadline, kill).await
 }
 
 /// Runs the task's command, in `cwd` if given (else the job's `cwd`),
@@ -609,6 +662,7 @@ async fn run_process(
     worker: String,
     cwd: Option<&Path>,
     deadline: Option<Instant>,
+    kill: Option<tokio::sync::oneshot::Receiver<String>>,
 ) -> TaskResult {
     let start = Instant::now();
     let mut result = TaskResult::for_task(task, worker);
@@ -676,13 +730,33 @@ async fn run_process(
         let (status, out, err) = tokio::join!(child.wait(), read_tail(stdout), read_tail(stderr));
         (status, out, err)
     };
-    let outcome = match deadline {
-        Some(d) => tokio::time::timeout_at(d.into(), work).await.ok(),
-        None => Some(work.await),
+    let timed_out = async {
+        match deadline {
+            Some(d) => {
+                tokio::time::sleep_until(d.into()).await;
+                format!("timed out after {}s", task.timeout_secs.unwrap_or(0))
+            }
+            None => std::future::pending().await,
+        }
+    };
+    // A dropped sender (the health checker finished) never kills.
+    let killed = async {
+        match kill {
+            Some(rx) => match rx.await {
+                Ok(why) => why,
+                Err(_) => std::future::pending().await,
+            },
+            None => std::future::pending().await,
+        }
+    };
+    let outcome = tokio::select! {
+        r = work => Ok(r),
+        why = timed_out => Err(why),
+        why = killed => Err(why),
     };
 
     match outcome {
-        Some((status, out, err)) => {
+        Ok((status, out, err)) => {
             group.disarm();
             result.stdout_tail = out;
             result.stderr_tail = err;
@@ -697,13 +771,10 @@ async fn run_process(
                 Err(e) => result.error = Some(format!("wait failed: {e}")),
             }
         }
-        None => {
+        Err(why) => {
             drop(group);
             let _ = child.kill().await;
-            result.error = Some(format!(
-                "timed out after {}s",
-                task.timeout_secs.unwrap_or(0)
-            ));
+            result.error = Some(why);
         }
     }
     result.duration_ms = start.elapsed().as_millis() as u64;
@@ -720,6 +791,7 @@ async fn run_workspace_task(
     task: TaskSpec,
     worker: String,
     ctx: Option<Arc<TaskCtx>>,
+    kill: Option<tokio::sync::oneshot::Receiver<String>>,
 ) -> (TaskResult, Option<WorkspaceGuard>) {
     let start = Instant::now();
     let deadline = task.timeout_secs.map(|s| start + Duration::from_secs(s));
@@ -837,7 +909,7 @@ async fn run_workspace_task(
         }
     }
 
-    result = run_process(&task, worker, Some(&ws), deadline).await;
+    result = run_process(&task, worker, Some(&ws), deadline, kill).await;
     if result.success && !task.collect.is_empty() {
         match within(
             deadline,
@@ -994,7 +1066,7 @@ async fn upload_outputs(
 /// (held by every blocking step that writes into the workspace), retries the
 /// removal briefly while a killed process may still finish a write, and
 /// unpins twice, the second time after any in-flight pin has landed.
-struct WorkspaceGuard {
+pub(crate) struct WorkspaceGuard {
     path: PathBuf,
     keep: bool,
     store: BlobStore,
@@ -1349,6 +1421,7 @@ mod tests {
             collect: vec![],
             max_output_bytes: None,
             gpus: vec![],
+            service: None,
         }
     }
 

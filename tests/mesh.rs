@@ -92,6 +92,7 @@ fn job(command: &str, n: i64) -> JobSpec {
         vram_mb: 0,
         after: vec![],
         inputs_from: vec![],
+        service: None,
     }
 }
 
@@ -1541,4 +1542,118 @@ async fn a_worker_token_has_one_live_session() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(sessions);
+}
+
+fn service(
+    command: &str,
+    replicas: i64,
+    health: Option<computemesh::protocol::HealthCheck>,
+) -> JobSpec {
+    JobSpec {
+        start: 0,
+        end: replicas - 1,
+        max_attempts: 1,
+        service: Some(computemesh::protocol::ServiceSpec {
+            port: true,
+            health,
+            max_backoff_secs: 1,
+        }),
+        ..job(command, 1)
+    }
+}
+
+/// 1.3 services end to end: replicas get a port and an endpoint, a replica
+/// that exits is started again, one that fails its health check is killed
+/// and started again, and stopping the service ends it for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn services_restart_report_endpoints_and_stop() {
+    let m = coordinator(Duration::from_secs(2)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().display();
+    let _w = spawn_worker(&m, node("w", 4, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+
+    // Two replicas, ready at once (no health check): endpoints are the
+    // worker's address and each replica's port, which it also sees as
+    // {port}, PORT and CMESH_PORT.
+    let (a, n) = c
+        .submit(service(
+            &format!("echo {{port}} $PORT $CMESH_PORT > {d}/port-{{i}}; exec sleep 1000"),
+            2,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    wait_until(&mut c, a, Duration::from_secs(10), |v| {
+        v.endpoints.len() == 2
+    })
+    .await;
+    let v = c.job(a).await.unwrap();
+    assert!(v.service && !v.finished);
+    for (i, ep) in v.endpoints.iter().enumerate() {
+        let port = ep.strip_prefix("127.0.0.1:").expect("worker address");
+        let seen = std::fs::read_to_string(format!("{d}/port-{i}")).unwrap_or_default();
+        assert!(
+            v.endpoints
+                .iter()
+                .any(|e| seen.trim() == format!("{p} {p} {p}", p = &e[10..])),
+            "replica {i} saw {seen:?}, endpoints {:?} ({port})",
+            v.endpoints
+        );
+    }
+
+    // A replica that keeps exiting is started again (backoff capped at 1 s).
+    let (b, _) = c
+        .submit(service(&format!("echo x >> {d}/starts; exit 1"), 1, None))
+        .await
+        .unwrap();
+    wait_until(&mut c, b, Duration::from_secs(15), |v| v.restarts >= 3).await;
+    assert!(
+        std::fs::read_to_string(format!("{d}/starts"))
+            .unwrap()
+            .lines()
+            .count()
+            >= 3
+    );
+
+    // A replica failing its health check is killed and started again.
+    let check = computemesh::protocol::HealthCheck {
+        probe: computemesh::protocol::Probe::Exec {
+            command: format!("test -e {d}/healthy"),
+        },
+        interval_secs: 1,
+        timeout_secs: 1,
+        failure_threshold: 2,
+        start_period_secs: 0,
+    };
+    let (h, _) = c
+        .submit(service("exec sleep 1000", 1, Some(check)))
+        .await
+        .unwrap();
+    wait_until(&mut c, h, Duration::from_secs(20), |v| v.restarts >= 1).await;
+    let (_, tasks, _) = c.job_tasks(h, false, false, None).await.unwrap();
+    let err = tasks[0]
+        .last
+        .as_ref()
+        .and_then(|r| r.error.clone())
+        .unwrap_or_default();
+    assert!(err.contains("health check failed"), "{err}");
+    assert!(c.job(h).await.unwrap().endpoints.is_empty());
+    // Once the check passes, the replica becomes an endpoint.
+    std::fs::write(format!("{d}/healthy"), b"").unwrap();
+    wait_until(&mut c, h, Duration::from_secs(20), |v| {
+        v.endpoints.len() == 1
+    })
+    .await;
+
+    // Stopping ends a service for good: its replicas are killed.
+    for id in [a, b, h] {
+        c.cancel(id).await.unwrap();
+        let (v, _) = wait_done(&mut c, id, Duration::from_secs(10)).await;
+        assert!(v.finished && v.endpoints.is_empty(), "{v:?}");
+    }
+    let w = c.status().await.unwrap().0;
+    assert_eq!(w[0].busy_slots, 0, "replicas still hold slots");
 }

@@ -368,6 +368,7 @@ See [examples/pipeline](examples/pipeline) and
 | `cmesh token create\|list\|revoke` | Per-worker tokens | `create [--name NAME] [--expires 30d]` (prints the token once), `list`, `revoke <ID\|NAME>` |
 | `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (shared or per-worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces`, `--gpus N\|none`, `--gpu-ids 0,2` |
 | `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--gpus`, `--vram` (MiB), `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G), `--after JOB`, `--inputs-from JOB` |
+| `cmesh service run\|list\|stop` | Long-running, health-checked replicas (1.3, [docs/services.md](docs/services.md)) | `-r/--replicas`, `--port`, `--health http:/path\|tcp\|exec:CMD`, `--start-period` (60), `--runtime llama.cpp --model FILE`, plus `--cpus`, `--mem`, `--gpus`, `--vram`, `--require`, `--input`, `-e` |
 | `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
 | `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |
 | `cmesh status` | Workers and jobs, and why stuck jobs wait | |

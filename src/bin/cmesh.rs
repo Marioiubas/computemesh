@@ -276,6 +276,12 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Run, list and stop services: long-running replicas that are
+    /// restarted when they exit and health-checked (1.3).
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
     /// Inspect or clean the coordinator's artifact store.
     Artifacts {
         #[command(subcommand)]
@@ -314,6 +320,85 @@ enum Cmd {
     },
     /// Cancel a job: drop its pending tasks and kill its running ones.
     Cancel {
+        #[command(flatten)]
+        conn: Conn,
+        id: u64,
+    },
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run
+enum ServiceCmd {
+    /// Start a service. Each replica runs COMMAND (or a model server, with
+    /// --runtime) until `cmesh service stop`; one that exits or fails its
+    /// health check is started again.
+    Run {
+        #[command(flatten)]
+        conn: Conn,
+        #[arg(short, long)]
+        name: Option<String>,
+        /// Number of replicas.
+        #[arg(short, long, default_value_t = 1)]
+        replicas: u32,
+        /// Give each replica a free port: `{port}` in the command, PORT and
+        /// CMESH_PORT in its environment. Its endpoint is worker:port.
+        #[arg(long)]
+        port: bool,
+        /// Health check: http:/path, tcp or exec:<command>.
+        #[arg(long, value_name = "CHECK")]
+        health: Option<String>,
+        /// Seconds a replica may take to start before failed checks count.
+        #[arg(long, default_value_t = 60)]
+        start_period: u64,
+        /// Seconds between health checks.
+        #[arg(long, default_value_t = 5)]
+        health_interval: u64,
+        /// Failed checks in a row that restart a replica.
+        #[arg(long, default_value_t = 3)]
+        health_threshold: u32,
+        /// Longest wait between restarts of a crashing replica, in seconds.
+        #[arg(long, default_value_t = 300)]
+        max_backoff: u64,
+        /// Serve a model with this runtime (llama.cpp); sets the command,
+        /// port and health check. Needs --model.
+        #[arg(long, requires = "model")]
+        runtime: Option<String>,
+        /// Model file for --runtime; shipped to the replicas' workers.
+        #[arg(long, requires = "runtime")]
+        model: Option<PathBuf>,
+        /// Slots each replica occupies.
+        #[arg(long, default_value_t = 1)]
+        cpus: u32,
+        /// Memory (MiB) reserved per replica.
+        #[arg(long, default_value_t = 0)]
+        mem: u64,
+        /// Whole GPUs reserved per replica.
+        #[arg(long, default_value_t = 0)]
+        gpus: u32,
+        /// Minimum VRAM (MiB) of every GPU given to a replica.
+        #[arg(long, value_name = "MiB", default_value_t = 0)]
+        vram: u64,
+        /// Only run on workers that have this tag (repeatable).
+        #[arg(long = "require")]
+        require_tags: Vec<String>,
+        /// Extra environment variables, KEY=VALUE (repeatable).
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        /// Upload a file or directory into every replica's workspace
+        /// (PATH[:DEST], repeatable).
+        #[arg(long = "input", value_name = "PATH[:DEST]")]
+        inputs: Vec<String>,
+        /// The replica command (with --runtime: extra server arguments).
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// List services, their replicas and endpoints.
+    List {
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Stop a service: kill its replicas and never restart them.
+    Stop {
         #[command(flatten)]
         conn: Conn,
         id: u64,
@@ -620,6 +705,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 vram_mb: vram,
                 after,
                 inputs_from,
+                service: None,
             };
             let mut job = job;
             if vram > 0 && gpus == 0 {
@@ -809,6 +895,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let mut client = connect(&conn).await?;
             wait_job(&mut client, id).await
         }
+        Cmd::Service { cmd } => service_cmd(cmd).await,
         Cmd::Cancel { conn, id } => {
             let mut client = connect(&conn).await?;
             client.cancel(id).await?;
@@ -1005,6 +1092,160 @@ async fn upload_inputs(
 /// coordinator then returns the job if the first attempt was committed,
 /// instead of creating a second one. Not retried against a 1.0.0
 /// coordinator, which ignores the key.
+fn parse_env(env: &[String]) -> Result<Vec<(String, String)>> {
+    env.iter()
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => Ok((k.to_string(), v.to_string())),
+            None => bail!("--env expects KEY=VALUE, got {kv:?}"),
+        })
+        .collect()
+}
+
+async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
+    match cmd {
+        ServiceCmd::Run {
+            conn,
+            name,
+            replicas,
+            port,
+            health,
+            start_period,
+            health_interval,
+            health_threshold,
+            max_backoff,
+            runtime,
+            model,
+            cpus,
+            mem,
+            gpus,
+            vram,
+            mut require_tags,
+            env,
+            mut inputs,
+            command,
+        } => {
+            if replicas == 0 || replicas as usize > computemesh::protocol::MAX_REPLICAS {
+                bail!(
+                    "--replicas must be 1 to {}",
+                    computemesh::protocol::MAX_REPLICAS
+                );
+            }
+            let (command, service) = match (runtime, model) {
+                (Some(rt), Some(model)) => {
+                    let rt: computemesh::runtime::Runtime =
+                        rt.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+                    let m = computemesh::runtime::model_service(rt, &model, &command)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    inputs.push(m.input);
+                    require_tags.extend(m.require_tag);
+                    (m.command, m.service)
+                }
+                _ => {
+                    if command.is_empty() {
+                        bail!("give the replica command after --, or --runtime and --model");
+                    }
+                    if let Some(warning) = quoting_warning(&command) {
+                        eprintln!("{warning}");
+                    }
+                    let health = health
+                        .map(|h| {
+                            computemesh::protocol::HealthCheck::parse_probe(&h).map(|probe| {
+                                computemesh::protocol::HealthCheck {
+                                    probe,
+                                    interval_secs: health_interval,
+                                    timeout_secs: health_interval.clamp(1, 3),
+                                    failure_threshold: health_threshold,
+                                    start_period_secs: start_period,
+                                }
+                            })
+                        })
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    (
+                        command.join(" "),
+                        computemesh::protocol::ServiceSpec {
+                            port,
+                            health,
+                            max_backoff_secs: max_backoff,
+                        },
+                    )
+                }
+            };
+            let mut job = JobSpec {
+                name: name.unwrap_or_else(|| command.chars().take(40).collect()),
+                command,
+                start: 0,
+                end: i64::from(replicas) - 1,
+                step: 1,
+                cpus,
+                min_mem_mb: 0,
+                mem_mb: mem,
+                require_tags,
+                max_attempts: 1,
+                timeout_secs: None,
+                cwd: None,
+                env: parse_env(&env)?,
+                inputs: None,
+                collect: vec![],
+                max_output_bytes: None,
+                gpus,
+                vram_mb: vram,
+                after: vec![],
+                inputs_from: vec![],
+                service: Some(service),
+            };
+            let mut client = connect(&conn).await?;
+            client.require_services()?;
+            if gpus > 0 {
+                client.require_gpus()?;
+            }
+            if !inputs.is_empty() {
+                client.require_artifacts()?;
+                job.inputs = Some(upload_inputs(&mut client, &inputs).await?);
+            }
+            let (_, id, n) = submit_job(&conn, job, None).await?;
+            println!("started service {id} ({n} replicas); see `cmesh service list`");
+            Ok(0)
+        }
+        ServiceCmd::List { conn } => {
+            let mut client = connect(&conn).await?;
+            let (_, jobs, _) = client.status().await?;
+            let services: Vec<_> = jobs.iter().filter(|j| j.service && !j.finished).collect();
+            if services.is_empty() {
+                println!("no services running");
+                return Ok(0);
+            }
+            println!("  ID     NAME                 READY  RESTARTS  ENDPOINTS");
+            for j in services {
+                println!(
+                    "  {:<6} {:<20} {:>2}/{:<2}  {:>8}  {}",
+                    j.id,
+                    truncate(&j.name, 20),
+                    j.endpoints.len(),
+                    j.total,
+                    j.restarts,
+                    if j.endpoints.is_empty() {
+                        "-".to_string()
+                    } else {
+                        j.endpoints.join(" ")
+                    }
+                );
+                print_blocked(j, "         ");
+            }
+            Ok(0)
+        }
+        ServiceCmd::Stop { conn, id } => {
+            let mut client = connect(&conn).await?;
+            if !client.job(id).await?.service {
+                bail!("job {id} is not a service; use `cmesh cancel`");
+            }
+            client.cancel(id).await?;
+            println!("stopped service {id}");
+            Ok(0)
+        }
+    }
+}
+
 async fn submit_job(
     conn: &Conn,
     job: JobSpec,
@@ -1015,6 +1256,9 @@ async fn submit_job(
     let mut client = connect(conn).await?;
     if job.uses_artifacts() || job.max_output_bytes.is_some() {
         client.require_artifacts()?;
+    }
+    if job.service.is_some() {
+        client.require_services()?;
     }
     if !job.after.is_empty() || !job.inputs_from.is_empty() {
         // An older coordinator would ignore the dependencies and run the
