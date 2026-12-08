@@ -79,6 +79,13 @@ pub mod features {
     /// coordinator without it would ignore those fields and run the job at
     /// once, so clients must refuse to send them to it.
     pub const DEPENDENCIES: &str = "dependencies";
+    /// 1.3 services. From a coordinator: it honours `JobSpec.service`
+    /// (replicas are restarted instead of finishing) and accepts
+    /// `ReplicaStatus`; an older one would run a service as a one-shot
+    /// job, so clients refuse to send services to it. From a worker: it
+    /// allocates ports, runs health checks and reports `ReplicaStatus`, so
+    /// replicas may be placed on it.
+    pub const SERVICES: &str = "services";
 
     /// Everything this build's coordinator supports.
     pub const ALL: &[&str] = &[
@@ -89,6 +96,7 @@ pub mod features {
         GPUS,
         WORKER_TOKENS,
         DEPENDENCIES,
+        SERVICES,
     ];
 }
 
@@ -98,6 +106,12 @@ pub const MAX_GPUS: usize = 64;
 
 /// Longest GPU name kept by the coordinator, in bytes.
 pub const MAX_GPU_NAME: usize = 128;
+
+/// Longest GPU uuid, driver or compute capability kept, in bytes (1.3).
+pub const MAX_GPU_DETAIL: usize = 64;
+
+/// Longest CPU model name kept, in bytes (1.3).
+pub const MAX_CPU_MODEL: usize = 128;
 
 /// Most task slots a worker may claim, whatever it reports (1.2.1). The
 /// coordinator can lower it with `--max-worker-slots`.
@@ -163,6 +177,10 @@ pub struct NodeInfo {
     /// feature). Each device is reserved whole by at most one task.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<GpuInfo>,
+    /// 1.3, informational: the CPU's model name, e.g. `Apple M2 Pro`.
+    /// Absent when unknown and from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_model: Option<String>,
 }
 
 impl NodeInfo {
@@ -223,6 +241,9 @@ impl NodeInfo {
         if self.tags.len() != before {
             changed.push(format!("{} tags dropped", before - self.tags.len()));
         }
+        if let Some(m) = &mut self.cpu_model {
+            truncate_in_place(m, MAX_CPU_MODEL);
+        }
         (!changed.is_empty()).then(|| changed.join(", "))
     }
 
@@ -239,19 +260,30 @@ impl NodeInfo {
         self.gpus.retain(|g| seen.insert(g.index));
         self.gpus.truncate(MAX_GPUS);
         for g in &mut self.gpus {
-            if g.name.len() > MAX_GPU_NAME {
-                let mut end = MAX_GPU_NAME;
-                while !g.name.is_char_boundary(end) {
-                    end -= 1;
-                }
-                g.name.truncate(end);
+            truncate_in_place(&mut g.name, MAX_GPU_NAME);
+            for v in [&mut g.uuid, &mut g.driver, &mut g.compute_capability]
+                .into_iter()
+                .flatten()
+            {
+                truncate_in_place(v, MAX_GPU_DETAIL);
             }
         }
     }
 }
 
+/// Cuts `s` to at most `max` bytes on a character boundary.
+fn truncate_in_place(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
 /// One GPU of a worker.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GpuInfo {
     /// Device index as the vendor tool numbers it (the `nvidia-smi` index,
     /// i.e. PCI bus order). Tasks receive these in `CUDA_VISIBLE_DEVICES`.
@@ -265,6 +297,16 @@ pub struct GpuInfo {
     /// `cuda` (NVIDIA), `metal` (Apple) or `generic` (declared by hand).
     #[serde(default)]
     pub kind: String,
+    /// 1.3, informational: the vendor's stable device id (NVIDIA
+    /// `GPU-…`). Absent when unknown and from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// 1.3, informational: driver version, e.g. `550.54.15`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// 1.3, informational: CUDA compute capability, e.g. `8.9`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_capability: Option<String>,
 }
 
 /// What a client asks the mesh to run.
@@ -334,6 +376,128 @@ pub struct JobSpec {
     /// Devices with unknown VRAM (0, e.g. Apple Silicon) never satisfy it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub vram_mb: u64,
+    /// 1.3: this job is a service. Its tasks are replicas: long-running
+    /// processes that are started again whenever they exit, until the job
+    /// is cancelled (`cmesh service stop`). Needs the `services` feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceSpec>,
+}
+
+/// Most replicas one service may have.
+pub const MAX_REPLICAS: usize = 64;
+/// Longest health-check path or command, in bytes.
+pub const MAX_PROBE_LEN: usize = 1024;
+
+/// How a service's replicas are run (1.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceSpec {
+    /// Give each replica a free TCP port on its worker: `{port}` in the
+    /// command and `PORT` / `CMESH_PORT` in its environment. The replica
+    /// should listen on it on all addresses; its endpoint is the worker's
+    /// address and this port.
+    #[serde(default)]
+    pub port: bool,
+    /// How the worker checks that a replica is up. Without one a replica
+    /// counts as ready as soon as it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthCheck>,
+    /// Longest wait between restarts of a replica that keeps exiting, in
+    /// seconds. Waits double from 1 s up to this.
+    #[serde(default = "default_max_backoff")]
+    pub max_backoff_secs: u64,
+}
+
+fn default_max_backoff() -> u64 {
+    300
+}
+
+/// A replica health check, run by its worker (1.3).
+///
+/// Before the first success the replica is `starting`, and failures only
+/// count once `start_period_secs` have passed (model servers can take
+/// minutes to load). After that, `failure_threshold` failures in a row kill
+/// the replica, and it is started again. One failure takes a ready replica
+/// out of its service's endpoints until a check passes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthCheck {
+    pub probe: Probe,
+    #[serde(default = "default_interval")]
+    pub interval_secs: u64,
+    #[serde(default = "default_probe_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_threshold")]
+    pub failure_threshold: u32,
+    #[serde(default = "default_start_period")]
+    pub start_period_secs: u64,
+}
+
+fn default_interval() -> u64 {
+    5
+}
+fn default_probe_timeout() -> u64 {
+    3
+}
+fn default_threshold() -> u32 {
+    3
+}
+fn default_start_period() -> u64 {
+    60
+}
+
+/// What a health check tries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Probe {
+    /// `GET <path>` on the replica's port (127.0.0.1) answers 2xx or 3xx.
+    Http { path: String },
+    /// A TCP connection to the replica's port (127.0.0.1) succeeds.
+    Tcp,
+    /// A shell command, run with the replica's environment, exits 0.
+    Exec { command: String },
+}
+
+impl HealthCheck {
+    /// Parses the CLI form: `http:/path`, `tcp` or `exec:<command>`.
+    pub fn parse_probe(s: &str) -> Result<Probe, String> {
+        if let Some(path) = s.strip_prefix("http:") {
+            if !path.starts_with('/') {
+                return Err(format!("health path must start with '/': {s}"));
+            }
+            Ok(Probe::Http { path: path.into() })
+        } else if s == "tcp" {
+            Ok(Probe::Tcp)
+        } else if let Some(command) = s.strip_prefix("exec:") {
+            Ok(Probe::Exec {
+                command: command.into(),
+            })
+        } else {
+            Err(format!(
+                "unknown health check {s:?}: use http:/path, tcp or exec:<command>"
+            ))
+        }
+    }
+}
+
+/// A replica's state as its worker last reported it (1.3).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaState {
+    /// Started; no health check has passed yet.
+    Starting,
+    /// Serving: listed in its service's endpoints.
+    Ready,
+    /// Was ready, and its last health check failed.
+    Unhealthy,
+}
+
+impl ReplicaState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplicaState::Starting => "starting",
+            ReplicaState::Ready => "ready",
+            ReplicaState::Unhealthy => "unhealthy",
+        }
+    }
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -440,6 +604,9 @@ pub struct TaskSpec {
     /// this assignment. The worker exposes exactly these to the task.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<u32>,
+    /// 1.3: this assignment is a replica of a service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceSpec>,
 }
 
 impl TaskSpec {
@@ -563,6 +730,15 @@ pub struct JobView {
     /// on did not succeed). `None` for jobs cancelled by a user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
+    /// 1.3: the job is a service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub service: bool,
+    /// 1.3: endpoints of a service's ready replicas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
+    /// 1.3: replica restarts so far (a service's exits, of any kind).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub restarts: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,6 +749,13 @@ pub struct TaskView {
     pub attempts: u32,
     pub worker: Option<String>,
     pub last: Option<TaskResult>,
+    /// 1.3: a running replica's health, as its worker last reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica: Option<ReplicaState>,
+    /// 1.3: where a running replica listens (`host:port`), once its worker
+    /// reported a port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 /// What a data connection ([`Msg::HelloData`]) acts for.
@@ -657,6 +840,16 @@ pub enum Msg {
         job: JobId,
         slot: usize,
         lease: Lease,
+    },
+    /// 1.3, worker -> coordinator: a replica's health changed. Matched on
+    /// `lease` like a result. `port` is set once the replica has one.
+    ReplicaStatus {
+        job: JobId,
+        slot: usize,
+        lease: Lease,
+        state: ReplicaState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
     },
 
     // ---- client <-> coordinator -----------------------------------------
@@ -947,6 +1140,7 @@ mod tests {
                 .collect(),
             features: vec![],
             gpus: vec![],
+            cpu_model: None,
         };
         let what = n.sanitize_claims(32).expect("changes reported");
         assert!(what.contains("slots"), "{what}");
@@ -1002,6 +1196,7 @@ mod tests {
             vram_mb: 0,
             after: vec![],
             inputs_from: vec![],
+            service: None,
         }
     }
 
@@ -1159,6 +1354,33 @@ mod tests {
     }
 
     #[test]
+    fn hardware_details_are_optional_and_bounded() {
+        // A 1.2 worker's NodeInfo (no cpu_model, GPUs without details).
+        let mut n: NodeInfo = serde_json::from_value(serde_json::json!({
+            "name": "n", "os": "linux", "arch": "x86_64", "cpus": 8, "slots": 8,
+            "mem_mb": 0, "tags": [], "features": ["gpus"],
+            "gpus": [{"index": 0, "name": "Tesla T4", "vram_mb": 15360, "kind": "cuda"}]
+        }))
+        .unwrap();
+        assert_eq!(n.cpu_model, None);
+        assert_eq!(n.gpus[0].driver, None);
+        // Absent details are not sent, so the JSON stays as 1.2 sent it.
+        let j = serde_json::to_string(&n).unwrap();
+        assert!(
+            !j.contains("cpu_model") && !j.contains("driver") && !j.contains("uuid"),
+            "{j}"
+        );
+        // Claims from a 1.3 worker are bounded by the coordinator.
+        n.cpu_model = Some("x".repeat(1000));
+        n.gpus[0].driver = Some("é".repeat(100));
+        n.sanitize_claims(8);
+        n.sanitize_gpus();
+        assert_eq!(n.cpu_model.as_ref().unwrap().len(), MAX_CPU_MODEL);
+        let d = n.gpus[0].driver.as_ref().unwrap();
+        assert!(d.len() <= MAX_GPU_DETAIL && d.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
     fn gpu_fields_interoperate_with_1_1() {
         // A job without GPUs serialises exactly as 1.1 did.
         let plain = serde_json::to_string(&spec(1, 2, 1)).unwrap();
@@ -1193,6 +1415,7 @@ mod tests {
             name: name.into(),
             vram_mb: 1,
             kind: "cuda".into(),
+            ..Default::default()
         };
         let mut n: NodeInfo = serde_json::from_str(
             r#"{"name":"n","os":"o","arch":"a","cpus":1,"slots":1,"mem_mb":0,"tags":[]}"#,

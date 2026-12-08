@@ -8,6 +8,53 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+
+- **Services** ([docs/services.md](docs/services.md)): `cmesh service
+  run|list|stop`.
+  - Replicas are long-running processes. When one exits it is started again,
+    with exponential backoff, until the service is stopped.
+  - Each replica can get a free port (`--port`), which gives it an endpoint
+    (`worker:port`).
+  - Health checks (`--health http:/path|tcp|exec:<command>`) control whether
+    a replica is listed as an endpoint, and restart a replica that keeps
+    failing.
+  - Replicas use the same placement and resource reservations as tasks:
+    `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.
+- **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model
+  with `llama-server`. The model is shipped to the worker, and readiness comes
+  from `/health`.
+- **`cmesh doctor`** checks a machine's setup: CPU, memory, GPUs, model
+  runtimes on the `PATH`, the worker state directory's permissions and
+  whether a worker's tasks could read a coordinator's credentials. With
+  `-c`/`-f` it also tests the TLS connection and the fingerprint, and with an
+  admin token it lists the coordinator's features. `--json` for scripts;
+  exits 1 if a check failed.
+- **Hardware details.** Workers report their CPU model and, for NVIDIA GPUs,
+  the uuid, driver version and compute capability (`nvidia-smi`; drivers too
+  old for `compute_cap` fall back to the 1.2 query). `cmesh status
+  --hardware` shows them, and so does the worker's start-up banner.
+- **Runtime tags.** A worker tags itself `llama.cpp`, `vllm` or `mlx` for each
+  of `llama-server`, `vllm` and `mlx_lm.server` on its `PATH`, and
+  `--runtime llama.cpp` services require the `llama.cpp` tag, so replicas
+  are no longer sent to workers that cannot start them.
+- Protocol:
+  - informational `NodeInfo.cpu_model` and `GpuInfo.uuid`, `driver` and
+    `compute_capability` (no feature string; older peers ignore or omit them)
+  - a `services` feature
+  - `JobSpec.service`
+  - `TaskSpec.service`
+  - the `ReplicaStatus` message
+  - the `JobView.service`, `JobView.endpoints` and `JobView.restarts` fields
+  - the `TaskView.replica` and `TaskView.endpoint` fields
+
+  Older clients, coordinators and workers are unaffected.
+
+### Fixed
+
+- Windows workers report their memory (`GlobalMemoryStatusEx`) instead of 0,
+  so jobs that reserve memory can run on them without `--memory`.
+
 ## [1.2.1] - 2026-12-08
 
 **Security fixes.** No protocol or database changes; 1.2.0 workers, clients

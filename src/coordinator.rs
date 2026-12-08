@@ -850,6 +850,14 @@ async fn housekeeping(shared: Arc<Shared>) {
                     c.kill.notify_one();
                 }
             }
+            // Service replicas whose restart backoff has passed.
+            if st
+                .sched
+                .next_restart_due()
+                .is_some_and(|t| t <= std::time::Instant::now())
+            {
+                dispatch(&mut st);
+            }
             if last_gc.elapsed() < GC_INTERVAL {
                 continue;
             }
@@ -1317,6 +1325,7 @@ async fn serve_worker(
             "worker joined"
         );
         st.sched.add_worker(id, info);
+        st.sched.set_worker_host(id, addr.ip());
         let now = Instant::now();
         st.conns.insert(
             id,
@@ -1394,6 +1403,27 @@ async fn serve_worker(
         }
         match msg {
             Msg::Heartbeat { .. } => {}
+            Msg::ReplicaStatus {
+                job,
+                slot,
+                lease,
+                state,
+                port,
+            } => {
+                if st
+                    .sched
+                    .set_replica_status(id, job, slot, lease, state, port)
+                {
+                    info!(
+                        worker = id,
+                        job,
+                        slot,
+                        state = state.as_str(),
+                        ?port,
+                        "replica"
+                    );
+                }
+            }
             Msg::TaskDone { mut result } => {
                 let (job, slot, index, ok) =
                     (result.job, result.slot, result.index, result.success);
@@ -2171,6 +2201,7 @@ mod tests {
             collect: vec![],
             max_output_bytes: None,
             gpus: vec![],
+            service: None,
         };
         let mut r = crate::protocol::TaskResult::for_task(&task, "w".repeat(10_000));
         r.stdout_tail = "x".repeat(15 * 1024 * 1024);

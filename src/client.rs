@@ -62,6 +62,11 @@ impl Client {
         }
     }
 
+    /// Every feature the coordinator announced (see [`features`]).
+    pub fn features(&self) -> &[String] {
+        &self.features
+    }
+
     /// Did the coordinator announce `feature` (see [`features`])? Always
     /// false for a 1.0.0 coordinator.
     pub fn supports(&self, feature: &str) -> bool {
@@ -191,6 +196,17 @@ impl Client {
             bail!(
                 "this coordinator does not support GPU reservations (--gpus, --vram); \
                  it must run ComputeMesh 1.2 or newer"
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless the coordinator announced the `services` feature: an
+    /// older coordinator would run a service once, as a plain job.
+    pub fn require_services(&self) -> Result<()> {
+        if !self.supports(features::SERVICES) {
+            bail!(
+                "this coordinator does not support services; it must run ComputeMesh 1.3 or newer"
             );
         }
         Ok(())

@@ -1,9 +1,13 @@
-//! GPU detection for workers (1.2).
+//! GPU detection for workers (1.2; details 1.3).
 //!
-//! * **NVIDIA**: `nvidia-smi --query-gpu=index,uuid,name,memory.total
-//!   --format=csv,noheader,nounits`, bounded by [`NVIDIA_SMI_TIMEOUT`]. No
-//!   NVML/CUDA library is linked; a machine without `nvidia-smi` (or where it
-//!   fails) simply has no NVIDIA GPUs.
+//! * **NVIDIA**: `nvidia-smi --query-gpu=index,uuid,name,memory.total,
+//!   driver_version,compute_cap --format=csv,noheader,nounits`, bounded by
+//!   [`NVIDIA_SMI_TIMEOUT`]. Drivers older than about 510 do not know
+//!   `compute_cap` and reject the whole query, so the 1.2 query (without
+//!   driver and compute capability) is tried next. No NVML/CUDA library is
+//!   linked: the tool runs in its own process, so a wedged driver costs a
+//!   timeout instead of a hung worker. A machine without `nvidia-smi` (or
+//!   where it fails) simply has no NVIDIA GPUs.
 //! * **Apple Silicon**: one `metal` GPU named after the chip, with VRAM 0
 //!   (unknown). Its memory is the machine's unified memory, which is already
 //!   offered to the mesh as worker RAM (`mem_mb`); it is deliberately *not*
@@ -13,9 +17,9 @@
 //!   `cmesh worker --gpus N` / `--gpu-ids`, which creates `generic` devices
 //!   with unknown VRAM when nothing was detected.
 
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::hardware::run_with_timeout;
 
 use crate::protocol::{GpuInfo, NodeInfo, MAX_GPUS};
 
@@ -32,15 +36,23 @@ pub const KIND_METAL: &str = "metal";
 pub const KIND_GENERIC: &str = "generic";
 
 /// Parses the output of `nvidia-smi --query-gpu=index,uuid,name,memory.total
-/// --format=csv,noheader,nounits`. Tolerates surrounding whitespace, CRLF,
-/// blank lines, commas inside the name and `[N/A]` / `N/A` memory (reported
-/// as 0). Lines whose index does not parse (e.g. an error message printed
-/// on stdout) are skipped, as are repeated indices.
+/// --format=csv,noheader,nounits` (1.2 query). See [`parse_nvidia_smi_fields`].
 pub fn parse_nvidia_smi(out: &str) -> Vec<GpuInfo> {
+    parse_nvidia_smi_fields(out, false)
+}
+
+/// Parses `nvidia-smi --format=csv,noheader,nounits` output of
+/// `index,uuid,name,memory.total` followed, when `details`, by
+/// `driver_version,compute_cap`. Tolerates surrounding whitespace, CRLF,
+/// blank lines, commas inside the name and `[N/A]` / `N/A` values (memory
+/// 0, other fields absent). Lines whose index does not parse (e.g. an error
+/// message printed on stdout) are skipped, as are repeated indices.
+pub fn parse_nvidia_smi_fields(out: &str, details: bool) -> Vec<GpuInfo> {
+    let tail = if details { 3 } else { 1 };
     let mut gpus: Vec<GpuInfo> = Vec::new();
     for line in out.lines() {
         let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-        if fields.len() < 4 {
+        if fields.len() < 3 + tail {
             continue;
         }
         let Ok(index) = fields[0].parse::<u32>() else {
@@ -49,9 +61,14 @@ pub fn parse_nvidia_smi(out: &str) -> Vec<GpuInfo> {
         if gpus.iter().any(|g| g.index == index) {
             continue;
         }
-        // index, uuid, name (may itself contain commas), memory.total
-        let name = fields[2..fields.len() - 1].join(", ");
-        let vram_mb = parse_mib(fields[fields.len() - 1]);
+        // index, uuid, name (may itself contain commas), memory.total[, driver, cc]
+        let n = fields.len();
+        let name = fields[2..n - tail].join(", ");
+        let vram_mb = parse_mib(fields[n - tail]);
+        let known = |s: &str| {
+            let s = s.trim();
+            (!s.is_empty() && !s.contains("N/A")).then(|| s.to_string())
+        };
         gpus.push(GpuInfo {
             index,
             name: if name.is_empty() {
@@ -61,6 +78,9 @@ pub fn parse_nvidia_smi(out: &str) -> Vec<GpuInfo> {
             },
             vram_mb,
             kind: KIND_CUDA.into(),
+            uuid: known(fields[1]),
+            driver: if details { known(fields[n - 2]) } else { None },
+            compute_capability: if details { known(fields[n - 1]) } else { None },
         });
     }
     gpus.truncate(MAX_GPUS);
@@ -82,109 +102,29 @@ fn parse_mib(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Runs `program args` and returns its stdout if it exits successfully
-/// within `timeout`; kills it otherwise. The bound is real: this never
-/// waits past `timeout` for the child, its exit status or its stdout.
-///
-/// On Unix the child gets its own process group and the whole group is
-/// killed at the deadline, so a wrapper (a shell shim, as `nvidia-smi`
-/// often is in containers) cannot leave a grandchild holding stdout open.
-/// Stdout is read on a helper thread that reports through a channel, and
-/// after a kill the child is reaped on a detached thread: a process stuck
-/// in the kernel (a wedged driver, the case the timeout is for) may never
-/// die, and must not block worker start-up either.
-fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().ok()?;
-    // Read concurrently so a chatty child can't block on a full pipe while
-    // we poll for its exit.
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = tx.send(stdout.read_to_string(&mut s).map(|_| s));
-    });
-    let mut out: Option<std::io::Result<String>> = None;
-    let mut status = None;
-    loop {
-        if out.is_none() {
-            match rx.try_recv() {
-                Ok(r) => out = Some(r),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    out = Some(Err(std::io::ErrorKind::BrokenPipe.into()))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(Some(st)) => status = Some(st),
-                Ok(None) => {}
-                Err(_) => break,
-            }
-        }
-        if let (Some(_), Some(st)) = (&out, status) {
-            return out.take().and_then(|r| r.ok()).filter(|_| st.success());
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // Timed out (or `try_wait` failed): kill everything it started and
-    // let the reaping happen in the background.
-    kill_tree(&mut child, status.is_none());
-    if status.is_none() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
-    None
-}
-
-/// Kills `child` and, on Unix, every process in its process group (it is
-/// the group leader, see [`run_with_timeout`]). `alive`: the child itself
-/// has not been reaped yet.
-fn kill_tree(child: &mut std::process::Child, alive: bool) {
-    #[cfg(unix)]
-    {
-        if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
-            // SAFETY: plain syscall; a negative pid names the process group
-            // the child leads. Its id cannot have been reused while the
-            // child is unreaped, nor while any process of its group lives.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    }
-    if alive {
-        let _ = child.kill();
-    }
-}
-
 /// NVIDIA GPUs reported by `nvidia-smi` (empty if it is missing, fails or
 /// times out).
 pub fn detect_nvidia() -> Vec<GpuInfo> {
-    run_with_timeout(
-        "nvidia-smi",
-        &[
-            "--query-gpu=index,uuid,name,memory.total",
-            "--format=csv,noheader,nounits",
-        ],
-        NVIDIA_SMI_TIMEOUT,
-    )
-    .map(|out| parse_nvidia_smi(&out))
-    .unwrap_or_default()
+    // Not on PATH: skip both queries (and their process spawns).
+    if crate::hardware::find_executable("nvidia-smi").is_none() {
+        return Vec::new();
+    }
+    let query = |fields: &str| {
+        run_with_timeout(
+            "nvidia-smi",
+            &[
+                &format!("--query-gpu={fields}"),
+                "--format=csv,noheader,nounits",
+            ],
+            NVIDIA_SMI_TIMEOUT,
+        )
+    };
+    if let Some(out) = query("index,uuid,name,memory.total,driver_version,compute_cap") {
+        return parse_nvidia_smi_fields(&out, true);
+    }
+    query("index,uuid,name,memory.total")
+        .map(|out| parse_nvidia_smi(&out))
+        .unwrap_or_default()
 }
 
 /// The integrated GPU of an Apple Silicon Mac (empty elsewhere).
@@ -205,6 +145,7 @@ pub fn detect_apple() -> Vec<GpuInfo> {
         name: format!("{chip} GPU"),
         vram_mb: 0,
         kind: KIND_METAL.into(),
+        ..Default::default()
     }]
 }
 
@@ -224,6 +165,7 @@ fn generic(index: u32) -> GpuInfo {
         name: "gpu".into(),
         vram_mb: 0,
         kind: KIND_GENERIC.into(),
+        ..Default::default()
     }
 }
 
@@ -363,6 +305,7 @@ pub fn parse_ids(s: &str) -> Result<Vec<u32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn cuda(index: u32, name: &str, vram_mb: u64) -> GpuInfo {
         GpuInfo {
@@ -370,14 +313,56 @@ mod tests {
             name: name.into(),
             vram_mb,
             kind: KIND_CUDA.into(),
+            ..Default::default()
         }
+    }
+
+    /// The 1.2 fields only, for comparing with [`cuda`].
+    fn basic(gpus: Vec<GpuInfo>) -> Vec<GpuInfo> {
+        gpus.into_iter()
+            .map(|g| GpuInfo {
+                uuid: None,
+                driver: None,
+                compute_capability: None,
+                ..g
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parses_details_query() {
+        let out = "\
+0, GPU-8f6e3c52-1b2a-4c3d-9e8f-0a1b2c3d4e5f, NVIDIA GeForce RTX 4090, 24564, 550.54.15, 8.9
+1, GPU-aaaaaaaa-0000-0000-0000-000000000000, NVIDIA A100, PCIe, 40GB, 40960, 550.54.15, [N/A]
+";
+        let g = parse_nvidia_smi_fields(out, true);
+        assert_eq!(
+            basic(g.clone()),
+            vec![
+                cuda(0, "NVIDIA GeForce RTX 4090", 24564),
+                cuda(1, "NVIDIA A100, PCIe, 40GB", 40960)
+            ]
+        );
+        assert_eq!(
+            g[0].uuid.as_deref(),
+            Some("GPU-8f6e3c52-1b2a-4c3d-9e8f-0a1b2c3d4e5f")
+        );
+        assert_eq!(g[0].driver.as_deref(), Some("550.54.15"));
+        assert_eq!(g[0].compute_capability.as_deref(), Some("8.9"));
+        assert_eq!(g[1].compute_capability, None);
+        // The 1.2 query has no driver or compute capability.
+        let old = parse_nvidia_smi("0, GPU-x, Tesla T4, 15360\n");
+        assert_eq!(old[0].uuid.as_deref(), Some("GPU-x"));
+        assert_eq!(old[0].driver, None);
+        // Too few fields for the details query: skipped.
+        assert!(parse_nvidia_smi_fields("0, GPU-x, Tesla T4, 15360\n", true).is_empty());
     }
 
     #[test]
     fn parses_single_gpu() {
         let out = "0, GPU-8f6e3c52-1b2a-4c3d-9e8f-0a1b2c3d4e5f, NVIDIA GeForce RTX 4090, 24564\n";
         assert_eq!(
-            parse_nvidia_smi(out),
+            basic(parse_nvidia_smi(out)),
             vec![cuda(0, "NVIDIA GeForce RTX 4090", 24564)]
         );
     }
@@ -393,7 +378,7 @@ mod tests {
 \t4,\tGPU-eeeeeeee-0000-0000-0000-000000000000,\tQuadro RTX 6000, 24576.0
 ";
         assert_eq!(
-            parse_nvidia_smi(out),
+            basic(parse_nvidia_smi(out)),
             vec![
                 cuda(0, "NVIDIA A100-SXM4-80GB", 81920),
                 cuda(1, "NVIDIA A100-SXM4-80GB", 81920),
@@ -415,7 +400,7 @@ not-a-number, GPU-z, X, 1
 2, too-short
 ";
         assert_eq!(
-            parse_nvidia_smi(out),
+            basic(parse_nvidia_smi(out)),
             vec![
                 cuda(0, "Weird, Name, With Commas", 8192),
                 cuda(1, "NVIDIA GPU", 4096),
@@ -463,6 +448,7 @@ not-a-number, GPU-z, X, 1
             name: "Apple M2 GPU".into(),
             vram_mb: 0,
             kind: KIND_METAL.into(),
+            ..Default::default()
         };
         assert_eq!(auto_tags(&[mac]), ["metal"]);
         assert_eq!(auto_tags(&[generic(0)]), ["gpu"]);
