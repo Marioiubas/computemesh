@@ -160,22 +160,33 @@ fn stage_file(
             .write(true)
             .create_new(true) // O_EXCL: never follows or reuses an entry
             .open(&target)?;
-        let mut copied: u64 = 0;
-        loop {
-            let n = match reader.read(buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err.into()),
-            };
-            out.write_all(&buf[..n])?;
-            copied += n as u64;
-        }
-        if copied != e.size {
-            return Err(ArtifactError::InvalidManifest(format!(
-                "{}: manifest says {} bytes, blob {} has {copied}",
-                e.path, e.size, e.digest
-            )));
+        let copy = (|| -> Result<()> {
+            let mut copied: u64 = 0;
+            loop {
+                let n = match reader.read(buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                out.write_all(&buf[..n])?;
+                copied += n as u64;
+            }
+            if copied != e.size {
+                return Err(ArtifactError::InvalidManifest(format!(
+                    "{}: manifest says {} bytes, blob {} has {copied}",
+                    e.path, e.size, e.digest
+                )));
+            }
+            Ok(())
+        })();
+        if let Err(err) = copy {
+            // The read verifies the blob as it goes, so a corrupt blob fails
+            // here after some of its bytes were written: never leave them
+            // behind (we created the file, O_EXCL, so it is ours to remove).
+            drop(out);
+            let _ = fs::remove_file(&target);
+            return Err(err);
         }
         out
     };
