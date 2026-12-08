@@ -1,7 +1,9 @@
 //! Runtime adapters (1.3): turn "serve this model with that runtime" into a
 //! service. An adapter knows a runtime's command line, how it takes a port,
 //! and how to ask it whether it is ready. It never installs the runtime:
-//! the worker must have it on its `PATH`.
+//! the worker must have it on its `PATH`. A 1.3 worker tags itself with each
+//! runtime it finds there (see [`crate::hardware`]), and a model service
+//! requires that tag, so its replicas only go where the server can start.
 //!
 //! 1.3 has llama.cpp (`llama-server`). vLLM and MLX follow in 1.4.
 
@@ -81,7 +83,7 @@ pub fn model_service(
                     }),
                     max_backoff_secs: 300,
                 },
-                require_tag: None,
+                require_tag: Some(crate::hardware::TAG_LLAMA_CPP.into()),
             })
         }
     }
@@ -105,6 +107,7 @@ mod tests {
         );
         assert_eq!(s.input, "/m/Qwen 7B.Q4.gguf:model.gguf");
         assert!(s.service.port);
+        assert_eq!(s.require_tag.as_deref(), Some("llama.cpp"));
         assert!(model_service(Runtime::LlamaCpp, Path::new("x.bin"), &[]).is_err());
         assert!("vllm".parse::<Runtime>().unwrap_err().contains("1.4"));
     }

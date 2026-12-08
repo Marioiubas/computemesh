@@ -41,6 +41,7 @@ fn node(i: u64) -> NodeInfo {
         tags: vec![],
         features: vec![],
         gpus: vec![],
+        cpu_model: None,
     }
 }
 

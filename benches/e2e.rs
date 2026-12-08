@@ -64,6 +64,7 @@ async fn mesh(workers: u32) -> Mesh {
             tags: vec![],
             features: vec![],
             gpus: vec![],
+            cpu_model: None,
         };
         let cfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, info);
         handles.push(tokio::spawn(worker::run(cfg)));

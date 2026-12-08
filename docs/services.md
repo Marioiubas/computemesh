@@ -78,8 +78,15 @@ A service without `--health` counts as ready as soon as it starts.
 | `vllm` | | | planned for 1.4 |
 | `mlx` | | | planned for 1.4 |
 
-ComputeMesh never installs a runtime. Tag the workers that have one
-(`cmesh worker --tag llama.cpp`) and add `--require llama.cpp`.
+ComputeMesh never installs a runtime. At start-up a 1.3 worker looks for
+`llama-server`, `vllm` and `mlx_lm.server` on its `PATH` and tags itself
+`llama.cpp`, `vllm` or `mlx` for each one it finds. A `--runtime llama.cpp`
+service requires the `llama.cpp` tag, so its replicas only go to workers
+that can start the server; until one joins, `cmesh service list` shows the
+service waiting with `requires tag llama.cpp`. A worker whose server is
+elsewhere (not on the worker's `PATH` when it starts) can be tagged by hand
+with `cmesh worker --tag llama.cpp`, as long as the replica command can
+still find `llama-server`. `cmesh doctor` shows which runtimes a machine has.
 
 ## Compatibility
 

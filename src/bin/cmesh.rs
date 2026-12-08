@@ -154,7 +154,9 @@ enum Cmd {
         /// Concurrent task slots (default: logical CPU count).
         #[arg(short, long)]
         slots: Option<u32>,
-        /// Capability tags, e.g. --tag gpu --tag blender.
+        /// Capability tags, e.g. --tag gpu --tag blender. Added
+        /// automatically: `gpu`/`cuda`/`metal` for detected GPUs, and
+        /// `llama.cpp`, `vllm`, `mlx` for model servers on the PATH.
         #[arg(long = "tag")]
         tags: Vec<String>,
         /// Display name (default: hostname).
@@ -296,6 +298,30 @@ enum Cmd {
     Status {
         #[command(flatten)]
         conn: Conn,
+        /// Also show each worker's CPU model and GPU details (1.3 workers
+        /// report them).
+        #[arg(long)]
+        hardware: bool,
+    },
+    /// Check this machine's setup: hardware, GPUs, model runtimes, the
+    /// worker state directory and, with --coordinator and --fingerprint, the
+    /// connection to a coordinator. Exits 1 if a check failed.
+    Doctor {
+        /// Coordinator to test the connection to.
+        #[arg(short, long, env = "CMESH_COORDINATOR")]
+        coordinator: Option<String>,
+        /// Its certificate fingerprint (needed with --coordinator).
+        #[arg(short, long, env = "CMESH_FINGERPRINT")]
+        fingerprint: Option<String>,
+        /// Admin token, to also check it and list the coordinator's features.
+        #[arg(short, long, env = "CMESH_ADMIN_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Worker state directory to check (default: ~/.computemesh/worker).
+        #[arg(long, env = "CMESH_WORKER_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show one job's tasks and their output.
     Job {
@@ -610,6 +636,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 .transpose()
                 .map_err(anyhow::Error::msg)?;
             gpu::configure(&mut info, gpus, ids.as_deref()).map_err(anyhow::Error::msg)?;
+            computemesh::hardware::add_runtime_tags(&mut info.tags);
             if let Some(m) = memory {
                 info.mem_mb = if info.mem_mb == 0 {
                     m
@@ -621,8 +648,11 @@ async fn run(cli: Cli) -> Result<i32> {
                 "worker {} ({} {}, {} cpus, {} slots, {} MiB) -> {}",
                 info.name, info.os, info.arch, info.cpus, info.slots, info.mem_mb, coordinator
             );
+            if let Some(cpu) = &info.cpu_model {
+                println!("  cpu: {cpu}");
+            }
             for g in &info.gpus {
-                println!("  gpu {}: {} ({})", g.index, g.name, fmt_vram(g.vram_mb));
+                println!("  gpu {}", gpu_detail(g));
             }
             if !info.tags.is_empty() {
                 println!("  tags: {}", info.tags.join(", "));
@@ -746,7 +776,36 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Status { conn } => {
+        Cmd::Doctor {
+            coordinator,
+            fingerprint,
+            token,
+            state_dir,
+            json,
+        } => {
+            let mut report = computemesh::doctor::Report::new();
+            // Detection runs external tools and can block for seconds.
+            let mut report = tokio::task::spawn_blocking(move || {
+                report.check_machine();
+                let dir = state_dir.unwrap_or_else(|| default_state_dir().join("worker"));
+                let creds = readable_coordinator_credentials(&dir);
+                report.check_worker(&dir, creds);
+                report
+            })
+            .await?;
+            match (coordinator, fingerprint) {
+                (Some(c), Some(f)) => report.check_coordinator(&c, &f, token.as_deref()).await,
+                (Some(_), None) => bail!("--coordinator needs --fingerprint"),
+                _ => {}
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.to_text());
+            }
+            Ok(i32::from(report.failed()))
+        }
+        Cmd::Status { conn, hardware } => {
             let mut client = connect(&conn).await?;
             let (workers, jobs, jobs_omitted) = client.status().await?;
             let show_token = client.supports(features::WORKER_TOKENS);
@@ -796,7 +855,24 @@ async fn run(cli: Cli) -> Result<i32> {
                         w.failed,
                         w.info.tags.join(",")
                     );
-                    if let Some(line) = gpu_line(w) {
+                    if hardware {
+                        println!(
+                            "       cpu: {} ({} cpus)",
+                            w.info.cpu_model.as_deref().unwrap_or("unknown"),
+                            w.info.cpus
+                        );
+                        for g in &w.info.gpus {
+                            println!(
+                                "       gpu {}{}",
+                                gpu_detail(g),
+                                if w.busy_gpus.contains(&g.index) {
+                                    " busy"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                    } else if let Some(line) = gpu_line(w) {
                         println!("       {line}");
                     }
                 }
@@ -1521,6 +1597,18 @@ fn fmt_ms(ms: u64) -> String {
     }
 }
 
+/// `0: NVIDIA GeForce RTX 4090 (24 GiB, driver 550.54.15, compute 8.9)`.
+fn gpu_detail(g: &computemesh::protocol::GpuInfo) -> String {
+    let mut parts = vec![fmt_vram(g.vram_mb)];
+    if let Some(d) = &g.driver {
+        parts.push(format!("driver {d}"));
+    }
+    if let Some(c) = &g.compute_capability {
+        parts.push(format!("compute {c}"));
+    }
+    format!("{}: {} ({})", g.index, g.name, parts.join(", "))
+}
+
 fn fmt_vram(mb: u64) -> String {
     if mb == 0 {
         "VRAM unknown/shared".into()
@@ -1610,6 +1698,19 @@ fn this_host_hint() -> String {
 /// tasks run as the worker's OS user, so a worker sharing the coordinator's
 /// user hands every task the admin token (1.2.1).
 fn warn_if_coordinator_readable(worker_dir: &std::path::Path) {
+    if let Some(creds) = readable_coordinator_credentials(worker_dir) {
+        eprintln!(
+            "WARNING: this worker's tasks can read the coordinator credentials in {}.\n\
+             \x20        Any task could take the admin token and run commands on every machine.\n\
+             \x20        Run the worker as a separate OS user (see README, \"Join every machine\").",
+            creds.display()
+        );
+    }
+}
+
+/// A coordinator `credentials.json` this user can read, looked for in the
+/// usual places around `worker_dir`.
+fn readable_coordinator_credentials(worker_dir: &std::path::Path) -> Option<PathBuf> {
     let mut candidates = vec![default_state_dir()];
     if let Ok(d) = std::env::var("CMESH_STATE_DIR") {
         candidates.push(PathBuf::from(d));
@@ -1628,18 +1729,10 @@ fn warn_if_coordinator_readable(worker_dir: &std::path::Path) {
             );
         }
     }
-    for dir in candidates {
-        let creds = dir.join("credentials.json");
-        if std::fs::File::open(&creds).is_ok() {
-            eprintln!(
-                "WARNING: this worker's tasks can read the coordinator credentials in {}.\n\
-                 \x20        Any task could take the admin token and run commands on every machine.\n\
-                 \x20        Run the worker as a separate OS user (see README, \"Join every machine\").",
-                creds.display()
-            );
-            return;
-        }
-    }
+    candidates
+        .into_iter()
+        .map(|dir| dir.join("credentials.json"))
+        .find(|creds| std::fs::File::open(creds).is_ok())
 }
 
 #[cfg(test)]

@@ -57,6 +57,7 @@ fn node(name: &str, slots: u32, tags: &[&str]) -> NodeInfo {
         tags: tags.iter().map(|s| s.to_string()).collect(),
         features: vec![],
         gpus: vec![],
+        cpu_model: None,
     }
 }
 
@@ -695,6 +696,7 @@ fn gpu_node(name: &str, slots: u32, vram: &[u64]) -> NodeInfo {
             name: format!("Fake GPU {i}"),
             vram_mb: v,
             kind: "cuda".into(),
+            ..Default::default()
         })
         .collect();
     n

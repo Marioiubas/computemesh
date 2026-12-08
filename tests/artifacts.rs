@@ -84,6 +84,7 @@ fn node(name: &str, slots: u32) -> NodeInfo {
         tags: vec![],
         features: vec![],
         gpus: vec![],
+        cpu_model: None,
     }
 }
 

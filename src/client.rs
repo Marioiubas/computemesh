@@ -62,6 +62,11 @@ impl Client {
         }
     }
 
+    /// Every feature the coordinator announced (see [`features`]).
+    pub fn features(&self) -> &[String] {
+        &self.features
+    }
+
     /// Did the coordinator announce `feature` (see [`features`])? Always
     /// false for a 1.0.0 coordinator.
     pub fn supports(&self, feature: &str) -> bool {

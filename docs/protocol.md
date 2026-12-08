@@ -162,12 +162,20 @@ Worker connections are asynchronous in both directions.
 | `tags` | [string] | Capability labels |
 | `features` | [string] | 1.1: protocol capabilities, e.g. `artifacts`, `gpus` (default `[]`, omitted when empty) |
 | `gpus` | [GpuInfo] | 1.2: GPU inventory (default `[]`, omitted when empty); ignored without the `gpus` feature |
+| `cpu_model` | string | 1.3, informational: CPU model name (absent when unknown; truncated to 128 bytes) |
 
 `GpuInfo`: `index` (u32, the vendor's device index, i.e. the `nvidia-smi`
 index in PCI bus order), `name` (string), `vram_mb` (u64, 0 = unknown or
-shared, as on Apple Silicon), `kind` (`cuda`, `metal` or `generic`). The
+shared, as on Apple Silicon), `kind` (`cuda`, `metal` or `generic`), and in
+1.3, informational and absent when unknown: `uuid` (NVIDIA `GPU-…`),
+`driver` (driver version) and `compute_capability` (e.g. `8.9`). The
 coordinator keeps the first device per index, at most 64 devices, and
-truncates names to 128 bytes.
+truncates names to 128 bytes and the 1.3 strings to 64 bytes.
+
+The 1.3 fields need no feature string: they only describe the machine, an
+older coordinator ignores them, and an older worker omits them. A 1.3 worker
+also adds tags for the model servers on its `PATH` (`llama.cpp`, `vllm`,
+`mlx`; see [services.md](services.md)).
 
 `JobSpec` (fields marked *default* may be omitted):
 

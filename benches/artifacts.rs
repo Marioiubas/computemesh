@@ -168,6 +168,7 @@ async fn mesh(workers: usize, slots: u32) -> Mesh {
             tags: vec![],
             features: vec![],
             gpus: vec![],
+            cpu_model: None,
         };
         let mut cfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, info);
         cfg.state_dir = Some(wdir.path().to_path_buf());

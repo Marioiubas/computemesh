@@ -1825,6 +1825,7 @@ mod tests {
             tags: tags.iter().map(|s| s.to_string()).collect(),
             features: vec![],
             gpus: vec![],
+            cpu_model: None,
         }
     }
 
@@ -1840,6 +1841,7 @@ mod tests {
                 name: format!("gpu{i}"),
                 vram_mb: v,
                 kind: "cuda".into(),
+                ..Default::default()
             })
             .collect();
         n

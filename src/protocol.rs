@@ -107,6 +107,12 @@ pub const MAX_GPUS: usize = 64;
 /// Longest GPU name kept by the coordinator, in bytes.
 pub const MAX_GPU_NAME: usize = 128;
 
+/// Longest GPU uuid, driver or compute capability kept, in bytes (1.3).
+pub const MAX_GPU_DETAIL: usize = 64;
+
+/// Longest CPU model name kept, in bytes (1.3).
+pub const MAX_CPU_MODEL: usize = 128;
+
 /// Most task slots a worker may claim, whatever it reports (1.2.1). The
 /// coordinator can lower it with `--max-worker-slots`.
 pub const MAX_WORKER_SLOTS: u32 = 1024;
@@ -171,6 +177,10 @@ pub struct NodeInfo {
     /// feature). Each device is reserved whole by at most one task.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<GpuInfo>,
+    /// 1.3, informational: the CPU's model name, e.g. `Apple M2 Pro`.
+    /// Absent when unknown and from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_model: Option<String>,
 }
 
 impl NodeInfo {
@@ -231,6 +241,9 @@ impl NodeInfo {
         if self.tags.len() != before {
             changed.push(format!("{} tags dropped", before - self.tags.len()));
         }
+        if let Some(m) = &mut self.cpu_model {
+            truncate_in_place(m, MAX_CPU_MODEL);
+        }
         (!changed.is_empty()).then(|| changed.join(", "))
     }
 
@@ -247,19 +260,30 @@ impl NodeInfo {
         self.gpus.retain(|g| seen.insert(g.index));
         self.gpus.truncate(MAX_GPUS);
         for g in &mut self.gpus {
-            if g.name.len() > MAX_GPU_NAME {
-                let mut end = MAX_GPU_NAME;
-                while !g.name.is_char_boundary(end) {
-                    end -= 1;
-                }
-                g.name.truncate(end);
+            truncate_in_place(&mut g.name, MAX_GPU_NAME);
+            for v in [&mut g.uuid, &mut g.driver, &mut g.compute_capability]
+                .into_iter()
+                .flatten()
+            {
+                truncate_in_place(v, MAX_GPU_DETAIL);
             }
         }
     }
 }
 
+/// Cuts `s` to at most `max` bytes on a character boundary.
+fn truncate_in_place(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
 /// One GPU of a worker.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GpuInfo {
     /// Device index as the vendor tool numbers it (the `nvidia-smi` index,
     /// i.e. PCI bus order). Tasks receive these in `CUDA_VISIBLE_DEVICES`.
@@ -273,6 +297,16 @@ pub struct GpuInfo {
     /// `cuda` (NVIDIA), `metal` (Apple) or `generic` (declared by hand).
     #[serde(default)]
     pub kind: String,
+    /// 1.3, informational: the vendor's stable device id (NVIDIA
+    /// `GPU-…`). Absent when unknown and from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// 1.3, informational: driver version, e.g. `550.54.15`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// 1.3, informational: CUDA compute capability, e.g. `8.9`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_capability: Option<String>,
 }
 
 /// What a client asks the mesh to run.
@@ -1106,6 +1140,7 @@ mod tests {
                 .collect(),
             features: vec![],
             gpus: vec![],
+            cpu_model: None,
         };
         let what = n.sanitize_claims(32).expect("changes reported");
         assert!(what.contains("slots"), "{what}");
@@ -1319,6 +1354,33 @@ mod tests {
     }
 
     #[test]
+    fn hardware_details_are_optional_and_bounded() {
+        // A 1.2 worker's NodeInfo (no cpu_model, GPUs without details).
+        let mut n: NodeInfo = serde_json::from_value(serde_json::json!({
+            "name": "n", "os": "linux", "arch": "x86_64", "cpus": 8, "slots": 8,
+            "mem_mb": 0, "tags": [], "features": ["gpus"],
+            "gpus": [{"index": 0, "name": "Tesla T4", "vram_mb": 15360, "kind": "cuda"}]
+        }))
+        .unwrap();
+        assert_eq!(n.cpu_model, None);
+        assert_eq!(n.gpus[0].driver, None);
+        // Absent details are not sent, so the JSON stays as 1.2 sent it.
+        let j = serde_json::to_string(&n).unwrap();
+        assert!(
+            !j.contains("cpu_model") && !j.contains("driver") && !j.contains("uuid"),
+            "{j}"
+        );
+        // Claims from a 1.3 worker are bounded by the coordinator.
+        n.cpu_model = Some("x".repeat(1000));
+        n.gpus[0].driver = Some("é".repeat(100));
+        n.sanitize_claims(8);
+        n.sanitize_gpus();
+        assert_eq!(n.cpu_model.as_ref().unwrap().len(), MAX_CPU_MODEL);
+        let d = n.gpus[0].driver.as_ref().unwrap();
+        assert!(d.len() <= MAX_GPU_DETAIL && d.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
     fn gpu_fields_interoperate_with_1_1() {
         // A job without GPUs serialises exactly as 1.1 did.
         let plain = serde_json::to_string(&spec(1, 2, 1)).unwrap();
@@ -1353,6 +1415,7 @@ mod tests {
             name: name.into(),
             vram_mb: 1,
             kind: "cuda".into(),
+            ..Default::default()
         };
         let mut n: NodeInfo = serde_json::from_str(
             r#"{"name":"n","os":"o","arch":"a","cpus":1,"slots":1,"mem_mb":0,"tags":[]}"#,

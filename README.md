@@ -371,7 +371,8 @@ See [examples/pipeline](examples/pipeline) and
 | `cmesh service run\|list\|stop` | Long-running, health-checked replicas (1.3, [docs/services.md](docs/services.md)) | `-r/--replicas`, `--port`, `--health http:/path\|tcp\|exec:CMD`, `--start-period` (60), `--runtime llama.cpp --model FILE`, plus `--cpus`, `--mem`, `--gpus`, `--vram`, `--require`, `--input`, `-e` |
 | `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
 | `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |
-| `cmesh status` | Workers and jobs, and why stuck jobs wait | |
+| `cmesh status` | Workers and jobs, and why stuck jobs wait | `--hardware` (CPU model, GPU driver and compute capability) |
+| `cmesh doctor` | Check this machine's setup and, with `-c -f [-t]`, its connection to a coordinator (1.3) | `--state-dir`, `--json`; exits 1 if a check failed |
 | `cmesh job <id>` | One job's tasks | `--failed`, `-o/--output`, `--limit` |
 | `cmesh wait <id>` | Block until a job finishes and its outcome is committed | |
 | `cmesh cancel <id>` | Cancel a job | |

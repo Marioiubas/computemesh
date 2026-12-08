@@ -1280,10 +1280,11 @@ pub fn detect_node_info(name: Option<String>, slots: Option<u32>, tags: Vec<Stri
         arch: std::env::consts::ARCH.into(),
         cpus,
         slots: slots.unwrap_or(cpus).max(1),
-        mem_mb: total_memory_mb().unwrap_or(0),
+        mem_mb: crate::hardware::total_memory_mb().unwrap_or(0),
         tags,
         features: vec![],
         gpus: vec![],
+        cpu_model: crate::hardware::cpu_model(),
     }
 }
 
@@ -1302,24 +1303,6 @@ fn hostname() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "worker".into())
-}
-
-fn total_memory_mb() -> Option<u64> {
-    if cfg!(target_os = "linux") {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
-        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        return Some(kb / 1024);
-    }
-    if cfg!(target_os = "macos") {
-        let out = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()?;
-        let bytes: u64 = String::from_utf8(out.stdout).ok()?.trim().parse().ok()?;
-        return Some(bytes / (1024 * 1024));
-    }
-    None
 }
 
 #[cfg(test)]
