@@ -937,6 +937,14 @@ fn handshake_bucket(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip {
         std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => std::net::IpAddr::V4(v4),
+            // Unique-local (fc00::/7) and link-local (fe80::/10) addresses
+            // are a LAN's own: a /64 there can be the whole home network, so
+            // those are limited per address, as IPv4 is.
+            None if (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 =>
+            {
+                std::net::IpAddr::V6(v6)
+            }
             None => {
                 let s = v6.segments();
                 std::net::IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
@@ -1276,6 +1284,26 @@ async fn serve_worker(
         {
             info!(worker = id, %addr, %token, "token revoked during handshake");
             return Ok(());
+        }
+        // A per-worker token names one machine, so it has one live worker
+        // session (1.2.1): a newer session replaces older ones. Without this,
+        // one leaked token could open many sessions and multiply the
+        // `max_worker_slots` cap; it also frees the slots of a session that a
+        // reconnecting worker left behind. (The shared worker token is shared
+        // by design and cannot be limited this way.)
+        if let Credential::Token(tid) = &credential {
+            for (&old, c) in st.conns.iter() {
+                if c.credential == credential {
+                    warn!(
+                        worker = old,
+                        token = %tid,
+                        old_addr = %c.addr,
+                        new_addr = %addr,
+                        "worker token connected again; replacing its older session"
+                    );
+                    c.kill.notify_one();
+                }
+            }
         }
         info!(
             worker = id,
@@ -2015,6 +2043,10 @@ mod tests {
         let mapped: std::net::IpAddr = "::ffff:192.168.1.10".parse().unwrap();
         assert_eq!(handshake_bucket(v4), v4);
         assert_eq!(handshake_bucket(mapped), v4);
+        for lan in ["fd12:3456:789a:1::5", "fe80::1c2b:3a4d:5e6f:7081"] {
+            let ip: std::net::IpAddr = lan.parse().unwrap();
+            assert_eq!(handshake_bucket(ip), ip, "{lan} is limited per address");
+        }
     }
 
     /// Review 1.2: every released `inputs_from` job used to build its

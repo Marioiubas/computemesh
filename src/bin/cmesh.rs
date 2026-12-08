@@ -470,7 +470,16 @@ async fn run(cli: Cli) -> Result<i32> {
             } else {
                 println!("  admin token:  {hidden}\n");
             }
-            let host = this_host_hint();
+            // A coordinator bound to one address is reached at that address;
+            // the hostname is only a guess for a wildcard bind.
+            let bound = coord.local_addr().ip();
+            let host = if bound.is_unspecified() {
+                this_host_hint()
+            } else if bound.is_ipv6() {
+                format!("[{bound}]")
+            } else {
+                bound.to_string()
+            };
             if coord.shared_worker_token_enabled() {
                 println!(
                     "Join a machine:\n  cmesh worker -c {host}:{port} -f {fp} -t {worker_token}"
@@ -539,9 +548,18 @@ async fn run(cli: Cli) -> Result<i32> {
             cfg.state_dir = Some(worker_dir);
             cfg.cache_max_bytes = cache_max_bytes;
             cfg.keep_workspaces = keep_workspaces;
+            // Ctrl-C or SIGTERM stops the worker cleanly: running tasks
+            // (whole process trees) are killed and awaited before exiting.
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            cfg.stop = Some(stop_rx);
+            let mut run = tokio::spawn(worker::run(cfg));
             tokio::select! {
-                r = worker::run(cfg) => r?,
-                _ = tokio::signal::ctrl_c() => println!("worker stopped"),
+                r = &mut run => r??,
+                _ = shutdown_signal() => {
+                    let _ = stop_tx.send(true);
+                    run.await??;
+                    println!("worker stopped");
+                }
             }
             Ok(0)
         }
@@ -1354,6 +1372,17 @@ fn warn_if_coordinator_readable(worker_dir: &std::path::Path) {
     }
     if let Some(parent) = worker_dir.parent() {
         candidates.push(parent.to_path_buf());
+        // Sibling layouts such as `$WORK/coord` next to `$WORK/w1`; a bounded
+        // look, since the parent may be a large shared directory.
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            candidates.extend(
+                entries
+                    .flatten()
+                    .take(256)
+                    .map(|e| e.path())
+                    .filter(|p| p.as_path() != worker_dir && p.is_dir()),
+            );
+        }
     }
     for dir in candidates {
         let creds = dir.join("credentials.json");

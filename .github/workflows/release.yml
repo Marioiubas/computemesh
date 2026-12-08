@@ -78,6 +78,8 @@ jobs:
           [ "${{ runner.os }}" = "Windows" ] && bin="$bin.exe"
           "$bin" --version
           dir="$(mktemp -d)"
+          # On any exit: stop both processes and show their logs if it failed.
+          trap 'rc=$?; kill %1 %2 2>/dev/null || true; if [ $rc -ne 0 ]; then echo "--- coordinator"; cat "$dir/coord.log"; echo "--- worker"; cat "$dir/worker.log" 2>/dev/null; fi' EXIT
           "$bin" coordinator --listen 127.0.0.1:47999 --state-dir "$dir/coord" > "$dir/coord.log" 2>&1 &
           for _ in $(seq 50); do grep -q 'admin token:' "$dir/coord.log" && break; sleep 0.2; done
           fp=$(sed -n 's/^  fingerprint: *//p' "$dir/coord.log")
@@ -86,7 +88,6 @@ jobs:
           "$bin" worker -c 127.0.0.1:47999 -f "$fp" -t "$wt" --state-dir "$dir/w" > "$dir/worker.log" 2>&1 &
           CMESH_COORDINATOR=127.0.0.1:47999 CMESH_FINGERPRINT="$fp" CMESH_ADMIN_TOKEN="$at" \
             "$bin" submit -r 1:3 --wait -- echo smoke-{i}
-          kill %1 %2 || true
 
       - name: Package
         run: |

@@ -1129,7 +1129,11 @@ async fn dependent_jobs_wait_for_success_and_failures_cascade() {
 
     // F fails; G (after F) and H (after G) are cancelled with a reason and
     // never run anything.
-    let mut f = job("sleep 0.3; exit 3", 1);
+    // F waits for a file written once G and H exist, so it cannot fail first.
+    let mut f = job(
+        &format!("while [ ! -e {d}/f-go ]; do sleep 0.05; done; exit 3"),
+        1,
+    );
     f.max_attempts = 1;
     let (fid, _) = c.submit(f).await.unwrap();
     let (gid, _) = c
@@ -1137,6 +1141,7 @@ async fn dependent_jobs_wait_for_success_and_failures_cascade() {
         .await
         .unwrap();
     let (hid, _) = c.submit(after("true", 1, &[gid])).await.unwrap();
+    std::fs::write(format!("{d}/f-go"), b"").unwrap();
     let (vh, th) = wait_done(&mut c, hid, Duration::from_secs(20)).await;
     let (vg, tg) = wait_done(&mut c, gid, Duration::from_secs(5)).await;
     assert_eq!((vg.cancelled, vg.succeeded), (1, 0));
@@ -1385,13 +1390,13 @@ async fn run_until_commits_pending_writes_before_returning() {
 async fn cancel_reason_survives_retention_of_its_dependency_and_a_restart() {
     let first = coordinator(Duration::from_secs(5)).await;
     let (dir, addr) = (first.dir.clone(), first.addr);
-    let _w = spawn_worker(&first, node("w", 2, &[]));
     let mut c = client(&first).await;
-    wait_for_workers(&mut c, 1).await;
     let mut f = job("exit 3", 1);
     f.max_attempts = 1;
     let (fid, _) = c.submit(f).await.unwrap();
     let (g, _) = c.submit(after("true", 1, &[fid])).await.unwrap();
+    // The worker joins only now, so `f` cannot fail before `g` exists.
+    let _w = spawn_worker(&first, node("w", 2, &[]));
     let (vg, _) = wait_done(&mut c, g, Duration::from_secs(20)).await;
     let reason = format!("dependency job {fid} failed (1 of 1 tasks failed)");
     assert_eq!(vg.cancel_reason.as_deref(), Some(reason.as_str()));
@@ -1498,4 +1503,42 @@ async fn worker_cannot_claim_the_whole_queue() {
     }
     let _ = c.cancel(id).await;
     drop(tmp);
+}
+
+/// 1.2.1 (review): the slot cap is per session, so a per-worker token gets
+/// one live session; a newer one replaces the older (as after a reconnect).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_token_has_one_live_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m = start_with(tmp.path().to_path_buf(), "127.0.0.1:0", |cfg| {
+        cfg.max_worker_slots = 4;
+    })
+    .await;
+    let mut c = client(&m).await;
+    let (tok, info) = c.token_create(Some("solo".into()), None).await.unwrap();
+    let mut sessions = Vec::new();
+    for i in 0..5 {
+        let (reply, s) = hello_worker(&m, &tok, &format!("s{i}")).await;
+        assert!(matches!(reply, Msg::Welcome { .. }), "{reply:?}");
+        sessions.push(s);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (ws, _, _) = c.status().await.unwrap();
+        let mine: Vec<_> = ws
+            .iter()
+            .filter(|w| w.token.as_ref().map(|t| t.id.as_str()) == Some(info.id.as_str()))
+            .collect();
+        if mine.len() == 1 {
+            assert_eq!(mine[0].info.name, "s4", "the newest session stays");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} sessions still live",
+            mine.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(sessions);
 }

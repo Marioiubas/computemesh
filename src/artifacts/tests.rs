@@ -1007,6 +1007,11 @@ fn stage_refuses_tampered_blob_both_paths() {
                 "tampered clone left in the workspace"
             );
         }
+        // The corrupt copy is quarantined, so a retry fetches it again.
+        assert!(
+            !s.has(&d).unwrap(),
+            "tampered blob still in the store (allow_clone={allow_clone})"
+        );
     }
 }
 

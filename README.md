@@ -453,8 +453,12 @@ doesn't match the pinned fingerprint. There is no sandboxing and no
 multi-tenant isolation; run workers under an account whose rights you are
 happy to hand to every admin. Give each machine its own worker token
 (`cmesh token create`) so one can be revoked (`cmesh token revoke`) without
-touching the others; rotate the shared and admin tokens with `cmesh
-coordinator --rotate-credentials`.
+touching the others, and once they all have one turn off the shared token
+(`--no-shared-worker-token`). Rotate the shared and admin tokens with `cmesh
+coordinator --rotate-credentials`. The coordinator prints its tokens only
+when it creates them; `cmesh coordinator --show-credentials` prints them
+again. `--max-worker-slots N` caps the slots any one worker session can
+claim (default 1024); set it to your largest machine's core count.
 Full details, including the lack of post-quantum key exchange:
 [docs/security-model.md](docs/security-model.md). To report a vulnerability,
 see [SECURITY.md](SECURITY.md).
