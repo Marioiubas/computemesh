@@ -8,6 +8,23 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A job a user cancelled with `cmesh cancel` no longer exits 0.** `cmesh wait`
+  and `submit --wait` returned 0 when no task had failed and the coordinator had
+  not cancelled the job itself, so a job cancelled by a user (tasks dropped or
+  killed, nothing failed) looked like a success to scripts and to tools that
+  record outcomes, such as Intelligence OS. The exit code is now 0 only when
+  every task succeeded, and 2 otherwise.
+
+### Added
+
+- **`--json` on `submit`, `wait` and `job`.** `submit --json` prints
+  `{"job", "tasks"}`; with `--wait`, and on `wait --json`, the finished job is
+  printed as JSON with a `state` (`succeeded`, `failed`, `cancelled`, `running`
+  or `pending`) and the `exit_code`. `job --json` prints the job and its tasks.
+  Progress output goes away in JSON mode, so stdout is one JSON document.
+
 ## [1.2.0] - 2026-12-06
 
 **Pipelines and hardware.** Jobs can depend on other jobs and receive their

@@ -217,6 +217,10 @@ enum Cmd {
         /// Block until the job finishes, showing progress.
         #[arg(short, long)]
         wait: bool,
+        /// Print the result as JSON on stdout: `{"job", "tasks"}`, or with
+        /// --wait the finished job (with `state` and `exit_code`).
+        #[arg(long)]
+        json: bool,
         /// Idempotency key (up to 128 bytes). Submitting again with the same
         /// key returns the existing job instead of creating a duplicate, for
         /// as long as that job is retained. Default: a random key per
@@ -294,12 +298,18 @@ enum Cmd {
         /// Show at most this many tasks.
         #[arg(long)]
         limit: Option<usize>,
+        /// Print the job and its tasks as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Wait for a job to finish.
     Wait {
         #[command(flatten)]
         conn: Conn,
         id: u64,
+        /// Print the finished job as JSON (with `state` and `exit_code`).
+        #[arg(long)]
+        json: bool,
     },
     /// Cancel a job: drop its pending tasks and kill its running ones.
     Cancel {
@@ -518,6 +528,7 @@ async fn run(cli: Cli) -> Result<i32> {
             cwd,
             env,
             wait,
+            json,
             request_id,
             inputs,
             collect,
@@ -593,9 +604,15 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
             }
             let (mut client, id, tasks) = submit_job(&conn, job, request_id).await?;
-            println!("submitted job {id} ({tasks} tasks)");
+            if json && !wait {
+                println!("{}", serde_json::json!({"job": id, "tasks": tasks}));
+            } else if json {
+                eprintln!("submitted job {id} ({tasks} tasks)");
+            } else {
+                println!("submitted job {id} ({tasks} tasks)");
+            }
             if wait {
-                return wait_job(&mut client, id).await;
+                return wait_job(&mut client, id, json).await;
             }
             Ok(0)
         }
@@ -691,9 +708,17 @@ async fn run(cli: Cli) -> Result<i32> {
             failed,
             output,
             limit,
+            json,
         } => {
             let mut client = connect(&conn).await?;
             let (job, tasks, truncated) = client.job_tasks(id, failed, output, limit).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"job": job_json(&job)?, "tasks": tasks, "truncated": truncated})
+                );
+                return Ok(0);
+            }
             print_summary(&job);
             print_blocked(&job, "  ");
             for t in &tasks {
@@ -744,9 +769,9 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Wait { conn, id } => {
+        Cmd::Wait { conn, id, json } => {
             let mut client = connect(&conn).await?;
-            wait_job(&mut client, id).await
+            wait_job(&mut client, id, json).await
         }
         Cmd::Cancel { conn, id } => {
             let mut client = connect(&conn).await?;
@@ -976,8 +1001,19 @@ async fn submit_job(
     }
 }
 
-async fn wait_job(client: &mut Client, id: u64) -> Result<i32> {
+async fn wait_job(client: &mut Client, id: u64, json: bool) -> Result<i32> {
     use std::io::Write;
+    if json {
+        // Machine-readable: no progress bar, one JSON document at the end.
+        loop {
+            let job = client.job(id).await?;
+            if client.is_complete(&job) {
+                println!("{}", job_json(&job)?);
+                return Ok(exit_code(&job));
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
     let mut shown_reasons: Vec<String> = Vec::new();
     let mut said_committing = false;
     loop {
@@ -1081,15 +1117,44 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Exit code of `cmesh wait` / `submit --wait` for a finished job: 2 if a
-/// task failed or the coordinator cancelled the job (a dependency failed),
-/// so a pipeline script stops there.
+/// Exit code of `cmesh wait` / `submit --wait` for a finished job: 0 only if
+/// every task succeeded. 2 if a task failed or the job was cancelled, by the
+/// coordinator (a dependency failed) or by a user (`cmesh cancel`), so a
+/// pipeline script stops there.
 fn exit_code(job: &JobView) -> i32 {
-    if job.failed > 0 || job.cancel_reason.is_some() {
-        2
-    } else {
+    if job_state(job) == "succeeded" {
         0
+    } else {
+        2
     }
+}
+
+/// One word for the job's outcome, for `--json` consumers:
+/// `pending`, `running`, `succeeded`, `failed` or `cancelled`.
+fn job_state(job: &JobView) -> &'static str {
+    if !job.finished {
+        if job.running > 0 || job.succeeded + job.failed + job.cancelled > 0 {
+            "running"
+        } else {
+            "pending"
+        }
+    } else if job.failed > 0 {
+        "failed"
+    } else if job.cancel_reason.is_some() || job.cancelled > 0 || job.succeeded < job.total {
+        "cancelled"
+    } else {
+        "succeeded"
+    }
+}
+
+/// The job as JSON, with `state` and the exit code `wait` would return.
+fn job_json(job: &JobView) -> Result<serde_json::Value> {
+    let mut v = serde_json::to_value(job)?;
+    v["state"] = serde_json::json!(job_state(job));
+    if job.finished {
+        v["exit_code"] = serde_json::json!(exit_code(job));
+    }
+    Ok(v)
 }
 
 async fn connect(conn: &Conn) -> Result<Client> {
@@ -1269,6 +1334,37 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(v: serde_json::Value) -> JobView {
+        let mut base = serde_json::json!({
+            "id": 7, "name": "j", "total": 4, "pending": 0, "running": 0,
+            "succeeded": 0, "failed": 0, "elapsed_ms": 10, "finished": true
+        });
+        for (k, x) in v.as_object().unwrap() {
+            base[k] = x.clone();
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn only_a_fully_succeeded_job_exits_zero() {
+        let ok = view(serde_json::json!({"succeeded": 4}));
+        assert_eq!((job_state(&ok), exit_code(&ok)), ("succeeded", 0));
+        let failed = view(serde_json::json!({"succeeded": 3, "failed": 1}));
+        assert_eq!((job_state(&failed), exit_code(&failed)), ("failed", 2));
+        // `cmesh cancel` by a user sets no cancel_reason: before this fix the
+        // job exited 0 and looked like a success to scripts.
+        let user_cancel = view(serde_json::json!({"succeeded": 1, "cancelled": 3}));
+        assert_eq!((job_state(&user_cancel), exit_code(&user_cancel)), ("cancelled", 2));
+        let dep_cancel = view(serde_json::json!({"cancelled": 4, "cancel_reason": "dependency job 3 failed"}));
+        assert_eq!(exit_code(&dep_cancel), 2);
+        let running = view(serde_json::json!({"finished": false, "running": 2, "succeeded": 1}));
+        assert_eq!(job_state(&running), "running");
+        let j = job_json(&user_cancel).unwrap();
+        assert_eq!(j["state"], "cancelled");
+        assert_eq!(j["exit_code"], 2);
+        assert_eq!(j["id"], 7);
+    }
 
     #[test]
     fn quoting_warning_only_for_split_arguments() {
