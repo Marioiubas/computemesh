@@ -80,7 +80,13 @@ pub(crate) fn stage_with(
                 ensure_inside(&root, &p, true)?;
             }
         }
-        stage_file(store, &root, e, allow_clone, &mut buf)?;
+        if let Err(err) = stage_file(store, &root, e, allow_clone, &mut buf) {
+            // If the cached copy is corrupt (the copy path reports that as a
+            // read error), re-hashing it moves it to quarantine, so the next
+            // attempt fetches a good copy instead of failing the same way.
+            let _ = store.verify(&e.digest);
+            return Err(err);
+        }
     }
     Ok(())
 }

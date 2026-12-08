@@ -18,10 +18,15 @@ and databases work unchanged.
 - **A worker can no longer claim the whole queue.** Workers report their
   own capacity, and the coordinator only required at least one slot, so a
   single worker token (shared or per-worker) claiming billions of slots was
-  handed every queued task. The coordinator now caps each worker's claimed
-  slots at `--max-worker-slots` (default and maximum 1024; set it to your
-  largest machine's core count), and caps CPUs, memory, tag count and
+  handed every queued task. The coordinator now caps each worker session's
+  claimed slots at `--max-worker-slots` (default and maximum 1024; set it to
+  your largest machine's core count), and caps CPUs, memory, tag count and
   length and the name. Changed claims are logged.
+- **A per-worker token has one live session.** When a per-worker token
+  connects again, its older session is closed, so one leaked `cmw_` token
+  cannot open many sessions to multiply the slot cap. The shared `w_` token
+  is used by every machine and cannot be limited this way: prefer
+  per-worker tokens and `--no-shared-worker-token`.
 - **Tokens are printed only when created.** `cmesh coordinator` used to
   print both tokens on every start, so they ended up in service logs. On
   later starts they are hidden; `cmesh coordinator --show-credentials`
@@ -30,27 +35,45 @@ and databases work unchanged.
 - **Workers warn when their tasks can read a coordinator's credentials**
   (a worker running as the coordinator's OS user). The README no longer
   suggests running a worker on the coordinator's machine as the same user.
-- **The worker state directory is created private (0700)** on Unix, so
-  other local users cannot read cached inputs or task workspaces.
+- **The worker's cache and workspaces are private (0700)** on Unix, so
+  other local users cannot read cached inputs or task workspaces. A
+  `--state-dir` the worker creates is also 0700; an existing one keeps its
+  mode.
 - **macOS: cloned inputs are verified.** Staging an input by APFS clone
-  skipped the hash check, so a task that rewrote a cached file in place
-  could feed changed bytes to later tasks on that worker.
+  skipped the hash check. This protects a task's inputs from earlier tasks
+  that rewrote a cached file; it is not a boundary between tasks, which
+  all run as the worker's user. A cached input that fails its check is now
+  quarantined and fetched again, instead of failing every later task.
 - **Handshake limits per IPv6 /64.** The per-address limit on pending
-  handshakes now counts an IPv6 /64 as one address.
+  handshakes now counts a public IPv6 /64 as one address. Unique-local and
+  link-local addresses are still limited one by one.
 
 ### Fixed
 
+- **Stopping a worker stops its tasks.** Ctrl-C or SIGTERM on `cmesh
+  worker` exited without killing running tasks, which kept running with no
+  one to report to. The worker now kills each task's process tree and then
+  exits.
+- **A failed input download no longer leaks cache space.** An interrupted
+  download kept its quota reservation, so after a few failures a worker
+  refused every input with "quota exceeded". The reservation is now freed,
+  and the worker also expires stale downloads every minute. A quota error
+  now names `--cache-max-bytes`.
+- **Two tasks of one job could fail to create their workspaces** when one
+  finished while the other started (`Invalid argument` or `No such file`).
+- A failed output upload no longer repeats the same error twice.
 - A worker that cannot reach the coordinator now says so at the default
   log level (first failure, then every 10th), instead of appearing to hang.
 - The README's first example ran Blender on a `scene.blend` that was never
   shipped to the workers, so every task failed. Examples now ship their
   files with `--input`, and the README explains where tasks run.
-- The coordinator banner names this machine's hostname instead of
+- The coordinator banner names the address it listens on (or, when it
+  listens on all addresses, this machine's hostname) instead of
   `<this-host>`.
 - Releases are built only after the test suite passes on the tag, and each
   release binary runs a coordinator, a worker and a job before it is
   packaged.
-- A timing-dependent artifact test failed on loaded machines.
+- Three timing-dependent tests failed on loaded machines.
 
 ## [1.2.0] - 2026-12-06
 

@@ -330,6 +330,15 @@ pub async fn download_into_store(
 ) -> Result<u64> {
     let mut size_known: Option<u64> = None;
     let mut last_err = None;
+    // Unless the download is published, its store session is aborted: on
+    // a final failure and when this future is dropped (task cancelled or
+    // timed out, session lost). Otherwise its quota reservation and temp
+    // file stayed until the worker restarted (1.2.1).
+    let mut guard = AbortUpload {
+        store,
+        id: None,
+        armed: true,
+    };
     for attempt in 0..3 {
         if attempt > 0 {
             match connector.connect().await {
@@ -341,14 +350,43 @@ pub async fn download_into_store(
                 }
             }
         }
-        match download_once(conn, store, digest, manifest, owner, &mut size_known).await {
-            Ok(n) => return Ok(n),
+        match download_once(
+            conn,
+            store,
+            digest,
+            manifest,
+            owner,
+            &mut size_known,
+            &mut guard.id,
+        )
+        .await
+        {
+            Ok(n) => {
+                guard.armed = false;
+                return Ok(n);
+            }
             // The hub refused (not authorised, not found): retrying won't help.
             Err(e) if e.downcast_ref::<ServerError>().is_some() => return Err(e),
             Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow!("download failed")))
+}
+
+/// Aborts a worker's download session in `store` when dropped while armed.
+struct AbortUpload<'a> {
+    store: &'a BlobStore,
+    id: Option<crate::artifacts::UploadId>,
+    armed: bool,
+}
+
+impl Drop for AbortUpload<'_> {
+    fn drop(&mut self) {
+        if let (true, Some(id)) = (self.armed, self.id.take()) {
+            // Unknown once finished or discarded: nothing to free then.
+            let _ = self.store.abort_upload(&id);
+        }
+    }
 }
 
 async fn download_once(
@@ -358,6 +396,7 @@ async fn download_once(
     manifest: bool,
     owner: &str,
     size_known: &mut Option<u64>,
+    session: &mut Option<crate::artifacts::UploadId>,
 ) -> Result<u64> {
     let start = match *size_known {
         Some(size) => {
@@ -374,6 +413,7 @@ async fn download_once(
     *size_known = Some(size);
     let s = store.clone();
     let id = tokio::task::spawn_blocking(move || s.begin_upload(digest, size)).await??;
+    *session = Some(id);
     let mut pos = start;
     while let Some(chunk) = conn.next_chunk().await? {
         let data = chunk.to_vec();

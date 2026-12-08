@@ -54,6 +54,11 @@ pub struct WorkerConfig {
     pub cache_max_bytes: u64,
     /// Keep each task's workspace after its result is sent (debugging).
     pub keep_workspaces: bool,
+    /// Set to `true` to stop the worker cleanly: running tasks are killed
+    /// (their whole process trees) and awaited before [`run`] returns.
+    /// Dropping the [`run`] future instead does not wait for that, so a
+    /// process that exits right after could leave task processes running.
+    pub stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// Default size of a worker's artifact cache (`--cache-max-bytes 50G`).
@@ -80,6 +85,7 @@ impl WorkerConfig {
             state_dir: None,
             cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
             keep_workspaces: false,
+            stop: None,
         }
     }
 }
@@ -93,6 +99,10 @@ struct Local {
     /// One download per digest at a time: concurrent tasks needing the same
     /// input wait for the first download instead of repeating it.
     downloads: Arc<std::sync::Mutex<HashMap<Digest, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Serialises creating a workspace with removing the empty shared
+    /// `job-<J>/task-<S>` parents of a finished one. Without it a task's
+    /// `create_dir_all` could lose its parent mid-way and fail (1.2.1).
+    tree: Arc<std::sync::Mutex<()>>,
 }
 
 impl Local {
@@ -137,19 +147,32 @@ impl Local {
     }
 }
 
+/// Makes `dir` private to the worker's user (0700) on Unix.
+fn restrict_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 impl Local {
     /// Opens `<state_dir>/artifacts` and resets `<state_dir>/workspaces`:
     /// workspaces and lease pins left by a previous run (a crash) belong to
     /// leases that are dead now.
     fn open(cfg: &WorkerConfig, dir: &Path) -> Result<Self> {
+        let created = !dir.exists();
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         // Cached inputs and task workspaces are private to the worker's user
-        // (1.2.1; earlier versions used the umask, usually 0755).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("restricting {}", dir.display()))?;
+        // (1.2.1; earlier versions used the umask, usually 0755). A state
+        // directory the user supplied (it may be shared, like /tmp) keeps its
+        // mode; the worker's own subdirectories are restricted below.
+        if created {
+            restrict_dir(dir)?;
         }
         if cfg.cache_max_bytes < crate::artifacts::DEFAULT_MAX_OUTPUT_BYTES {
             warn!(
@@ -167,6 +190,7 @@ impl Local {
             },
         )
         .context("opening the worker's artifact cache")?;
+        restrict_dir(&dir.join("artifacts"))?;
         for owner in store.owners_with_prefix("lease:")? {
             store.unpin(&owner)?;
         }
@@ -176,11 +200,13 @@ impl Local {
                 .with_context(|| format!("cleaning {}", workspaces.display()))?;
         }
         std::fs::create_dir_all(&workspaces)?;
+        restrict_dir(&workspaces)?;
         Ok(Local {
             store,
             workspaces,
             keep: cfg.keep_workspaces,
             downloads: Arc::default(),
+            tree: Arc::default(),
         })
     }
 }
@@ -218,6 +244,8 @@ impl DataAccess {
 enum SessionEnd {
     /// Connection dropped after a successful handshake.
     Lost,
+    /// [`WorkerConfig::stop`] was set; running tasks have been killed.
+    Stopped,
     /// The coordinator refused us; retrying won't help.
     Rejected(String),
 }
@@ -242,10 +270,31 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
         }
         None => None,
     };
+    // Backstop: abandoned download sessions free their quota after 10
+    // minutes without a write, as on the coordinator.
+    let _expire = local.as_ref().map(|l| {
+        let store = l.store.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                let s = store.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || s.expire_uploads(Duration::from_secs(600)))
+                        .await;
+            }
+        }))
+    });
     let mut backoff = Duration::from_millis(500);
     let mut failures: u32 = 0;
     loop {
+        if stop_requested(&cfg) {
+            return Ok(());
+        }
+        // Not raced against `stop` here: dropping a live session would not
+        // wait for its tasks to die. The session watches `stop` itself.
         match session(&cfg, local.as_ref()).await {
+            Ok(SessionEnd::Stopped) => return Ok(()),
             Ok(SessionEnd::Rejected(reason)) => bail!("coordinator rejected worker: {reason}"),
             Ok(SessionEnd::Lost) => {
                 warn!("lost connection to coordinator");
@@ -267,13 +316,20 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
         if !cfg.reconnect {
             return Ok(());
         }
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = wait_stop(cfg.stop.clone()) => return Ok(()),
+        }
         backoff = (backoff * 2).min(Duration::from_secs(10));
     }
 }
 
 async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd> {
-    let tls = match transport::connect(&cfg.coordinator, &cfg.fingerprint).await {
+    let connect = tokio::select! {
+        r = transport::connect(&cfg.coordinator, &cfg.fingerprint) => r,
+        _ = wait_stop(cfg.stop.clone()) => return Ok(SessionEnd::Stopped),
+    };
+    let tls = match connect {
         Ok(s) => s,
         Err(e) => {
             // Talking to the wrong machine is not a transient failure.
@@ -357,9 +413,15 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
     let mut heartbeat = tokio::time::interval(cfg.heartbeat);
     let name = cfg.info.name.clone();
     let mut last_inbound = Instant::now();
+    let mut stopped = false;
 
     loop {
         tokio::select! {
+            _ = wait_stop(cfg.stop.clone()) => {
+                info!(running = running.len(), "stopping: killing running tasks");
+                stopped = true;
+                break;
+            }
             m = in_rx.recv() => match m.inspect(|_| last_inbound = Instant::now()) {
                 Some(Msg::Assign { task }) => {
                     debug!(job = task.job, index = task.index, attempt = task.attempt, lease = task.lease, "running task");
@@ -419,8 +481,31 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
         }
     }
 
+    // Aborts every task and waits until each is dropped, which kills its
+    // process tree (TreeGuard / Job Object).
     running.shutdown().await;
-    Ok(SessionEnd::Lost)
+    Ok(if stopped {
+        SessionEnd::Stopped
+    } else {
+        SessionEnd::Lost
+    })
+}
+
+fn stop_requested(cfg: &WorkerConfig) -> bool {
+    cfg.stop.as_ref().is_some_and(|s| *s.borrow())
+}
+
+/// Resolves once `stop` is set to `true`; never without a stop channel (or
+/// once its sender is gone without setting it).
+async fn wait_stop(stop: Option<tokio::sync::watch::Receiver<bool>>) {
+    match stop {
+        Some(mut s) => {
+            if s.wait_for(|v| *v).await.is_err() {
+                std::future::pending::<()>().await
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 fn shell(command: &str) -> Command {
@@ -686,16 +771,10 @@ async fn run_workspace_task(
         store: store.clone(),
         owner: owner.clone(),
         busy: Arc::default(),
+        tree: ctx.local.tree.clone(),
     };
-    let (w, busy) = (ws.clone(), guard.busy.clone());
-    let made = tokio::task::spawn_blocking(move || {
-        let _busy = lock_busy(&busy);
-        if w.exists() {
-            remove_tree(&w)?;
-        }
-        std::fs::create_dir_all(&w)
-    })
-    .await;
+    let (w, busy, tree) = (ws.clone(), guard.busy.clone(), guard.tree.clone());
+    let made = tokio::task::spawn_blocking(move || make_workspace(&w, &busy, &tree)).await;
     if let Err(e) = made.map_err(io_err).and_then(|r| r) {
         return (
             fail(
@@ -718,10 +797,29 @@ async fn run_workspace_task(
         let m = match fetched {
             Some(Ok(m)) => m,
             Some(Err(e)) => {
+                // Name the machine whose limit was hit: the store's message
+                // reads the same as the coordinator's.
+                let quota = e.chain().any(|c| {
+                    matches!(
+                        c.downcast_ref::<crate::artifacts::ArtifactError>(),
+                        Some(
+                            crate::artifacts::ArtifactError::QuotaExceeded { .. }
+                                | crate::artifacts::ArtifactError::TooLarge { .. }
+                        )
+                    )
+                });
+                let hint = if quota {
+                    " (limit of this worker's cache: raise its --cache-max-bytes)"
+                } else {
+                    ""
+                };
                 return (
-                    fail(result, format!("failed to start: fetching inputs: {e:#}")),
+                    fail(
+                        result,
+                        format!("failed to start: fetching inputs: {e:#}{hint}"),
+                    ),
                     Some(guard),
-                )
+                );
             }
             None => return (fail(result, timed_out("fetching inputs")), Some(guard)),
         };
@@ -850,7 +948,14 @@ async fn collect_and_upload(
             upload_outputs(connector, store, &m, md)
                 .await
                 .map(|()| md)
-                .map_err(|e2| e2.context(format!("after an earlier failure: {e:#}")))
+                .map_err(|e2| {
+                    // Say the first error only when it differs from the second.
+                    if format!("{e:#}") == format!("{e2:#}") {
+                        e2.context("failed twice")
+                    } else {
+                        e2.context(format!("after an earlier failure: {e:#}"))
+                    }
+                })
         }
     }
 }
@@ -895,6 +1000,21 @@ struct WorkspaceGuard {
     store: BlobStore,
     owner: String,
     busy: Arc<std::sync::Mutex<()>>,
+    tree: Arc<std::sync::Mutex<()>>,
+}
+
+/// Creates an empty workspace at `w` (removing a stale one first).
+fn make_workspace(
+    w: &Path,
+    busy: &std::sync::Mutex<()>,
+    tree: &std::sync::Mutex<()>,
+) -> std::io::Result<()> {
+    let _busy = lock_busy(busy);
+    if w.exists() {
+        remove_tree(w)?;
+    }
+    let _tree = lock_busy(tree);
+    std::fs::create_dir_all(w)
 }
 
 /// Locks a workspace's `busy` mutex. A step that panicked while holding it
@@ -910,12 +1030,13 @@ const CLEANUP_ATTEMPTS: u32 = 30;
 
 impl Drop for WorkspaceGuard {
     fn drop(&mut self) {
-        let (path, keep, store, owner, busy) = (
+        let (path, keep, store, owner, busy, tree) = (
             std::mem::take(&mut self.path),
             self.keep,
             self.store.clone(),
             std::mem::take(&mut self.owner),
             self.busy.clone(),
+            self.tree.clone(),
         );
         std::thread::spawn(move || {
             // Blocking steps of an aborted task finish before anything is
@@ -940,7 +1061,9 @@ impl Drop for WorkspaceGuard {
                     attempt += 1;
                     std::thread::sleep(CLEANUP_RETRY);
                 }
-                // Drop the empty task-<S> and job-<J> directories too.
+                // Drop the empty task-<S> and job-<J> directories too, never
+                // while another task is creating its workspace under them.
+                let _tree = lock_busy(&tree);
                 let mut p = path.parent();
                 for _ in 0..2 {
                     match p {
@@ -1131,6 +1254,46 @@ fn total_memory_mb() -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// 1.2.1 (debug review): a finishing task removed the shared empty
+    /// `job-<J>/task-<S>` parents while another task of the job was creating
+    /// its workspace under them, which failed with EINVAL/ENOENT.
+    #[test]
+    fn concurrent_workspaces_never_lose_their_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            BlobStore::open_dir(dir.path().join("artifacts"), StoreConfig::default()).unwrap();
+        let root = dir.path().join("workspaces");
+        let tree: Arc<std::sync::Mutex<()>> = Arc::default();
+        let threads: Vec<_> = (0..4u64)
+            .map(|t| {
+                let (root, store, tree) = (root.clone(), store.clone(), tree.clone());
+                std::thread::spawn(move || {
+                    for i in 0..400u64 {
+                        let lease = t * 100_000 + i;
+                        let w = root
+                            .join("job-1")
+                            .join(format!("task-{}", i % 3))
+                            .join(format!("lease-{lease}"));
+                        let busy: Arc<std::sync::Mutex<()>> = Arc::default();
+                        make_workspace(&w, &busy, &tree)
+                            .unwrap_or_else(|e| panic!("creating {}: {e}", w.display()));
+                        drop(WorkspaceGuard {
+                            path: w,
+                            keep: false,
+                            store: store.clone(),
+                            owner: format!("lease:{lease}"),
+                            busy,
+                            tree: tree.clone(),
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
     /// Regression: cancelling a task while a blocking step was still
     /// creating its workspace left the workspace behind, because the cleanup
     /// thread removed it first and the step then recreated it.
@@ -1146,6 +1309,7 @@ mod tests {
             store,
             owner: "lease:9".into(),
             busy: Arc::default(),
+            tree: Arc::default(),
         };
         let busy = guard.busy.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
