@@ -8,7 +8,7 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
-## [1.2.1] - unreleased
+## [1.2.1] - 2026-12-08
 
 **Security fixes.** No protocol or database changes; 1.2.0 workers, clients
 and databases work unchanged.
