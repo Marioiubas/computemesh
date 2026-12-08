@@ -998,15 +998,13 @@ fn stage_refuses_tampered_blob_both_paths() {
             stage_with(&s, &m, &ws, allow_clone).is_err(),
             "tampered blob staged (allow_clone={allow_clone})"
         );
-        // The clone path removes its clone. (The copy path detects the
-        // mismatch at the end of the read; a failed staging never runs
-        // the task, and the worker discards the workspace.)
-        if allow_clone {
-            assert!(
-                fs::read(ws.join("in.txt")).map_or(true, |b| b != b"tampered bytes"),
-                "tampered clone left in the workspace"
-            );
-        }
+        // Neither path leaves the tampered bytes in the workspace (the copy
+        // path detects the mismatch at the end of the read and removes the
+        // partial file; without APFS the clone path is the copy path).
+        assert!(
+            !ws.join("in.txt").exists(),
+            "tampered file left in the workspace (allow_clone={allow_clone})"
+        );
         // The corrupt copy is quarantined, so a retry fetches it again.
         assert!(
             !s.has(&d).unwrap(),
