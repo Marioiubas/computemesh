@@ -535,16 +535,37 @@ enum TokenCmd {
     },
 }
 
-#[tokio::main]
-async fn main() {
+/// Stack of the thread that runs the CLI. `run` is one large state machine
+/// over every command; in debug builds it outgrew Windows' 1 MiB main-thread
+/// stack, so it runs on a thread of its own with room to spare.
+const MAIN_STACK: usize = 16 * 1024 * 1024;
+
+fn main() {
     // Behave like a normal Unix CLI when the reader of stdout goes away
     // (`cmesh status | head`): exit quietly instead of panicking in println!.
     #[cfg(unix)]
     // SAFETY: restoring the default disposition of SIGPIPE at startup, before
-    // any other thread could depend on it being ignored.
+    // any other thread exists.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    let main = std::thread::Builder::new()
+        .name("cmesh".into())
+        .stack_size(MAIN_STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("starting the tokio runtime")
+                .block_on(async_main())
+        })
+        .expect("starting the main thread");
+    // `async_main` exits the process itself; reaching here means it panicked.
+    let _ = main.join();
+    std::process::exit(101);
+}
+
+async fn async_main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("CMESH_LOG")
