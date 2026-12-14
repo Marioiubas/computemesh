@@ -59,6 +59,10 @@ pub struct WorkerConfig {
     /// Dropping the [`run`] future instead does not wait for that, so a
     /// process that exits right after could leave task processes running.
     pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// 1.3: the Sandbox `broker` binary. Probed at start (`broker
+    /// capabilities`); the worker refuses to start if it is unusable, and
+    /// without it never runs broker jobs (see [`crate::isolation`]).
+    pub broker: Option<PathBuf>,
 }
 
 /// Default size of a worker's artifact cache (`--cache-max-bytes 50G`).
@@ -86,6 +90,7 @@ impl WorkerConfig {
             cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
             keep_workspaces: false,
             stop: None,
+            broker: None,
         }
     }
 }
@@ -103,6 +108,8 @@ struct Local {
     /// `job-<J>/task-<S>` parents of a finished one. Without it a task's
     /// `create_dir_all` could lose its parent mid-way and fail (1.2.1).
     tree: Arc<std::sync::Mutex<()>>,
+    /// 1.3: the probed broker binary (broker tasks fail without it).
+    broker: Option<PathBuf>,
 }
 
 impl Local {
@@ -201,12 +208,19 @@ impl Local {
         }
         std::fs::create_dir_all(&workspaces)?;
         restrict_dir(&workspaces)?;
+        if cfg.broker.is_some() {
+            // Refuse to offer broker isolation from a place Sandbox would
+            // refuse every workspace in: the worker would attract every
+            // broker job and fail them all.
+            crate::isolation::check_workspace_root(&workspaces)?;
+        }
         Ok(Local {
             store,
             workspaces,
             keep: cfg.keep_workspaces,
             downloads: Arc::default(),
             tree: Arc::default(),
+            broker: cfg.broker.clone(),
         })
     }
 }
@@ -258,6 +272,17 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
     if !cfg.info.has_feature(features::GPUS) {
         cfg.info.features.push(features::GPUS.into());
     }
+    // 1.3: a broker the operator named must work, or the worker does not
+    // start (fail closed); its policy digest is what broker jobs match on.
+    cfg.info.broker = None;
+    if let Some(bin) = cfg.broker.clone() {
+        if cfg.state_dir.is_none() {
+            anyhow::bail!("--broker needs a state directory for task workspaces");
+        }
+        let info = tokio::task::spawn_blocking(move || crate::isolation::probe(&bin)).await??;
+        info!(policy = %info.policy_digest, "broker isolation available");
+        cfg.info.broker = Some(info);
+    }
     let local = match &cfg.state_dir {
         Some(dir) => {
             let dir = dir.clone();
@@ -287,9 +312,13 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
     });
     let mut backoff = Duration::from_millis(500);
     let mut failures: u32 = 0;
+    let mut reconnecting = false;
     loop {
         if stop_requested(&cfg) {
             return Ok(());
+        }
+        if reconnecting {
+            reprobe_broker(&mut cfg).await;
         }
         // Not raced against `stop` here: dropping a live session would not
         // wait for its tasks to die. The session watches `stop` itself.
@@ -300,6 +329,7 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
                 warn!("lost connection to coordinator");
                 backoff = Duration::from_millis(500);
                 failures = 0;
+                reconnecting = true;
             }
             Err(e) => {
                 // Visible at the default level (1.2.1): a wrong address or a
@@ -321,6 +351,31 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
             _ = wait_stop(cfg.stop.clone()) => return Ok(()),
         }
         backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// Before reconnecting, asks the broker again what it serves, so an edited
+/// `broker.toml` (a new policy digest) is what the coordinator matches on.
+/// A broker that stopped working is no longer reported: the worker keeps
+/// running native tasks and gets no broker ones (fail closed).
+async fn reprobe_broker(cfg: &mut WorkerConfig) {
+    let Some(bin) = cfg.broker.clone() else {
+        return;
+    };
+    let probed = tokio::task::spawn_blocking(move || crate::isolation::probe(&bin)).await;
+    match probed {
+        Ok(Ok(info)) => {
+            if cfg.info.broker.as_ref() != Some(&info) {
+                info!(policy = %info.policy_digest, "broker policy changed");
+            }
+            cfg.info.broker = Some(info);
+        }
+        Ok(Err(e)) => {
+            if cfg.info.broker.take().is_some() {
+                warn!("broker isolation no longer available, not offering it: {e:#}");
+            }
+        }
+        Err(e) => warn!("broker probe panicked: {e}"),
     }
 }
 
@@ -610,20 +665,31 @@ async fn run_process(
     cwd: Option<&Path>,
     deadline: Option<Instant>,
 ) -> TaskResult {
-    let start = Instant::now();
-    let mut result = TaskResult::for_task(task, worker);
-
     let mut cmd = shell(&task.command);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
     apply_task_env(&mut cmd, task);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     } else if let Some(dir) = &task.cwd {
         cmd.current_dir(dir);
     }
+    run_command(cmd, task, worker, deadline).await
+}
+
+/// Runs `cmd` for `task` in its own process group (Unix) or Job Object
+/// (Windows), keeping the tails of its output, and kills the whole tree at
+/// `deadline` (1.3: shared by the native and broker backends).
+pub(crate) async fn run_command(
+    mut cmd: Command,
+    task: &TaskSpec,
+    worker: String,
+    deadline: Option<Instant>,
+) -> TaskResult {
+    let start = Instant::now();
+    let mut result = TaskResult::for_task(task, worker);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     // Each task gets its own process group (Unix) or Job Object (Windows) so
     // a timeout, abort or lost connection kills everything the command
@@ -837,7 +903,27 @@ async fn run_workspace_task(
         }
     }
 
-    result = run_process(&task, worker, Some(&ws), deadline).await;
+    result = match task.isolation {
+        crate::isolation::Isolation::Native => {
+            run_process(&task, worker, Some(&ws), deadline).await
+        }
+        // Never run in a weaker tier than asked (1.3).
+        crate::isolation::Isolation::Broker => match &ctx.local.broker {
+            #[cfg(unix)]
+            Some(bin) => crate::isolation::run(&task, worker, &ws, deadline, bin).await,
+            #[cfg(not(unix))]
+            Some(_) => fail(
+                TaskResult::for_task(&task, worker),
+                "broker isolation is not available on this OS".into(),
+            ),
+            None => fail(
+                TaskResult::for_task(&task, worker),
+                "failed to start: broker isolation is not available on this worker \
+                 (start it with --broker)"
+                    .into(),
+            ),
+        },
+    };
     if result.success && !task.collect.is_empty() {
         match within(
             deadline,
@@ -1014,7 +1100,16 @@ fn make_workspace(
         remove_tree(w)?;
     }
     let _tree = lock_busy(tree);
-    std::fs::create_dir_all(w)
+    std::fs::create_dir_all(w)?;
+    // Private to the worker's user whatever the umask: Sandbox's broker
+    // refuses a workspace that group or others can write (1.3), and nobody
+    // else needs to read a task's files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(w, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Locks a workspace's `busy` mutex. A step that panicked while holding it
@@ -1042,6 +1137,17 @@ impl Drop for WorkspaceGuard {
             // Blocking steps of an aborted task finish before anything is
             // removed (they would recreate what was deleted).
             drop(lock_busy(&busy));
+            // A broker task's request (it holds the job's environment) and
+            // result live beside the workspace. `isolation::run` removes
+            // them when it finishes; an aborted, cancelled or disconnected
+            // task never gets there, so remove them here, even with
+            // --keep-workspaces.
+            let control = crate::isolation::control_dir(&path);
+            if control.exists() {
+                if let Err(e) = remove_tree(&control) {
+                    warn!("cannot remove {}: {e}", control.display());
+                }
+            }
             if !keep {
                 let mut attempt = 1;
                 loop {
@@ -1212,6 +1318,7 @@ pub fn detect_node_info(name: Option<String>, slots: Option<u32>, tags: Vec<Stri
         tags,
         features: vec![],
         gpus: vec![],
+        broker: None,
     }
 }
 
@@ -1294,6 +1401,55 @@ mod tests {
         }
     }
 
+    /// 1.3 review I1/I2: workspaces are private whatever the umask (the
+    /// broker refuses group-writable ones), and an aborted broker task's
+    /// request and result (the request holds the job's environment) are
+    /// removed with its workspace, even with --keep-workspaces.
+    #[cfg(unix)]
+    #[test]
+    fn workspaces_are_private_and_broker_files_never_outlive_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            BlobStore::open_dir(dir.path().join("artifacts"), StoreConfig::default()).unwrap();
+        for keep in [false, true] {
+            let ws = dir
+                .path()
+                .join(format!("workspaces/job-1/task-0/lease-{}", keep as u8));
+            let (busy, tree): (Arc<std::sync::Mutex<()>>, Arc<std::sync::Mutex<()>>) =
+                (Arc::default(), Arc::default());
+            // SAFETY: umask has no preconditions; restored right after.
+            let old = unsafe { libc::umask(0o002) };
+            let made = make_workspace(&ws, &busy, &tree);
+            unsafe { libc::umask(old) };
+            made.unwrap();
+            let mode = std::fs::metadata(&ws).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "workspace mode {mode:o}");
+            let control = crate::isolation::control_dir(&ws);
+            std::fs::create_dir(&control).unwrap();
+            std::fs::write(control.join("request.json"), "{\"env\":{}}").unwrap();
+            drop(WorkspaceGuard {
+                path: ws.clone(),
+                keep,
+                store: store.clone(),
+                owner: format!("lease:{}", keep as u8),
+                busy,
+                tree,
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while control.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !control.exists(),
+                "broker control dir left behind (keep={keep})"
+            );
+            if keep {
+                assert!(ws.exists(), "--keep-workspaces keeps the workspace itself");
+            }
+        }
+    }
+
     /// Regression: cancelling a task while a blocking step was still
     /// creating its workspace left the workspace behind, because the cleanup
     /// thread removed it first and the step then recreated it.
@@ -1349,6 +1505,8 @@ mod tests {
             collect: vec![],
             max_output_bytes: None,
             gpus: vec![],
+            isolation: Default::default(),
+            broker: None,
         }
     }
 

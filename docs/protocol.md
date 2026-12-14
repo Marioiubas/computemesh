@@ -90,12 +90,15 @@ like 1.0.0":
 | `gpus` (1.2) | GPU reservations: `JobSpec.gpus`/`vram_mb` are honoured, `TaskSpec.gpus` names the reserved devices, `WorkerView.busy_gpus` | Refuse `--gpus`/`--vram`: an older coordinator would ignore the fields and run the task on any machine without reserving a device |
 | `worker_tokens` (1.2) | Per-worker tokens: `cmw_…` tokens accepted in `HelloWorker`/`HelloData`, `TokenCreate`/`TokenList`/`TokenRevoke`, `WorkerView.token` | Refuse `cmesh token …` with a clear error before sending anything (an older coordinator would close the connection on the new message types); `status` shows no TOKEN column |
 | `dependencies` (1.2) | `JobSpec.after` / `JobSpec.inputs_from` are honoured; `JobView.depends_on` / `cancel_reason` are filled in | Refuse `--after` and `--inputs-from`: an older coordinator would drop the fields and **run the job at once**, before its dependencies finished |
+| `isolation` (1.3) | `JobSpec.isolation` / `JobSpec.broker` are honoured: a `broker` job is placed only on a worker whose `NodeInfo.broker` serves its policy digest ([ADR 0003](decisions/0003-execution-backends.md)) | Refuse `--isolation`: an older coordinator would drop the fields and run the job **natively**, as the worker's user |
 
 Workers announce their own capabilities in `NodeInfo.features` (1.1+,
 default `[]`): `artifacts` makes them eligible for jobs with inputs or
 outputs; `gpus` (1.2) means they expose `TaskSpec.gpus` to the task, and
 only then is their `NodeInfo.gpus` inventory used (a worker without it is
-treated as having no GPUs).
+treated as having no GPUs). A 1.3 worker started with `--broker` reports
+`NodeInfo.broker` (`contract`, `policy_digest`), probed from the broker
+itself; a claim with another contract or a malformed digest is dropped.
 
 Before 1.1, features only described optional fields of existing messages.
 1.1's `artifacts` also gates new message *types*: they are only ever sent to

@@ -106,6 +106,11 @@ impl Client {
         if !job.after.is_empty() || !job.inputs_from.is_empty() {
             self.require_dependencies()?;
         }
+        if !job.isolation.is_native() || job.broker.is_some() {
+            // Checked on the connection that submits: an older coordinator
+            // would drop the isolation fields and run the tasks natively.
+            self.require_isolation()?;
+        }
         match self.request(Msg::Submit { job, request_id }).await? {
             Msg::Submitted { id, tasks } => Ok((id, tasks)),
             other => bail!("unexpected reply: {other:?}"),
@@ -191,6 +196,19 @@ impl Client {
             bail!(
                 "this coordinator does not support GPU reservations (--gpus, --vram); \
                  it must run ComputeMesh 1.2 or newer"
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless the coordinator announced the 1.3 `isolation` feature:
+    /// an older coordinator would drop `--isolation broker` and run the
+    /// tasks natively, as the worker's user.
+    pub fn require_isolation(&self) -> Result<()> {
+        if !self.supports(features::ISOLATION) {
+            bail!(
+                "this coordinator does not support execution backends (--isolation); \
+                 it must run ComputeMesh 1.3 or newer"
             );
         }
         Ok(())

@@ -368,7 +368,11 @@ ComputeMesh 1.x deliberately does **not** provide:
   account (or in a VM/container you set up) if that matters. Never run a
   worker as root/Administrator unless every admin should be root on that
   machine. The per-task workspaces of 1.1 do not change this: they are
-  fresh directories, not a sandbox.
+  fresh directories, not a sandbox. Since 1.3 a job can ask for `broker`
+  isolation instead: its tasks run under Sandbox's `broker` (an OS sandbox
+  with brokered egress and credentials) on workers that offer it, and
+  never natively ([ADR 0003](decisions/0003-execution-backends.md)). That
+  sandbox shares the host kernel and does not isolate GPUs.
 * **Multi-tenant isolation.** All admins share one namespace: anyone with
   the admin token can see, and cancel, every job and its output.
 * **Resource enforcement.** `--mem` and `--cpus` are scheduling

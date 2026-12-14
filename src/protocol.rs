@@ -79,6 +79,12 @@ pub mod features {
     /// coordinator without it would ignore those fields and run the job at
     /// once, so clients must refuse to send them to it.
     pub const DEPENDENCIES: &str = "dependencies";
+    /// 1.3 execution backends: `JobSpec.isolation` / `JobSpec.broker` are
+    /// honoured (a broker job is placed only on a worker whose
+    /// `NodeInfo.broker` serves its policy). A coordinator without it would
+    /// drop the fields and run the job natively, so clients refuse to send
+    /// them to it.
+    pub const ISOLATION: &str = "isolation";
 
     /// Everything this build's coordinator supports.
     pub const ALL: &[&str] = &[
@@ -89,6 +95,7 @@ pub mod features {
         GPUS,
         WORKER_TOKENS,
         DEPENDENCIES,
+        ISOLATION,
     ];
 }
 
@@ -163,6 +170,10 @@ pub struct NodeInfo {
     /// feature). Each device is reserved whole by at most one task.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<GpuInfo>,
+    /// 1.3: the Sandbox broker on this host, as the worker probed it
+    /// (`broker capabilities`). Absent: the worker runs no broker jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<crate::isolation::BrokerInfo>,
 }
 
 impl NodeInfo {
@@ -222,6 +233,10 @@ impl NodeInfo {
         self.tags.truncate(MAX_WORKER_TAGS);
         if self.tags.len() != before {
             changed.push(format!("{} tags dropped", before - self.tags.len()));
+        }
+        if self.broker.as_ref().is_some_and(|b| !b.usable()) {
+            self.broker = None;
+            changed.push("unusable broker claim dropped".into());
         }
         (!changed.is_empty()).then(|| changed.join(", "))
     }
@@ -334,6 +349,17 @@ pub struct JobSpec {
     /// Devices with unknown VRAM (0, e.g. Apple Silicon) never satisfy it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub vram_mb: u64,
+    /// 1.3: where tasks run (default `native`). Needs the `isolation`
+    /// feature for anything else.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::isolation::Isolation::is_native"
+    )]
+    pub isolation: crate::isolation::Isolation,
+    /// 1.3: what a `broker` job's tasks may use from the worker host's
+    /// broker policy (required for `broker`, refused otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<crate::isolation::BrokerGrants>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -440,12 +466,22 @@ pub struct TaskSpec {
     /// this assignment. The worker exposes exactly these to the task.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<u32>,
+    /// 1.3: the job's execution backend.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::isolation::Isolation::is_native"
+    )]
+    pub isolation: crate::isolation::Isolation,
+    /// 1.3: the job's broker grants (for `broker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<crate::isolation::BrokerGrants>,
 }
 
 impl TaskSpec {
-    /// Does this task run in its own workspace (it has inputs or outputs)?
+    /// Does this task run in its own workspace (it has inputs or outputs,
+    /// or runs under the broker, which needs a directory of its own)?
     pub fn uses_workspace(&self) -> bool {
-        self.inputs.is_some() || !self.collect.is_empty()
+        self.inputs.is_some() || !self.collect.is_empty() || !self.isolation.is_native()
     }
 }
 
@@ -947,6 +983,7 @@ mod tests {
                 .collect(),
             features: vec![],
             gpus: vec![],
+            broker: None,
         };
         let what = n.sanitize_claims(32).expect("changes reported");
         assert!(what.contains("slots"), "{what}");
@@ -1002,6 +1039,8 @@ mod tests {
             vram_mb: 0,
             after: vec![],
             inputs_from: vec![],
+            isolation: Default::default(),
+            broker: None,
         }
     }
 

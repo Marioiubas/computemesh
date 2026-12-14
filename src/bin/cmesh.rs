@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
 use computemesh::gpu;
+use computemesh::isolation::{BrokerGrants, Isolation};
 use computemesh::protocol::{
     features, generate_token, JobSpec, JobView, WorkerView, MAX_REQUEST_ID,
 };
@@ -43,6 +44,22 @@ struct Conn {
     /// Admin token printed by `cmesh coordinator`.
     #[arg(short, long, env = "CMESH_ADMIN_TOKEN", hide_env_values = true)]
     token: String,
+}
+
+/// `--isolation`: where a job's tasks run (1.3).
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum IsolationArg {
+    Native,
+    Broker,
+}
+
+impl From<IsolationArg> for Isolation {
+    fn from(a: IsolationArg) -> Self {
+        match a {
+            IsolationArg::Native => Isolation::Native,
+            IsolationArg::Broker => Isolation::Broker,
+        }
+    }
 }
 
 fn default_state_dir() -> PathBuf {
@@ -171,6 +188,10 @@ enum Cmd {
         /// Keep each task's workspace after it finishes (debugging).
         #[arg(long)]
         keep_workspaces: bool,
+        /// Run `--isolation broker` jobs with this Sandbox `broker` binary
+        /// (probed at start: the worker does not start if it is unusable).
+        #[arg(long, value_name = "PATH")]
+        broker: Option<PathBuf>,
         /// GPUs to offer: a count (the first N detected) or `none`.
         /// Default: every NVIDIA GPU `nvidia-smi` reports, or the Apple
         /// Silicon GPU. If nothing is detected, declares N generic devices
@@ -213,6 +234,25 @@ enum Cmd {
         /// Only run on workers that have this tag (repeatable).
         #[arg(long = "require")]
         require_tags: Vec<String>,
+        /// Where tasks run: `native` (the worker's user; trusted work) or
+        /// `broker` (Sandbox's process sandbox, brokered egress and
+        /// credentials). A broker job waits for a worker that offers it.
+        /// A broker task without --timeout is ended after 24 hours.
+        #[arg(long, value_enum, default_value = "native")]
+        isolation: IsolationArg,
+        /// Broker policy digest the job is authorised against (from
+        /// `broker capabilities` on the workers; needed with --isolation broker).
+        #[arg(long, value_name = "sha256:…")]
+        broker_policy: Option<String>,
+        /// Egress entry id of the broker policy the tasks may use (repeatable).
+        #[arg(long = "broker-network", value_name = "ID")]
+        broker_network: Vec<String>,
+        /// Credential name the selected egress entries use (repeatable).
+        #[arg(long = "broker-credential", value_name = "NAME")]
+        broker_credentials: Vec<String>,
+        /// Pinned MCP server of the broker policy (repeatable).
+        #[arg(long = "broker-mcp", value_name = "NAME")]
+        broker_mcp: Vec<String>,
         /// Attempts per task before it is marked failed.
         #[arg(long, default_value_t = 3)]
         attempts: u32,
@@ -514,6 +554,7 @@ async fn run(cli: Cli) -> Result<i32> {
             state_dir,
             cache_max_bytes,
             keep_workspaces,
+            broker,
             gpus,
             gpu_ids,
         } => {
@@ -548,6 +589,7 @@ async fn run(cli: Cli) -> Result<i32> {
             cfg.state_dir = Some(worker_dir);
             cfg.cache_max_bytes = cache_max_bytes;
             cfg.keep_workspaces = keep_workspaces;
+            cfg.broker = broker;
             // Ctrl-C or SIGTERM stops the worker cleanly: running tasks
             // (whole process trees) are killed and awaited before exiting.
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -574,6 +616,11 @@ async fn run(cli: Cli) -> Result<i32> {
             gpus,
             vram,
             require_tags,
+            isolation,
+            broker_policy,
+            broker_network,
+            broker_credentials,
+            broker_mcp,
             attempts,
             timeout,
             cwd,
@@ -620,6 +667,13 @@ async fn run(cli: Cli) -> Result<i32> {
                 vram_mb: vram,
                 after,
                 inputs_from,
+                isolation: isolation.into(),
+                broker: broker_policy.map(|policy_digest| BrokerGrants {
+                    policy_digest,
+                    network: broker_network,
+                    credentials: broker_credentials,
+                    mcp_servers: broker_mcp,
+                }),
             };
             let mut job = job;
             if vram > 0 && gpus == 0 {
@@ -629,6 +683,10 @@ async fn run(cli: Cli) -> Result<i32> {
                 // Refuse before uploading anything: an older coordinator
                 // would ignore --gpus and run the task anywhere.
                 connect(&conn).await?.require_gpus()?;
+            }
+            if !job.isolation.is_native() || job.broker.is_some() {
+                // An older coordinator would drop these and run natively.
+                connect(&conn).await?.require_isolation()?;
             }
             if let Some(r) = &request_id {
                 if r.is_empty() || r.len() > MAX_REQUEST_ID {
@@ -712,6 +770,9 @@ async fn run(cli: Cli) -> Result<i32> {
                     );
                     if let Some(line) = gpu_line(w) {
                         println!("       {line}");
+                    }
+                    if let Some(b) = &w.info.broker {
+                        println!("       broker isolation, policy {}", b.policy_digest);
                     }
                 }
             }

@@ -293,6 +293,7 @@ mod tests {
             tags: vec![],
             features: vec![],
             gpus: vec![],
+            broker: None,
         }
     }
 

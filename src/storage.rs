@@ -95,6 +95,11 @@ const MIGRATIONS: &[&str] = &[
      CREATE UNIQUE INDEX worker_tokens_active_name ON worker_tokens(name)
          WHERE name IS NOT NULL AND revoked_ms IS NULL;
      ALTER TABLE jobs ADD COLUMN cancel_reason TEXT;",
+    // v4 (1.3): no schema change. The version bump is the point: job specs
+    // may now carry `isolation: broker`, which a 1.2 coordinator would not
+    // understand and would run natively. 1.2 refuses a database newer than
+    // its schema, so a downgrade fails closed instead.
+    "INSERT OR REPLACE INTO meta (key, value) VALUES ('min_version', '1.3.0');",
 ];
 
 /// Schema version this build creates and understands.
@@ -867,7 +872,7 @@ mod tests {
             .unwrap();
         }
         let mut s = Storage::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 3);
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
         let jobs = s.load_all().unwrap();
         assert_eq!((jobs[0].id, jobs[0].tasks.len()), (4, 1));
         assert_eq!(
@@ -1028,6 +1033,25 @@ mod tests {
         }
         let err = Storage::open(&path).unwrap_err();
         assert!(format!("{err:#}").contains("newer"), "{err:#}");
+    }
+
+    #[test]
+    fn a_1_3_database_is_refused_by_older_coordinators() {
+        // 1.0-1.2 understand schema 3 at most and refuse anything newer
+        // (`refuses_newer_schema`), so they never replay broker jobs as
+        // native ones.
+        let (_d, path) = tmp();
+        let s = Storage::open(&path).unwrap();
+        assert!(s.schema_version().unwrap() > 3);
+        let v: String = s
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'min_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, "1.3.0");
     }
 
     #[test]
