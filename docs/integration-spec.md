@@ -965,9 +965,16 @@ anything if the coordinator lacks the feature a flag needs:
 
 ### 7.3 What scripts may parse
 
-There is **no machine-readable output**: no `--json` and no `-q`. The 1.x
-promise covers command names, flags and exit codes. **No doc promises any
-output format.** In practice:
+**Use `--json`** (1.3): `status`, `job`, `wait`, `submit`, `cancel`,
+`service run|list|stop` and `doctor` print one versioned
+`computemesh.cli/v1` document on stdout. Its compatibility rules, document
+kinds and every field are in [json-output.md](json-output.md). Failures
+print a `kind: "error"` document and exit 1.
+
+The rest of this section is about the text output, for older `cmesh`
+binaries and commands without `--json`. The 1.x promise covers command
+names, flags and exit codes; **no doc promises the text format.** In
+practice:
 
 **Relied on by shipped examples and code comments** (most likely to stay
 stable):
@@ -1131,7 +1138,7 @@ The server's side of the contract:
 
 | Missing | Status in the docs |
 |---|---|
-| Machine-readable CLI output (`--json`, `submit -q`) | Planned in `strategy.md` Phase 1 ("1.3"). **Not implemented on this branch** |
+| `--json` for `fetch`, `token`, `artifacts`; `submit -q` | Not planned yet. `--json` exists for status, job, wait, submit, cancel, service and doctor ([json-output.md](json-output.md)) |
 | HTTP/JSON management API (`--api-listen`, `/v1`, OpenAPI, scoped bearer tokens) | **1.4** ("versioned management API", `roadmap-ai.md`). `strategy.md` lists "HTTP API exposed on the network" as out of scope (§11) |
 | Python SDK (PyO3 over `client.rs`) | **1.4** (`roadmap-ai.md`). Unversioned "planned for 1.x" in `ROADMAP.md`. "Out for 12 months" in `strategy.md` |
 | Load-balancing gateway for services | **1.5** (`services.md`, `roadmap-ai.md`) |

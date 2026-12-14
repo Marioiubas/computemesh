@@ -16,6 +16,7 @@
 //! the networking, and [`protocol`] defines the wire format.
 
 pub mod artifacts;
+pub mod cli_json;
 pub mod client;
 pub mod coordinator;
 pub mod dependencies;

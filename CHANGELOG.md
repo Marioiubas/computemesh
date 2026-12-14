@@ -24,12 +24,20 @@ the failure semantics only change in backward-compatible ways.
 - **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model
   with `llama-server`. The model is shipped to the worker, and readiness comes
   from `/health`.
+- **JSON output** ([docs/json-output.md](docs/json-output.md)): `--json` on
+  `status`, `job`, `wait`, `submit`, `cancel`, `service run|list|stop` and
+  `doctor` prints one `computemesh.cli/v1` document on stdout. The schema is
+  versioned apart from the wire protocol and only grows compatibly within
+  `v1`. Jobs carry a one-word `state` (`pending`, `blocked`, `running`,
+  `succeeded`, `failed`, `cancelled`). Failures print a `kind: "error"`
+  document and exit 1; `wait`/`submit --wait` keep exit code 2 for a failed
+  job.
 - **`cmesh doctor`** checks a machine's setup: CPU, memory, GPUs, model
   runtimes on the `PATH`, the worker state directory's permissions and
   whether a worker's tasks could read a coordinator's credentials. With
   `-c`/`-f` it also tests the TLS connection and the fingerprint, and with an
-  admin token it lists the coordinator's features. `--json` for scripts;
-  exits 1 if a check failed.
+  admin token it lists the coordinator's features. Exits 1 if a check
+  failed.
 - **Hardware details.** Workers report their CPU model and, for NVIDIA GPUs,
   the uuid, driver version and compute capability (`nvidia-smi`; drivers too
   old for `compute_cap` fall back to the 1.2 query). `cmesh status

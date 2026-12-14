@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use computemesh::cli_json::{self as out, Envelope};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
 use computemesh::gpu;
@@ -13,6 +15,34 @@ use computemesh::tokens::{parse_duration_secs, WorkerTokenInfo};
 use computemesh::transfer::{self, fmt_bytes};
 use computemesh::transport::parse_fingerprint;
 use computemesh::worker::{self, WorkerConfig};
+
+/// Set when the command was asked for `--json`: a failure is then also
+/// reported as a JSON document on stdout.
+static JSON_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// Prints one `computemesh.cli/v1` document on stdout.
+fn emit<T: serde::Serialize>(kind: &'static str, body: T) {
+    println!("{}", Envelope::new(kind, body).to_line());
+}
+
+/// Whether `cmd` asked for JSON output.
+fn wants_json(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Submit { json, .. }
+        | Cmd::Doctor { json, .. }
+        | Cmd::Status { json, .. }
+        | Cmd::Job { json, .. }
+        | Cmd::Wait { json, .. }
+        | Cmd::Cancel { json, .. } => *json,
+        Cmd::Service {
+            cmd:
+                ServiceCmd::Run { json, .. }
+                | ServiceCmd::List { json, .. }
+                | ServiceCmd::Stop { json, .. },
+        } => *json,
+        _ => false,
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -188,6 +218,9 @@ enum Cmd {
     Submit {
         #[command(flatten)]
         conn: Conn,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
         /// Inclusive index range, e.g. 1:300. Each index becomes one task.
         #[arg(short, long, default_value = "0:0")]
         range: String,
@@ -302,6 +335,9 @@ enum Cmd {
         /// report them).
         #[arg(long)]
         hardware: bool,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Check this machine's setup: hardware, GPUs, model runtimes, the
     /// worker state directory and, with --coordinator and --fingerprint, the
@@ -327,6 +363,9 @@ enum Cmd {
     Job {
         #[command(flatten)]
         conn: Conn,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
         id: u64,
         /// Only show failed tasks.
         #[arg(long)]
@@ -343,12 +382,18 @@ enum Cmd {
         #[command(flatten)]
         conn: Conn,
         id: u64,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Cancel a job: drop its pending tasks and kill its running ones.
     Cancel {
         #[command(flatten)]
         conn: Conn,
         id: u64,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -361,6 +406,9 @@ enum ServiceCmd {
     Run {
         #[command(flatten)]
         conn: Conn,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
         #[arg(short, long)]
         name: Option<String>,
         /// Number of replicas.
@@ -422,12 +470,18 @@ enum ServiceCmd {
     List {
         #[command(flatten)]
         conn: Conn,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Stop a service: kill its replicas and never restart them.
     Stop {
         #[command(flatten)]
         conn: Conn,
         id: u64,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -498,9 +552,19 @@ async fn main() {
         )
         .with_target(false)
         .init();
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    JSON_OUTPUT.store(wants_json(&cli.cmd), Ordering::Relaxed);
+    match run(cli).await {
         Ok(code) => std::process::exit(code),
         Err(e) => {
+            if JSON_OUTPUT.load(Ordering::Relaxed) {
+                emit(
+                    "error",
+                    out::ErrorOut {
+                        error: format!("{e:#}"),
+                    },
+                );
+            }
             eprintln!("error: {e:#}");
             std::process::exit(1);
         }
@@ -701,6 +765,7 @@ async fn run(cli: Cli) -> Result<i32> {
             after,
             inputs_from,
             command,
+            json,
         } => {
             let (start, end) = parse_range(&range)?;
             if let Some(warning) = quoting_warning(&command) {
@@ -770,6 +835,23 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
             }
             let (mut client, id, tasks) = submit_job(&conn, job, request_id).await?;
+            if json {
+                let (code, job) = if wait {
+                    let job = wait_quiet(&mut client, id).await?;
+                    (exit_code(&job), Some(out::Job::from(&job)))
+                } else {
+                    (0, None)
+                };
+                emit(
+                    "submitted",
+                    out::SubmittedOut {
+                        job_id: id,
+                        tasks,
+                        job,
+                    },
+                );
+                return Ok(code);
+            }
             println!("submitted job {id} ({tasks} tasks)");
             if wait {
                 return wait_job(&mut client, id).await;
@@ -799,15 +881,23 @@ async fn run(cli: Cli) -> Result<i32> {
                 _ => {}
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                emit("doctor", &report);
             } else {
                 print!("{}", report.to_text());
             }
             Ok(i32::from(report.failed()))
         }
-        Cmd::Status { conn, hardware } => {
+        Cmd::Status {
+            conn,
+            hardware,
+            json,
+        } => {
             let mut client = connect(&conn).await?;
             let (workers, jobs, jobs_omitted) = client.status().await?;
+            if json {
+                emit("status", out::StatusOut::new(&workers, &jobs, jobs_omitted));
+                return Ok(0);
+            }
             let show_token = client.supports(features::WORKER_TOKENS);
             let total: u32 = workers.iter().map(|w| w.info.slots).sum();
             let busy: u32 = workers.iter().map(|w| w.busy_slots).sum();
@@ -910,6 +1000,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Job {
             conn,
+            json,
             id,
             failed,
             output,
@@ -917,6 +1008,20 @@ async fn run(cli: Cli) -> Result<i32> {
         } => {
             let mut client = connect(&conn).await?;
             let (job, tasks, truncated) = client.job_tasks(id, failed, output, limit).await?;
+            if json {
+                emit(
+                    "job",
+                    out::JobOut {
+                        job: out::Job::from(&job),
+                        tasks: tasks
+                            .iter()
+                            .map(|t| out::Task::from_view(t, output))
+                            .collect(),
+                        tasks_truncated: truncated,
+                    },
+                );
+                return Ok(0);
+            }
             print_summary(&job);
             print_blocked(&job, "  ");
             for t in &tasks {
@@ -967,14 +1072,30 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Wait { conn, id } => {
+        Cmd::Wait { conn, id, json } => {
             let mut client = connect(&conn).await?;
+            if json {
+                let job = wait_quiet(&mut client, id).await?;
+                emit(
+                    "job",
+                    out::JobOut {
+                        job: out::Job::from(&job),
+                        tasks: vec![],
+                        tasks_truncated: false,
+                    },
+                );
+                return Ok(exit_code(&job));
+            }
             wait_job(&mut client, id).await
         }
         Cmd::Service { cmd } => service_cmd(cmd).await,
-        Cmd::Cancel { conn, id } => {
+        Cmd::Cancel { conn, id, json } => {
             let mut client = connect(&conn).await?;
             client.cancel(id).await?;
+            if json {
+                emit("cancelled", out::CancelledOut { job_id: id });
+                return Ok(0);
+            }
             println!(
                 "cancelled job {id} (pending tasks dropped, running tasks killed, \
                  jobs depending on it cancelled)"
@@ -1199,6 +1320,7 @@ async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
             env,
             mut inputs,
             command,
+            json,
         } => {
             if replicas == 0 || replicas as usize > computemesh::protocol::MAX_REPLICAS {
                 bail!(
@@ -1280,13 +1402,29 @@ async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
                 job.inputs = Some(upload_inputs(&mut client, &inputs).await?);
             }
             let (_, id, n) = submit_job(&conn, job, None).await?;
+            if json {
+                emit(
+                    "submitted",
+                    out::SubmittedOut {
+                        job_id: id,
+                        tasks: n,
+                        job: None,
+                    },
+                );
+                return Ok(0);
+            }
             println!("started service {id} ({n} replicas); see `cmesh service list`");
             Ok(0)
         }
-        ServiceCmd::List { conn } => {
+        ServiceCmd::List { conn, json } => {
             let mut client = connect(&conn).await?;
             let (_, jobs, _) = client.status().await?;
             let services: Vec<_> = jobs.iter().filter(|j| j.service && !j.finished).collect();
+            if json {
+                let services = services.into_iter().map(out::Service::from).collect();
+                emit("services", out::ServicesOut { services });
+                return Ok(0);
+            }
             if services.is_empty() {
                 println!("no services running");
                 return Ok(0);
@@ -1310,12 +1448,16 @@ async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
             }
             Ok(0)
         }
-        ServiceCmd::Stop { conn, id } => {
+        ServiceCmd::Stop { conn, id, json } => {
             let mut client = connect(&conn).await?;
             if !client.job(id).await?.service {
                 bail!("job {id} is not a service; use `cmesh cancel`");
             }
             client.cancel(id).await?;
+            if json {
+                emit("cancelled", out::CancelledOut { job_id: id });
+                return Ok(0);
+            }
             println!("stopped service {id}");
             Ok(0)
         }
@@ -1354,6 +1496,18 @@ async fn submit_job(
             Ok((client, id, tasks))
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Waits, printing nothing, until job `id`'s outcome is complete (committed,
+/// with a 1.0.1+ coordinator), and returns it.
+async fn wait_quiet(client: &mut Client, id: u64) -> Result<JobView> {
+    loop {
+        let job = client.job(id).await?;
+        if client.is_complete(&job) {
+            return Ok(job);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
