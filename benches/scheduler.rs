@@ -41,6 +41,7 @@ fn node(i: u64) -> NodeInfo {
         tags: vec![],
         features: vec![],
         gpus: vec![],
+        cpu_model: None,
     }
 }
 
@@ -66,6 +67,7 @@ fn job(tasks: i64) -> JobSpec {
         vram_mb: 0,
         after: vec![],
         inputs_from: vec![],
+        service: None,
     }
 }
 

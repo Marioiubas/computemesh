@@ -90,6 +90,7 @@ like 1.0.0":
 | `gpus` (1.2) | GPU reservations: `JobSpec.gpus`/`vram_mb` are honoured, `TaskSpec.gpus` names the reserved devices, `WorkerView.busy_gpus` | Refuse `--gpus`/`--vram`: an older coordinator would ignore the fields and run the task on any machine without reserving a device |
 | `worker_tokens` (1.2) | Per-worker tokens: `cmw_…` tokens accepted in `HelloWorker`/`HelloData`, `TokenCreate`/`TokenList`/`TokenRevoke`, `WorkerView.token` | Refuse `cmesh token …` with a clear error before sending anything (an older coordinator would close the connection on the new message types); `status` shows no TOKEN column |
 | `dependencies` (1.2) | `JobSpec.after` / `JobSpec.inputs_from` are honoured; `JobView.depends_on` / `cancel_reason` are filled in | Refuse `--after` and `--inputs-from`: an older coordinator would drop the fields and **run the job at once**, before its dependencies finished |
+| `services` (1.3) | `JobSpec.service` is honoured (replicas restart instead of finishing), `replica_status` is accepted, and `JobView.service` / `endpoints` / `restarts` and `TaskView.replica` / `endpoint` are filled in. From a worker: it allocates ports, runs health checks and reports `replica_status` | Refuse `cmesh service run`: an older coordinator would run each replica **once, as a plain task** |
 
 Workers announce their own capabilities in `NodeInfo.features` (1.1+,
 default `[]`): `artifacts` makes them eligible for jobs with inputs or
@@ -118,6 +119,7 @@ Direction: **W** worker, **C** coordinator, **A** admin client (`cmesh`).
 | `heartbeat` | W → C, C → W | `running: u32` | Liveness. Workers send it every 3 s with their running count; the coordinator's writer sends `running: 0` as a ping every `heartbeat_timeout / 3` (clamped to 50 ms..5 s) |
 | `task_done` | W → C | `result: TaskResult` | Outcome of one assignment |
 | `abort` | C → W | `job: u64`, `slot: usize`, `lease: u64` | Kill the process of this assignment (job cancelled). Matched on all three fields, so a late abort can never kill a newer run of the same task. The worker answers with a `task_done` whose `error` is `"cancelled"` |
+| `replica_status` | W → C | `job: u64`, `slot: usize`, `lease: u64`, `state: "starting"\|"ready"\|"unhealthy"`, `port: u16?` (1.3, `services`) | A service replica's health changed. Applied only from the worker holding that replica under `lease`, as for `task_done`. The coordinator lists `ready` replicas as endpoints `<worker address>:<port>` |
 | `submit` | A → C | `job: JobSpec`, `request_id: string?` (optional, 1.0.1+, 1–128 bytes) | Create a job. With `request_id`: if a job with that key was already committed, reply with its `submitted` instead of creating another; concurrent submits with one key create one job. The key is stored with the job and deleted with it by retention. Omitted from the JSON when absent |
 | `submitted` | C → A | `id: u64`, `tasks: usize` | Job created **and committed to storage** |
 | `status` | A → C | none | Ask for workers and jobs |
@@ -160,12 +162,20 @@ Worker connections are asynchronous in both directions.
 | `tags` | [string] | Capability labels |
 | `features` | [string] | 1.1: protocol capabilities, e.g. `artifacts`, `gpus` (default `[]`, omitted when empty) |
 | `gpus` | [GpuInfo] | 1.2: GPU inventory (default `[]`, omitted when empty); ignored without the `gpus` feature |
+| `cpu_model` | string | 1.3, informational: CPU model name (absent when unknown; truncated to 128 bytes) |
 
 `GpuInfo`: `index` (u32, the vendor's device index, i.e. the `nvidia-smi`
 index in PCI bus order), `name` (string), `vram_mb` (u64, 0 = unknown or
-shared, as on Apple Silicon), `kind` (`cuda`, `metal` or `generic`). The
+shared, as on Apple Silicon), `kind` (`cuda`, `metal` or `generic`), and in
+1.3, informational and absent when unknown: `uuid` (NVIDIA `GPU-…`),
+`driver` (driver version) and `compute_capability` (e.g. `8.9`). The
 coordinator keeps the first device per index, at most 64 devices, and
-truncates names to 128 bytes.
+truncates names to 128 bytes and the 1.3 strings to 64 bytes.
+
+The 1.3 fields need no feature string: they only describe the machine, an
+older coordinator ignores them, and an older worker omits them. A 1.3 worker
+also adds tags for the model servers on its `PATH` (`llama.cpp`, `vllm`,
+`mlx`; see [services.md](services.md)).
 
 `JobSpec` (fields marked *default* may be omitted):
 

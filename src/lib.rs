@@ -16,14 +16,19 @@
 //! the networking, and [`protocol`] defines the wire format.
 
 pub mod artifacts;
+pub mod cli_json;
 pub mod client;
 pub mod coordinator;
 pub mod dependencies;
+pub mod doctor;
 pub mod gpu;
+pub mod hardware;
 pub mod hub;
 pub mod persist;
 pub mod protocol;
+pub mod runtime;
 pub mod scheduler;
+pub mod service;
 pub mod storage;
 pub mod tokens;
 pub mod transfer;

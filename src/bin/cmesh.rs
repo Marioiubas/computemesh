@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use computemesh::cli_json::{self as out, Envelope};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
 use computemesh::gpu;
@@ -13,6 +15,34 @@ use computemesh::tokens::{parse_duration_secs, WorkerTokenInfo};
 use computemesh::transfer::{self, fmt_bytes};
 use computemesh::transport::parse_fingerprint;
 use computemesh::worker::{self, WorkerConfig};
+
+/// Set when the command was asked for `--json`: a failure is then also
+/// reported as a JSON document on stdout.
+static JSON_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// Prints one `computemesh.cli/v1` document on stdout.
+fn emit<T: serde::Serialize>(kind: &'static str, body: T) {
+    println!("{}", Envelope::new(kind, body).to_line());
+}
+
+/// Whether `cmd` asked for JSON output.
+fn wants_json(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Submit { json, .. }
+        | Cmd::Doctor { json, .. }
+        | Cmd::Status { json, .. }
+        | Cmd::Job { json, .. }
+        | Cmd::Wait { json, .. }
+        | Cmd::Cancel { json, .. } => *json,
+        Cmd::Service {
+            cmd:
+                ServiceCmd::Run { json, .. }
+                | ServiceCmd::List { json, .. }
+                | ServiceCmd::Stop { json, .. },
+        } => *json,
+        _ => false,
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -154,7 +184,9 @@ enum Cmd {
         /// Concurrent task slots (default: logical CPU count).
         #[arg(short, long)]
         slots: Option<u32>,
-        /// Capability tags, e.g. --tag gpu --tag blender.
+        /// Capability tags, e.g. --tag gpu --tag blender. Added
+        /// automatically: `gpu`/`cuda`/`metal` for detected GPUs, and
+        /// `llama.cpp`, `vllm`, `mlx` for model servers on the PATH.
         #[arg(long = "tag")]
         tags: Vec<String>,
         /// Display name (default: hostname).
@@ -186,6 +218,9 @@ enum Cmd {
     Submit {
         #[command(flatten)]
         conn: Conn,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
         /// Inclusive index range, e.g. 1:300. Each index becomes one task.
         #[arg(short, long, default_value = "0:0")]
         range: String,
@@ -276,6 +311,12 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Run, list and stop services: long-running replicas that are
+    /// restarted when they exit and health-checked (1.3).
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
     /// Inspect or clean the coordinator's artifact store.
     Artifacts {
         #[command(subcommand)]
@@ -290,11 +331,41 @@ enum Cmd {
     Status {
         #[command(flatten)]
         conn: Conn,
+        /// Also show each worker's CPU model and GPU details (1.3 workers
+        /// report them).
+        #[arg(long)]
+        hardware: bool,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check this machine's setup: hardware, GPUs, model runtimes, the
+    /// worker state directory and, with --coordinator and --fingerprint, the
+    /// connection to a coordinator. Exits 1 if a check failed.
+    Doctor {
+        /// Coordinator to test the connection to.
+        #[arg(short, long, env = "CMESH_COORDINATOR")]
+        coordinator: Option<String>,
+        /// Its certificate fingerprint (needed with --coordinator).
+        #[arg(short, long, env = "CMESH_FINGERPRINT")]
+        fingerprint: Option<String>,
+        /// Admin token, to also check it and list the coordinator's features.
+        #[arg(short, long, env = "CMESH_ADMIN_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Worker state directory to check (default: ~/.computemesh/worker).
+        #[arg(long, env = "CMESH_WORKER_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show one job's tasks and their output.
     Job {
         #[command(flatten)]
         conn: Conn,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
         id: u64,
         /// Only show failed tasks.
         #[arg(long)]
@@ -311,12 +382,106 @@ enum Cmd {
         #[command(flatten)]
         conn: Conn,
         id: u64,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Cancel a job: drop its pending tasks and kill its running ones.
     Cancel {
         #[command(flatten)]
         conn: Conn,
         id: u64,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run
+enum ServiceCmd {
+    /// Start a service. Each replica runs COMMAND (or a model server, with
+    /// --runtime) until `cmesh service stop`; one that exits or fails its
+    /// health check is started again.
+    Run {
+        #[command(flatten)]
+        conn: Conn,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
+        #[arg(short, long)]
+        name: Option<String>,
+        /// Number of replicas.
+        #[arg(short, long, default_value_t = 1)]
+        replicas: u32,
+        /// Give each replica a free port: `{port}` in the command, PORT and
+        /// CMESH_PORT in its environment. Its endpoint is worker:port.
+        #[arg(long)]
+        port: bool,
+        /// Health check: http:/path, tcp or exec:<command>.
+        #[arg(long, value_name = "CHECK")]
+        health: Option<String>,
+        /// Seconds a replica may take to start before failed checks count.
+        #[arg(long, default_value_t = 60)]
+        start_period: u64,
+        /// Seconds between health checks.
+        #[arg(long, default_value_t = 5)]
+        health_interval: u64,
+        /// Failed checks in a row that restart a replica.
+        #[arg(long, default_value_t = 3)]
+        health_threshold: u32,
+        /// Longest wait between restarts of a crashing replica, in seconds.
+        #[arg(long, default_value_t = 300)]
+        max_backoff: u64,
+        /// Serve a model with this runtime (llama.cpp); sets the command,
+        /// port and health check. Needs --model.
+        #[arg(long, requires = "model")]
+        runtime: Option<String>,
+        /// Model file for --runtime; shipped to the replicas' workers.
+        #[arg(long, requires = "runtime")]
+        model: Option<PathBuf>,
+        /// Slots each replica occupies.
+        #[arg(long, default_value_t = 1)]
+        cpus: u32,
+        /// Memory (MiB) reserved per replica.
+        #[arg(long, default_value_t = 0)]
+        mem: u64,
+        /// Whole GPUs reserved per replica.
+        #[arg(long, default_value_t = 0)]
+        gpus: u32,
+        /// Minimum VRAM (MiB) of every GPU given to a replica.
+        #[arg(long, value_name = "MiB", default_value_t = 0)]
+        vram: u64,
+        /// Only run on workers that have this tag (repeatable).
+        #[arg(long = "require")]
+        require_tags: Vec<String>,
+        /// Extra environment variables, KEY=VALUE (repeatable).
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        /// Upload a file or directory into every replica's workspace
+        /// (PATH[:DEST], repeatable).
+        #[arg(long = "input", value_name = "PATH[:DEST]")]
+        inputs: Vec<String>,
+        /// The replica command (with --runtime: extra server arguments).
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// List services, their replicas and endpoints.
+    List {
+        #[command(flatten)]
+        conn: Conn,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a service: kill its replicas and never restart them.
+    Stop {
+        #[command(flatten)]
+        conn: Conn,
+        id: u64,
+        /// Print one JSON document (schema computemesh.cli/v1) instead of text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -370,16 +535,37 @@ enum TokenCmd {
     },
 }
 
-#[tokio::main]
-async fn main() {
+/// Stack of the thread that runs the CLI. `run` is one large state machine
+/// over every command; in debug builds it outgrew Windows' 1 MiB main-thread
+/// stack, so it runs on a thread of its own with room to spare.
+const MAIN_STACK: usize = 16 * 1024 * 1024;
+
+fn main() {
     // Behave like a normal Unix CLI when the reader of stdout goes away
     // (`cmesh status | head`): exit quietly instead of panicking in println!.
     #[cfg(unix)]
     // SAFETY: restoring the default disposition of SIGPIPE at startup, before
-    // any other thread could depend on it being ignored.
+    // any other thread exists.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    let main = std::thread::Builder::new()
+        .name("cmesh".into())
+        .stack_size(MAIN_STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("starting the tokio runtime")
+                .block_on(async_main())
+        })
+        .expect("starting the main thread");
+    // `async_main` exits the process itself; reaching here means it panicked.
+    let _ = main.join();
+    std::process::exit(101);
+}
+
+async fn async_main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("CMESH_LOG")
@@ -387,9 +573,19 @@ async fn main() {
         )
         .with_target(false)
         .init();
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    JSON_OUTPUT.store(wants_json(&cli.cmd), Ordering::Relaxed);
+    match run(cli).await {
         Ok(code) => std::process::exit(code),
         Err(e) => {
+            if JSON_OUTPUT.load(Ordering::Relaxed) {
+                emit(
+                    "error",
+                    out::ErrorOut {
+                        error: format!("{e:#}"),
+                    },
+                );
+            }
             eprintln!("error: {e:#}");
             std::process::exit(1);
         }
@@ -525,6 +721,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 .transpose()
                 .map_err(anyhow::Error::msg)?;
             gpu::configure(&mut info, gpus, ids.as_deref()).map_err(anyhow::Error::msg)?;
+            computemesh::hardware::add_runtime_tags(&mut info.tags);
             if let Some(m) = memory {
                 info.mem_mb = if info.mem_mb == 0 {
                     m
@@ -536,8 +733,11 @@ async fn run(cli: Cli) -> Result<i32> {
                 "worker {} ({} {}, {} cpus, {} slots, {} MiB) -> {}",
                 info.name, info.os, info.arch, info.cpus, info.slots, info.mem_mb, coordinator
             );
+            if let Some(cpu) = &info.cpu_model {
+                println!("  cpu: {cpu}");
+            }
             for g in &info.gpus {
-                println!("  gpu {}: {} ({})", g.index, g.name, fmt_vram(g.vram_mb));
+                println!("  gpu {}", gpu_detail(g));
             }
             if !info.tags.is_empty() {
                 println!("  tags: {}", info.tags.join(", "));
@@ -586,6 +786,7 @@ async fn run(cli: Cli) -> Result<i32> {
             after,
             inputs_from,
             command,
+            json,
         } => {
             let (start, end) = parse_range(&range)?;
             if let Some(warning) = quoting_warning(&command) {
@@ -620,6 +821,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 vram_mb: vram,
                 after,
                 inputs_from,
+                service: None,
             };
             let mut job = job;
             if vram > 0 && gpus == 0 {
@@ -654,15 +856,69 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
             }
             let (mut client, id, tasks) = submit_job(&conn, job, request_id).await?;
+            if json {
+                let (code, job) = if wait {
+                    let job = wait_quiet(&mut client, id).await?;
+                    (exit_code(&job), Some(out::Job::from(&job)))
+                } else {
+                    (0, None)
+                };
+                emit(
+                    "submitted",
+                    out::SubmittedOut {
+                        job_id: id,
+                        tasks,
+                        job,
+                    },
+                );
+                return Ok(code);
+            }
             println!("submitted job {id} ({tasks} tasks)");
             if wait {
                 return wait_job(&mut client, id).await;
             }
             Ok(0)
         }
-        Cmd::Status { conn } => {
+        Cmd::Doctor {
+            coordinator,
+            fingerprint,
+            token,
+            state_dir,
+            json,
+        } => {
+            let mut report = computemesh::doctor::Report::new();
+            // Detection runs external tools and can block for seconds.
+            let mut report = tokio::task::spawn_blocking(move || {
+                report.check_machine();
+                let dir = state_dir.unwrap_or_else(|| default_state_dir().join("worker"));
+                let creds = readable_coordinator_credentials(&dir);
+                report.check_worker(&dir, creds);
+                report
+            })
+            .await?;
+            match (coordinator, fingerprint) {
+                (Some(c), Some(f)) => report.check_coordinator(&c, &f, token.as_deref()).await,
+                (Some(_), None) => bail!("--coordinator needs --fingerprint"),
+                _ => {}
+            }
+            if json {
+                emit("doctor", &report);
+            } else {
+                print!("{}", report.to_text());
+            }
+            Ok(i32::from(report.failed()))
+        }
+        Cmd::Status {
+            conn,
+            hardware,
+            json,
+        } => {
             let mut client = connect(&conn).await?;
             let (workers, jobs, jobs_omitted) = client.status().await?;
+            if json {
+                emit("status", out::StatusOut::new(&workers, &jobs, jobs_omitted));
+                return Ok(0);
+            }
             let show_token = client.supports(features::WORKER_TOKENS);
             let total: u32 = workers.iter().map(|w| w.info.slots).sum();
             let busy: u32 = workers.iter().map(|w| w.busy_slots).sum();
@@ -710,7 +966,24 @@ async fn run(cli: Cli) -> Result<i32> {
                         w.failed,
                         w.info.tags.join(",")
                     );
-                    if let Some(line) = gpu_line(w) {
+                    if hardware {
+                        println!(
+                            "       cpu: {} ({} cpus)",
+                            w.info.cpu_model.as_deref().unwrap_or("unknown"),
+                            w.info.cpus
+                        );
+                        for g in &w.info.gpus {
+                            println!(
+                                "       gpu {}{}",
+                                gpu_detail(g),
+                                if w.busy_gpus.contains(&g.index) {
+                                    " busy"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                    } else if let Some(line) = gpu_line(w) {
                         println!("       {line}");
                     }
                 }
@@ -748,6 +1021,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Job {
             conn,
+            json,
             id,
             failed,
             output,
@@ -755,6 +1029,20 @@ async fn run(cli: Cli) -> Result<i32> {
         } => {
             let mut client = connect(&conn).await?;
             let (job, tasks, truncated) = client.job_tasks(id, failed, output, limit).await?;
+            if json {
+                emit(
+                    "job",
+                    out::JobOut {
+                        job: out::Job::from(&job),
+                        tasks: tasks
+                            .iter()
+                            .map(|t| out::Task::from_view(t, output))
+                            .collect(),
+                        tasks_truncated: truncated,
+                    },
+                );
+                return Ok(0);
+            }
             print_summary(&job);
             print_blocked(&job, "  ");
             for t in &tasks {
@@ -805,13 +1093,30 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Wait { conn, id } => {
+        Cmd::Wait { conn, id, json } => {
             let mut client = connect(&conn).await?;
+            if json {
+                let job = wait_quiet(&mut client, id).await?;
+                emit(
+                    "job",
+                    out::JobOut {
+                        job: out::Job::from(&job),
+                        tasks: vec![],
+                        tasks_truncated: false,
+                    },
+                );
+                return Ok(exit_code(&job));
+            }
             wait_job(&mut client, id).await
         }
-        Cmd::Cancel { conn, id } => {
+        Cmd::Service { cmd } => service_cmd(cmd).await,
+        Cmd::Cancel { conn, id, json } => {
             let mut client = connect(&conn).await?;
             client.cancel(id).await?;
+            if json {
+                emit("cancelled", out::CancelledOut { job_id: id });
+                return Ok(0);
+            }
             println!(
                 "cancelled job {id} (pending tasks dropped, running tasks killed, \
                  jobs depending on it cancelled)"
@@ -1005,6 +1310,181 @@ async fn upload_inputs(
 /// coordinator then returns the job if the first attempt was committed,
 /// instead of creating a second one. Not retried against a 1.0.0
 /// coordinator, which ignores the key.
+fn parse_env(env: &[String]) -> Result<Vec<(String, String)>> {
+    env.iter()
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => Ok((k.to_string(), v.to_string())),
+            None => bail!("--env expects KEY=VALUE, got {kv:?}"),
+        })
+        .collect()
+}
+
+async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
+    match cmd {
+        ServiceCmd::Run {
+            conn,
+            name,
+            replicas,
+            port,
+            health,
+            start_period,
+            health_interval,
+            health_threshold,
+            max_backoff,
+            runtime,
+            model,
+            cpus,
+            mem,
+            gpus,
+            vram,
+            mut require_tags,
+            env,
+            mut inputs,
+            command,
+            json,
+        } => {
+            if replicas == 0 || replicas as usize > computemesh::protocol::MAX_REPLICAS {
+                bail!(
+                    "--replicas must be 1 to {}",
+                    computemesh::protocol::MAX_REPLICAS
+                );
+            }
+            let (command, service) = match (runtime, model) {
+                (Some(rt), Some(model)) => {
+                    let rt: computemesh::runtime::Runtime =
+                        rt.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+                    let m = computemesh::runtime::model_service(rt, &model, &command)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    inputs.push(m.input);
+                    require_tags.extend(m.require_tag);
+                    (m.command, m.service)
+                }
+                _ => {
+                    if command.is_empty() {
+                        bail!("give the replica command after --, or --runtime and --model");
+                    }
+                    if let Some(warning) = quoting_warning(&command) {
+                        eprintln!("{warning}");
+                    }
+                    let health = health
+                        .map(|h| {
+                            computemesh::protocol::HealthCheck::parse_probe(&h).map(|probe| {
+                                computemesh::protocol::HealthCheck {
+                                    probe,
+                                    interval_secs: health_interval,
+                                    timeout_secs: health_interval.clamp(1, 3),
+                                    failure_threshold: health_threshold,
+                                    start_period_secs: start_period,
+                                }
+                            })
+                        })
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    (
+                        command.join(" "),
+                        computemesh::protocol::ServiceSpec {
+                            port,
+                            health,
+                            max_backoff_secs: max_backoff,
+                        },
+                    )
+                }
+            };
+            let mut job = JobSpec {
+                name: name.unwrap_or_else(|| command.chars().take(40).collect()),
+                command,
+                start: 0,
+                end: i64::from(replicas) - 1,
+                step: 1,
+                cpus,
+                min_mem_mb: 0,
+                mem_mb: mem,
+                require_tags,
+                max_attempts: 1,
+                timeout_secs: None,
+                cwd: None,
+                env: parse_env(&env)?,
+                inputs: None,
+                collect: vec![],
+                max_output_bytes: None,
+                gpus,
+                vram_mb: vram,
+                after: vec![],
+                inputs_from: vec![],
+                service: Some(service),
+            };
+            let mut client = connect(&conn).await?;
+            client.require_services()?;
+            if gpus > 0 {
+                client.require_gpus()?;
+            }
+            if !inputs.is_empty() {
+                client.require_artifacts()?;
+                job.inputs = Some(upload_inputs(&mut client, &inputs).await?);
+            }
+            let (_, id, n) = submit_job(&conn, job, None).await?;
+            if json {
+                emit(
+                    "submitted",
+                    out::SubmittedOut {
+                        job_id: id,
+                        tasks: n,
+                        job: None,
+                    },
+                );
+                return Ok(0);
+            }
+            println!("started service {id} ({n} replicas); see `cmesh service list`");
+            Ok(0)
+        }
+        ServiceCmd::List { conn, json } => {
+            let mut client = connect(&conn).await?;
+            let (_, jobs, _) = client.status().await?;
+            let services: Vec<_> = jobs.iter().filter(|j| j.service && !j.finished).collect();
+            if json {
+                let services = services.into_iter().map(out::Service::from).collect();
+                emit("services", out::ServicesOut { services });
+                return Ok(0);
+            }
+            if services.is_empty() {
+                println!("no services running");
+                return Ok(0);
+            }
+            println!("  ID     NAME                 READY  RESTARTS  ENDPOINTS");
+            for j in services {
+                println!(
+                    "  {:<6} {:<20} {:>2}/{:<2}  {:>8}  {}",
+                    j.id,
+                    truncate(&j.name, 20),
+                    j.endpoints.len(),
+                    j.total,
+                    j.restarts,
+                    if j.endpoints.is_empty() {
+                        "-".to_string()
+                    } else {
+                        j.endpoints.join(" ")
+                    }
+                );
+                print_blocked(j, "         ");
+            }
+            Ok(0)
+        }
+        ServiceCmd::Stop { conn, id, json } => {
+            let mut client = connect(&conn).await?;
+            if !client.job(id).await?.service {
+                bail!("job {id} is not a service; use `cmesh cancel`");
+            }
+            client.cancel(id).await?;
+            if json {
+                emit("cancelled", out::CancelledOut { job_id: id });
+                return Ok(0);
+            }
+            println!("stopped service {id}");
+            Ok(0)
+        }
+    }
+}
+
 async fn submit_job(
     conn: &Conn,
     job: JobSpec,
@@ -1015,6 +1495,9 @@ async fn submit_job(
     let mut client = connect(conn).await?;
     if job.uses_artifacts() || job.max_output_bytes.is_some() {
         client.require_artifacts()?;
+    }
+    if job.service.is_some() {
+        client.require_services()?;
     }
     if !job.after.is_empty() || !job.inputs_from.is_empty() {
         // An older coordinator would ignore the dependencies and run the
@@ -1034,6 +1517,18 @@ async fn submit_job(
             Ok((client, id, tasks))
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Waits, printing nothing, until job `id`'s outcome is complete (committed,
+/// with a 1.0.1+ coordinator), and returns it.
+async fn wait_quiet(client: &mut Client, id: u64) -> Result<JobView> {
+    loop {
+        let job = client.job(id).await?;
+        if client.is_complete(&job) {
+            return Ok(job);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
@@ -1142,14 +1637,16 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Exit code of `cmesh wait` / `submit --wait` for a finished job: 2 if a
-/// task failed or the coordinator cancelled the job (a dependency failed),
-/// so a pipeline script stops there.
+/// Exit code of `cmesh wait` / `submit --wait` for a finished job: 0 only
+/// if every task succeeded. A failed task, a job the coordinator cancelled
+/// (a dependency failed) and, from 1.3, a job a user cancelled (or a
+/// stopped service) give 2, so neither a pipeline script nor an evidence
+/// recorder mistakes unfinished work for success.
 fn exit_code(job: &JobView) -> i32 {
-    if job.failed > 0 || job.cancel_reason.is_some() {
-        2
-    } else {
+    if out::job_state(job) == "succeeded" {
         0
+    } else {
+        2
     }
 }
 
@@ -1277,6 +1774,18 @@ fn fmt_ms(ms: u64) -> String {
     }
 }
 
+/// `0: NVIDIA GeForce RTX 4090 (24 GiB, driver 550.54.15, compute 8.9)`.
+fn gpu_detail(g: &computemesh::protocol::GpuInfo) -> String {
+    let mut parts = vec![fmt_vram(g.vram_mb)];
+    if let Some(d) = &g.driver {
+        parts.push(format!("driver {d}"));
+    }
+    if let Some(c) = &g.compute_capability {
+        parts.push(format!("compute {c}"));
+    }
+    format!("{}: {} ({})", g.index, g.name, parts.join(", "))
+}
+
 fn fmt_vram(mb: u64) -> String {
     if mb == 0 {
         "VRAM unknown/shared".into()
@@ -1366,6 +1875,19 @@ fn this_host_hint() -> String {
 /// tasks run as the worker's OS user, so a worker sharing the coordinator's
 /// user hands every task the admin token (1.2.1).
 fn warn_if_coordinator_readable(worker_dir: &std::path::Path) {
+    if let Some(creds) = readable_coordinator_credentials(worker_dir) {
+        eprintln!(
+            "WARNING: this worker's tasks can read the coordinator credentials in {}.\n\
+             \x20        Any task could take the admin token and run commands on every machine.\n\
+             \x20        Run the worker as a separate OS user (see README, \"Join every machine\").",
+            creds.display()
+        );
+    }
+}
+
+/// A coordinator `credentials.json` this user can read, looked for in the
+/// usual places around `worker_dir`.
+fn readable_coordinator_credentials(worker_dir: &std::path::Path) -> Option<PathBuf> {
     let mut candidates = vec![default_state_dir()];
     if let Ok(d) = std::env::var("CMESH_STATE_DIR") {
         candidates.push(PathBuf::from(d));
@@ -1384,18 +1906,10 @@ fn warn_if_coordinator_readable(worker_dir: &std::path::Path) {
             );
         }
     }
-    for dir in candidates {
-        let creds = dir.join("credentials.json");
-        if std::fs::File::open(&creds).is_ok() {
-            eprintln!(
-                "WARNING: this worker's tasks can read the coordinator credentials in {}.\n\
-                 \x20        Any task could take the admin token and run commands on every machine.\n\
-                 \x20        Run the worker as a separate OS user (see README, \"Join every machine\").",
-                creds.display()
-            );
-            return;
-        }
-    }
+    candidates
+        .into_iter()
+        .map(|dir| dir.join("credentials.json"))
+        .find(|creds| std::fs::File::open(creds).is_ok())
 }
 
 #[cfg(test)]

@@ -367,13 +367,18 @@ See [examples/pipeline](examples/pipeline) and
 | `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--no-shared-worker-token`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G) |
 | `cmesh token create\|list\|revoke` | Per-worker tokens | `create [--name NAME] [--expires 30d]` (prints the token once), `list`, `revoke <ID\|NAME>` |
 | `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (shared or per-worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces`, `--gpus N\|none`, `--gpu-ids 0,2` |
-| `cmesh submit` | Submit one task per index | `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--gpus`, `--vram` (MiB), `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G), `--after JOB`, `--inputs-from JOB` |
+| `cmesh submit` | Submit one task per index | `--json`, `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--gpus`, `--vram` (MiB), `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G), `--after JOB`, `--inputs-from JOB` |
+| `cmesh service run\|list\|stop` | Long-running, health-checked replicas (1.3, [docs/services.md](docs/services.md)) | `--json`, `-r/--replicas`, `--port`, `--health http:/path\|tcp\|exec:CMD`, `--start-period` (60), `--runtime llama.cpp --model FILE`, plus `--cpus`, `--mem`, `--gpus`, `--vram`, `--require`, `--input`, `-e` |
 | `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
 | `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |
-| `cmesh status` | Workers and jobs, and why stuck jobs wait | |
-| `cmesh job <id>` | One job's tasks | `--failed`, `-o/--output`, `--limit` |
-| `cmesh wait <id>` | Block until a job finishes and its outcome is committed | |
-| `cmesh cancel <id>` | Cancel a job | |
+| `cmesh status` | Workers and jobs, and why stuck jobs wait | `--hardware` (CPU model, GPU driver and compute capability), `--json` |
+| `cmesh doctor` | Check this machine's setup and, with `-c -f [-t]`, its connection to a coordinator (1.3) | `--state-dir`, `--json`; exits 1 if a check failed |
+| `cmesh job <id>` | One job's tasks | `--failed`, `-o/--output`, `--limit`, `--json` |
+| `cmesh wait <id>` | Block until a job finishes and its outcome is committed | `--json` |
+| `cmesh cancel <id>` | Cancel a job | `--json` |
+
+For programs, `--json` prints one versioned document (`computemesh.cli/v1`)
+instead of the tables: see [docs/json-output.md](docs/json-output.md).
 
 Client commands take `-c/--coordinator` (`CMESH_COORDINATOR`, default
 `127.0.0.1:7878`), `-f/--fingerprint` (`CMESH_FINGERPRINT`) and
