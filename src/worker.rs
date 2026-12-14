@@ -59,6 +59,10 @@ pub struct WorkerConfig {
     /// Dropping the [`run`] future instead does not wait for that, so a
     /// process that exits right after could leave task processes running.
     pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// 1.3: the Sandbox `broker` binary. Probed at start (`broker
+    /// capabilities`); the worker refuses to start if it is unusable, and
+    /// without it never runs broker jobs (see [`crate::isolation`]).
+    pub broker: Option<PathBuf>,
 }
 
 /// Default size of a worker's artifact cache (`--cache-max-bytes 50G`).
@@ -86,6 +90,7 @@ impl WorkerConfig {
             cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
             keep_workspaces: false,
             stop: None,
+            broker: None,
         }
     }
 }
@@ -103,6 +108,8 @@ struct Local {
     /// `job-<J>/task-<S>` parents of a finished one. Without it a task's
     /// `create_dir_all` could lose its parent mid-way and fail (1.2.1).
     tree: Arc<std::sync::Mutex<()>>,
+    /// 1.3: the probed broker binary (broker tasks fail without it).
+    broker: Option<PathBuf>,
 }
 
 impl Local {
@@ -207,6 +214,7 @@ impl Local {
             keep: cfg.keep_workspaces,
             downloads: Arc::default(),
             tree: Arc::default(),
+            broker: cfg.broker.clone(),
         })
     }
 }
@@ -257,6 +265,17 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
     // empty inventory (it then simply never gets GPU tasks).
     if !cfg.info.has_feature(features::GPUS) {
         cfg.info.features.push(features::GPUS.into());
+    }
+    // 1.3: a broker the operator named must work, or the worker does not
+    // start (fail closed); its policy digest is what broker jobs match on.
+    cfg.info.broker = None;
+    if let Some(bin) = cfg.broker.clone() {
+        if cfg.state_dir.is_none() {
+            anyhow::bail!("--broker needs a state directory for task workspaces");
+        }
+        let info = tokio::task::spawn_blocking(move || crate::isolation::probe(&bin)).await??;
+        info!(policy = %info.policy_digest, "broker isolation available");
+        cfg.info.broker = Some(info);
     }
     let local = match &cfg.state_dir {
         Some(dir) => {
@@ -610,20 +629,31 @@ async fn run_process(
     cwd: Option<&Path>,
     deadline: Option<Instant>,
 ) -> TaskResult {
-    let start = Instant::now();
-    let mut result = TaskResult::for_task(task, worker);
-
     let mut cmd = shell(&task.command);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
     apply_task_env(&mut cmd, task);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     } else if let Some(dir) = &task.cwd {
         cmd.current_dir(dir);
     }
+    run_command(cmd, task, worker, deadline).await
+}
+
+/// Runs `cmd` for `task` in its own process group (Unix) or Job Object
+/// (Windows), keeping the tails of its output, and kills the whole tree at
+/// `deadline` (1.3: shared by the native and broker backends).
+pub(crate) async fn run_command(
+    mut cmd: Command,
+    task: &TaskSpec,
+    worker: String,
+    deadline: Option<Instant>,
+) -> TaskResult {
+    let start = Instant::now();
+    let mut result = TaskResult::for_task(task, worker);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     // Each task gets its own process group (Unix) or Job Object (Windows) so
     // a timeout, abort or lost connection kills everything the command
@@ -837,7 +867,27 @@ async fn run_workspace_task(
         }
     }
 
-    result = run_process(&task, worker, Some(&ws), deadline).await;
+    result = match task.isolation {
+        crate::isolation::Isolation::Native => {
+            run_process(&task, worker, Some(&ws), deadline).await
+        }
+        // Never run in a weaker tier than asked (1.3).
+        crate::isolation::Isolation::Broker => match &ctx.local.broker {
+            #[cfg(unix)]
+            Some(bin) => crate::isolation::run(&task, worker, &ws, deadline, bin).await,
+            #[cfg(not(unix))]
+            Some(_) => fail(
+                TaskResult::for_task(&task, worker),
+                "broker isolation is not available on this OS".into(),
+            ),
+            None => fail(
+                TaskResult::for_task(&task, worker),
+                "failed to start: broker isolation is not available on this worker \
+                 (start it with --broker)"
+                    .into(),
+            ),
+        },
+    };
     if result.success && !task.collect.is_empty() {
         match within(
             deadline,
@@ -1212,6 +1262,7 @@ pub fn detect_node_info(name: Option<String>, slots: Option<u32>, tags: Vec<Stri
         tags,
         features: vec![],
         gpus: vec![],
+        broker: None,
     }
 }
 
@@ -1349,6 +1400,8 @@ mod tests {
             collect: vec![],
             max_output_bytes: None,
             gpus: vec![],
+            isolation: Default::default(),
+            broker: None,
         }
     }
 

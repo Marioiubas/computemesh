@@ -8,6 +8,22 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+
+- **Execution backends (`isolation` feature).** `cmesh submit --isolation
+  broker --broker-policy sha256:… [--broker-network ID]...
+  [--broker-credential NAME]... [--broker-mcp NAME]...` runs a job's tasks
+  through Sandbox's `broker exec` (contract `broker.exec/v1`): an OS
+  sandbox whose only way out is the broker's proxy, with credentials
+  injected by the broker, under the worker host's broker policy, which the
+  job names by digest and can only narrow. `cmesh worker --broker PATH`
+  probes the broker at start (refusing to start if it is unusable) and
+  reports its policy digest; `cmesh workers` shows it. A broker job is
+  placed only on a worker serving its digest, waits otherwise, and never
+  runs natively. Broker jobs cannot reserve GPUs, cannot set `--cwd`, and
+  need a 1.3 coordinator. See
+  [ADR 0003](docs/decisions/0003-execution-backends.md).
+
 ## [1.2.1] - 2026-12-08
 
 **Security fixes.** No protocol or database changes; 1.2.0 workers, clients

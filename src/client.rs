@@ -196,6 +196,19 @@ impl Client {
         Ok(())
     }
 
+    /// Fails unless the coordinator announced the 1.3 `isolation` feature:
+    /// an older coordinator would drop `--isolation broker` and run the
+    /// tasks natively, as the worker's user.
+    pub fn require_isolation(&self) -> Result<()> {
+        if !self.supports(features::ISOLATION) {
+            bail!(
+                "this coordinator does not support execution backends (--isolation); \
+                 it must run ComputeMesh 1.3 or newer"
+            );
+        }
+        Ok(())
+    }
+
     /// Fails unless the coordinator announced the `dependencies` feature:
     /// an older coordinator would drop `after` / `inputs_from` and run the
     /// job at once, before its dependencies finished.

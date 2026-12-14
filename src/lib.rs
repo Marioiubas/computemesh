@@ -21,6 +21,7 @@ pub mod coordinator;
 pub mod dependencies;
 pub mod gpu;
 pub mod hub;
+pub mod isolation;
 pub mod persist;
 pub mod protocol;
 pub mod scheduler;

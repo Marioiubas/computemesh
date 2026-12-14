@@ -2171,6 +2171,8 @@ mod tests {
             collect: vec![],
             max_output_bytes: None,
             gpus: vec![],
+            isolation: Default::default(),
+            broker: None,
         };
         let mut r = crate::protocol::TaskResult::for_task(&task, "w".repeat(10_000));
         r.stdout_tail = "x".repeat(15 * 1024 * 1024);
