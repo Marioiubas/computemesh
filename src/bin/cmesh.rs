@@ -1637,14 +1637,16 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Exit code of `cmesh wait` / `submit --wait` for a finished job: 2 if a
-/// task failed or the coordinator cancelled the job (a dependency failed),
-/// so a pipeline script stops there.
+/// Exit code of `cmesh wait` / `submit --wait` for a finished job: 0 only
+/// if every task succeeded. A failed task, a job the coordinator cancelled
+/// (a dependency failed) and, from 1.3, a job a user cancelled (or a
+/// stopped service) give 2, so neither a pipeline script nor an evidence
+/// recorder mistakes unfinished work for success.
 fn exit_code(job: &JobView) -> i32 {
-    if job.failed > 0 || job.cancel_reason.is_some() {
-        2
-    } else {
+    if out::job_state(job) == "succeeded" {
         0
+    } else {
+        2
     }
 }
 

@@ -47,7 +47,7 @@ out).
 |---|---|---|
 | `cmesh status --json` | `status` | 0 |
 | `cmesh job <id> --json [--failed] [--output] [--limit N]` | `job` | 0 |
-| `cmesh wait <id> --json` | `job` (when the outcome is complete) | 0, or 2 if `state` is `failed` or the coordinator cancelled it |
+| `cmesh wait <id> --json` | `job` (when the outcome is complete) | 0 if `state` is `succeeded`, else 2 (`failed` or `cancelled`) |
 | `cmesh submit --json …` | `submitted` (`job` is `null`) | 0 |
 | `cmesh submit --json --wait …` | `submitted` (with the finished `job`) | as `wait` |
 | `cmesh cancel <id> --json` | `cancelled` | 0 |

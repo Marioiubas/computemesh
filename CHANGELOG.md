@@ -8,6 +8,14 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Changed
+
+- **`cmesh wait` and `submit --wait` exit 2 for a job a user cancelled**
+  (and for a stopped service), not 0. Exit 0 now means every task
+  succeeded, so scripts and evidence recorders no longer count cancelled
+  work as a success. Jobs the coordinator cancelled (a dependency failed)
+  already exited 2.
+
 ### Added
 
 - **Services** ([docs/services.md](docs/services.md)): `cmesh service

@@ -177,6 +177,11 @@ async fn json_output_end_to_end() {
     assert_eq!(code, 0);
     assert_eq!(doc["kind"], "cancelled");
     assert_eq!(doc["job_id"], blocked_id);
+    // A job a user cancelled is not a success: state cancelled, exit 2.
+    let (code, doc) = cmesh(&m, None, &["wait", "--json", &blocked_id.to_string()]).await;
+    assert_eq!(code, 2, "{doc}");
+    assert_eq!(doc["job"]["state"], "cancelled");
+    assert!(doc["job"]["cancel_reason"].is_null());
 
     // No services running.
     let (code, doc) = cmesh(&m, None, &["service", "list", "--json"]).await;

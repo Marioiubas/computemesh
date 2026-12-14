@@ -958,9 +958,9 @@ anything if the coordinator lacks the feature a flag needs:
 
 | Code | Meaning |
 |---|---|
-| `0` | Success. For `wait` / `submit --wait`: the job is complete (durable where supported) with `failed == 0` and no `cancel_reason`. **This includes jobs a user cancelled**, and services that were stopped |
+| `0` | Success. For `wait` / `submit --wait`: the job is complete (durable where supported) and every task succeeded. From 1.3 a job a user cancelled, or a stopped service, is **not** a success (exit 2); 1.2 exited 0 for it |
 | `1` | Any error, printed as `error: <chain>` on stderr. This covers connection, TLS, pin mismatch, `rejected`, `error` replies from the coordinator, local validation and I/O errors |
-| `2` | `wait` / `submit --wait`: `failed > 0` **or** `cancel_reason` is set (a dependency failed). `fetch`: no task had outputs. **Also clap's exit code for usage errors** (bad or missing flags), so a bad invocation looks like a failed job. Validate arguments yourself, or check stderr for `error: unexpected argument` / `Usage:` |
+| `2` | `wait` / `submit --wait`: a task failed or was cancelled (by a user from 1.3, or by the coordinator because a dependency failed). `fetch`: no task had outputs. **Also clap's exit code for usage errors** (bad or missing flags), so a bad invocation looks like a failed job. Validate arguments yourself, or check stderr for `error: unexpected argument` / `Usage:` |
 | other | Killed by a signal. SIGPIPE is restored to the default, so `cmesh status \| head` exits quietly |
 
 ### 7.3 What scripts may parse
