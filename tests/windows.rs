@@ -86,6 +86,7 @@ fn job(command: &str, n: i64) -> JobSpec {
         vram_mb: 0,
         after: vec![],
         inputs_from: vec![],
+        service: None,
     }
 }
 

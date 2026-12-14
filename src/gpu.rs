@@ -305,6 +305,7 @@ pub fn parse_ids(s: &str) -> Result<Vec<u32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::Instant;
 
     fn cuda(index: u32, name: &str, vram_mb: u64) -> GpuInfo {
