@@ -106,6 +106,11 @@ impl Client {
         if !job.after.is_empty() || !job.inputs_from.is_empty() {
             self.require_dependencies()?;
         }
+        if !job.isolation.is_native() || job.broker.is_some() {
+            // Checked on the connection that submits: an older coordinator
+            // would drop the isolation fields and run the tasks natively.
+            self.require_isolation()?;
+        }
         match self.request(Msg::Submit { job, request_id }).await? {
             Msg::Submitted { id, tasks } => Ok((id, tasks)),
             other => bail!("unexpected reply: {other:?}"),

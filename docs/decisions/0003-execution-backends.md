@@ -47,14 +47,37 @@
 * The broker shares the host kernel: it is not a boundary for hostile
   multi-tenant code (Sandbox's threat model).
 * Windows workers cannot offer `broker` (no backend).
+* Fail closed on old components: the `Client` library (not only the CLI)
+  refuses to send a broker job to a coordinator without the `isolation`
+  feature, and the database schema moves to 4 so a 1.0-1.2 coordinator
+  refuses a 1.3 database rather than replaying broker jobs as native ones.
+  Downgrading the coordinator needs a pre-upgrade backup.
+* What the broker refuses on every attempt is refused earlier: request
+  bounds and secret-looking environment names at submit, an unusable
+  workspaces directory at worker start. Workspaces are `0700`. A refusal
+  that still reaches the broker is retried like any failure (up to
+  `max_attempts`); telling permanent refusals apart needs a protocol
+  change and is left for later.
+* A broker task without a timeout is ended after 24 hours (a broker
+  request always carries an expiry).
+* The worker re-probes the broker when it reconnects, so a changed policy
+  digest is reported; a broker that stopped working is no longer offered.
 
 ## Tests
 
 * `src/isolation/tests.rs`: placement only on a serving worker, native
   jobs anywhere, refusal of inconsistent submissions, dropped unusable
   claims, request shape against the contract fixture, result mapping,
-  fail-closed probe.
+  fail-closed probe, submit-time request bounds, workspace-root checks,
+  results of another attempt or contract rejected.
+* `src/worker.rs`: workspaces `0700` under umask 002; an aborted broker
+  task's request and result removed, even with `--keep-workspaces`.
+* `src/storage.rs`: a 1.3 database is newer than any 1.2 schema.
+* `tests/mesh.rs`: the library never sends a broker job to a 1.1-style
+  coordinator.
 * `tests/broker.rs`: end to end against a real broker (`CMESH_TEST_BROKER`):
   outputs collected, writes outside the workspace denied, environment
   delivered, a stale digest never placed, timeout ends the task. A
-  mutation running broker tasks natively fails it.
+  mutation running broker tasks natively fails it. Without
+  `CMESH_TEST_BROKER` it prints SKIPPED and proves nothing; set to a
+  missing file it fails.

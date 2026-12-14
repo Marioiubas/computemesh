@@ -590,6 +590,8 @@ fn validate_new(spec: &JobSpec) -> Result<Vec<i64>, String> {
                         .into(),
                 );
             }
+            // What Sandbox's broker would refuse on every attempt.
+            crate::isolation::check_request_bounds(&spec.command, &spec.env)?;
         }
     }
     validate(spec)
@@ -690,7 +692,8 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
             .map(|g| g.policy_digest.as_str())
             .unwrap_or("?");
         reasons.push(format!(
-            "needs {} isolation with broker policy {digest}: no connected worker offers it              (start one with `cmesh worker --broker <path>`; `cmesh workers` shows each policy)",
+            "needs {} isolation with broker policy {digest}: no connected worker offers it \
+             (start one with `cmesh worker --broker <path>`; `cmesh workers` shows each policy)",
             spec.isolation.as_str()
         ));
     }

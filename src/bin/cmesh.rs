@@ -237,6 +237,7 @@ enum Cmd {
         /// Where tasks run: `native` (the worker's user; trusted work) or
         /// `broker` (Sandbox's process sandbox, brokered egress and
         /// credentials). A broker job waits for a worker that offers it.
+        /// A broker task without --timeout is ended after 24 hours.
         #[arg(long, value_enum, default_value = "native")]
         isolation: IsolationArg,
         /// Broker policy digest the job is authorised against (from

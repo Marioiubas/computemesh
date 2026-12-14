@@ -14,9 +14,21 @@ use computemesh::isolation::{BrokerGrants, Isolation};
 use computemesh::protocol::{JobId, JobSpec, JobView, NodeInfo};
 use computemesh::worker::{self, WorkerConfig};
 
+/// The broker under test. Unset: the test is skipped, loudly (it proves
+/// nothing then). Set to something that is not a file: the test fails, so a
+/// CI job meant to exercise the broker cannot pass without one.
 fn broker_bin() -> Option<PathBuf> {
-    let b = PathBuf::from(std::env::var_os("CMESH_TEST_BROKER")?);
-    b.is_file().then_some(b)
+    let Some(b) = std::env::var_os("CMESH_TEST_BROKER") else {
+        eprintln!("SKIPPED: CMESH_TEST_BROKER is not set; no real broker was exercised");
+        return None;
+    };
+    let b = PathBuf::from(b);
+    assert!(
+        b.is_file(),
+        "CMESH_TEST_BROKER={} is not a file",
+        b.display()
+    );
+    Some(b)
 }
 
 fn node() -> NodeInfo {
@@ -86,7 +98,6 @@ fn capabilities_digest(bin: &Path) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn broker_jobs_run_sandboxed_end_to_end() {
     let Some(bin) = broker_bin() else {
-        eprintln!("skipped: set CMESH_TEST_BROKER to a built Sandbox `broker`");
         return;
     };
     // The broker's state, short and outside the per-user temp dir.

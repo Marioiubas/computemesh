@@ -208,6 +208,12 @@ impl Local {
         }
         std::fs::create_dir_all(&workspaces)?;
         restrict_dir(&workspaces)?;
+        if cfg.broker.is_some() {
+            // Refuse to offer broker isolation from a place Sandbox would
+            // refuse every workspace in: the worker would attract every
+            // broker job and fail them all.
+            crate::isolation::check_workspace_root(&workspaces)?;
+        }
         Ok(Local {
             store,
             workspaces,
@@ -306,9 +312,13 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
     });
     let mut backoff = Duration::from_millis(500);
     let mut failures: u32 = 0;
+    let mut reconnecting = false;
     loop {
         if stop_requested(&cfg) {
             return Ok(());
+        }
+        if reconnecting {
+            reprobe_broker(&mut cfg).await;
         }
         // Not raced against `stop` here: dropping a live session would not
         // wait for its tasks to die. The session watches `stop` itself.
@@ -319,6 +329,7 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
                 warn!("lost connection to coordinator");
                 backoff = Duration::from_millis(500);
                 failures = 0;
+                reconnecting = true;
             }
             Err(e) => {
                 // Visible at the default level (1.2.1): a wrong address or a
@@ -340,6 +351,31 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
             _ = wait_stop(cfg.stop.clone()) => return Ok(()),
         }
         backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// Before reconnecting, asks the broker again what it serves, so an edited
+/// `broker.toml` (a new policy digest) is what the coordinator matches on.
+/// A broker that stopped working is no longer reported: the worker keeps
+/// running native tasks and gets no broker ones (fail closed).
+async fn reprobe_broker(cfg: &mut WorkerConfig) {
+    let Some(bin) = cfg.broker.clone() else {
+        return;
+    };
+    let probed = tokio::task::spawn_blocking(move || crate::isolation::probe(&bin)).await;
+    match probed {
+        Ok(Ok(info)) => {
+            if cfg.info.broker.as_ref() != Some(&info) {
+                info!(policy = %info.policy_digest, "broker policy changed");
+            }
+            cfg.info.broker = Some(info);
+        }
+        Ok(Err(e)) => {
+            if cfg.info.broker.take().is_some() {
+                warn!("broker isolation no longer available, not offering it: {e:#}");
+            }
+        }
+        Err(e) => warn!("broker probe panicked: {e}"),
     }
 }
 
@@ -1064,7 +1100,16 @@ fn make_workspace(
         remove_tree(w)?;
     }
     let _tree = lock_busy(tree);
-    std::fs::create_dir_all(w)
+    std::fs::create_dir_all(w)?;
+    // Private to the worker's user whatever the umask: Sandbox's broker
+    // refuses a workspace that group or others can write (1.3), and nobody
+    // else needs to read a task's files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(w, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Locks a workspace's `busy` mutex. A step that panicked while holding it
@@ -1092,6 +1137,17 @@ impl Drop for WorkspaceGuard {
             // Blocking steps of an aborted task finish before anything is
             // removed (they would recreate what was deleted).
             drop(lock_busy(&busy));
+            // A broker task's request (it holds the job's environment) and
+            // result live beside the workspace. `isolation::run` removes
+            // them when it finishes; an aborted, cancelled or disconnected
+            // task never gets there, so remove them here, even with
+            // --keep-workspaces.
+            let control = crate::isolation::control_dir(&path);
+            if control.exists() {
+                if let Err(e) = remove_tree(&control) {
+                    warn!("cannot remove {}: {e}", control.display());
+                }
+            }
             if !keep {
                 let mut attempt = 1;
                 loop {
@@ -1342,6 +1398,55 @@ mod tests {
             .collect();
         for t in threads {
             t.join().unwrap();
+        }
+    }
+
+    /// 1.3 review I1/I2: workspaces are private whatever the umask (the
+    /// broker refuses group-writable ones), and an aborted broker task's
+    /// request and result (the request holds the job's environment) are
+    /// removed with its workspace, even with --keep-workspaces.
+    #[cfg(unix)]
+    #[test]
+    fn workspaces_are_private_and_broker_files_never_outlive_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            BlobStore::open_dir(dir.path().join("artifacts"), StoreConfig::default()).unwrap();
+        for keep in [false, true] {
+            let ws = dir
+                .path()
+                .join(format!("workspaces/job-1/task-0/lease-{}", keep as u8));
+            let (busy, tree): (Arc<std::sync::Mutex<()>>, Arc<std::sync::Mutex<()>>) =
+                (Arc::default(), Arc::default());
+            // SAFETY: umask has no preconditions; restored right after.
+            let old = unsafe { libc::umask(0o002) };
+            let made = make_workspace(&ws, &busy, &tree);
+            unsafe { libc::umask(old) };
+            made.unwrap();
+            let mode = std::fs::metadata(&ws).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "workspace mode {mode:o}");
+            let control = crate::isolation::control_dir(&ws);
+            std::fs::create_dir(&control).unwrap();
+            std::fs::write(control.join("request.json"), "{\"env\":{}}").unwrap();
+            drop(WorkspaceGuard {
+                path: ws.clone(),
+                keep,
+                store: store.clone(),
+                owner: format!("lease:{}", keep as u8),
+                busy,
+                tree,
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while control.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !control.exists(),
+                "broker control dir left behind (keep={keep})"
+            );
+            if keep {
+                assert!(ws.exists(), "--keep-workspaces keeps the workspace itself");
+            }
         }
     }
 

@@ -188,7 +188,9 @@ fn the_request_matches_the_contract_fixture() {
 #[test]
 fn results_map_onto_task_results() {
     let dir = tempfile::tempdir().unwrap();
-    let t = task();
+    let mut t = task();
+    t.lease = 42; // the fixtures' attempt_id
+
     for (src, ok) in [(OK, true), (REFUSED, false)] {
         let f = dir.path().join("r.json");
         std::fs::write(&f, src).unwrap();
@@ -208,6 +210,31 @@ fn results_map_onto_task_results() {
     r.success = true;
     apply_result(&mut r, &dir.path().join("missing.json"));
     assert!(!r.success && r.error.unwrap().contains("no result"));
+    // A result of another attempt (a stale file) or contract never counts.
+    let f = dir.path().join("other.json");
+    for other in [
+        OK.replace("lease-42", "lease-41"),
+        OK.replace("broker.exec/v1", "broker.exec/v2"),
+    ] {
+        std::fs::write(&f, other).unwrap();
+        let mut r = TaskResult::for_task(&t, "w".into());
+        apply_result(&mut r, &f);
+        assert!(
+            !r.success && r.error.unwrap().contains("does not match this attempt"),
+            "a mismatched result was accepted"
+        );
+    }
+    // A workload killed by a signal says so.
+    std::fs::write(
+        &f,
+        OK.replace("\"state\": \"succeeded\"", "\"state\": \"failed\"")
+            .replace("\"signal\": null", "\"signal\": 9")
+            .replace("\"exit_code\": 0", "\"exit_code\": null"),
+    )
+    .unwrap();
+    let mut r = TaskResult::for_task(&t, "w".into());
+    apply_result(&mut r, &f);
+    assert!(!r.success && r.error.unwrap().contains("signal 9"));
 }
 
 /// The probe reads `broker capabilities --json` (here a stand-in printing
@@ -235,4 +262,65 @@ fn the_probe_reads_capabilities_and_fails_closed() {
     let v2 = CAPS.replace("[\"broker.exec/v1\"]", "[\"broker.exec/v2\"]");
     assert!(probe(&fake("future", &v2)).is_err());
     assert!(probe(&dir.path().join("absent")).is_err());
+}
+
+/// 1.3 review I3: what Sandbox's broker would refuse on every attempt is
+/// refused at submit.
+#[test]
+fn requests_the_broker_would_refuse_are_refused_at_submit() {
+    let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    assert!(check_request_bounds("echo hi", &env(&[("MODEL", "x")])).is_ok());
+    assert!(check_request_bounds(&"x".repeat(4096), &[]).is_ok());
+    assert!(check_request_bounds(&"x".repeat(4097), &[]).is_err());
+    assert!(check_request_bounds("a\0b", &[]).is_err());
+    let many: Vec<_> = (0..124).map(|i| (format!("V{i}"), "1".into())).collect();
+    assert!(check_request_bounds("true", &many).is_ok());
+    let too_many: Vec<_> = (0..125).map(|i| (format!("V{i}"), "1".into())).collect();
+    assert!(check_request_bounds("true", &too_many).is_err());
+    for bad in ["A-B", "", "A.B", "\u{e9}"] {
+        assert!(
+            check_request_bounds("true", &env(&[(bad, "1")])).is_err(),
+            "{bad:?} accepted"
+        );
+    }
+    assert!(check_request_bounds("true", &env(&[(&"A".repeat(129), "1")])).is_err());
+    assert!(check_request_bounds("true", &env(&[("A", &"x".repeat(4097))])).is_err());
+    // Sandbox's crude secret rule, MONKEY included.
+    for secretish in ["API_KEY", "GH_TOKEN", "MONKEY", "authority", "SESSION_ID"] {
+        let e = check_request_bounds("true", &env(&[(secretish, "1")])).unwrap_err();
+        assert!(e.contains("--broker-credential"), "{e}");
+    }
+}
+
+/// 1.3 review I2: a worker does not offer broker isolation from a place
+/// where Sandbox would refuse every workspace.
+#[cfg(unix)]
+#[test]
+fn workspace_roots_the_broker_would_refuse_are_caught_at_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // tempdir() is outside any repository on CI and dev machines.
+    let ok = dir.path().join("ok");
+    std::fs::create_dir(&ok).unwrap();
+    std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+    check_workspace_root(&ok).unwrap();
+
+    let open = dir.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let e = check_workspace_root(&open).unwrap_err().to_string();
+    assert!(e.contains("not be writable by group"), "{e}");
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let inside = repo.join("state/workspaces");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let e = check_workspace_root(&inside).unwrap_err().to_string();
+    assert!(e.contains("git repository"), "{e}");
 }

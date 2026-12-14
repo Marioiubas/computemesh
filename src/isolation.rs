@@ -27,6 +27,10 @@ use std::path::{Path, PathBuf};
 /// The broker contract this build speaks.
 pub const BROKER_CONTRACT: &str = "broker.exec/v1";
 
+/// How long a broker task without a timeout may run. A broker request
+/// always carries an expiry (`not_after`), so "no timeout" means this.
+pub const UNTIMED_WINDOW_SECS: u64 = 24 * 3600;
+
 const NAME_MAX: usize = 128;
 const REFS_MAX: usize = 256;
 
@@ -136,9 +140,17 @@ impl BrokerInfo {
 /// Ask the broker at `bin` what it can run (`broker capabilities --json`):
 /// it must speak this contract and run the `broker` tier now.
 pub fn probe(bin: &Path) -> anyhow::Result<BrokerInfo> {
-    let out = std::process::Command::new(bin)
-        .args(["capabilities", "--json"])
-        .stdin(std::process::Stdio::null())
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["capabilities", "--json"])
+        .stdin(std::process::Stdio::null());
+    // `broker capabilities` may start brokerd, which then keeps this
+    // environment: never hand it ComputeMesh's tokens.
+    for (k, _) in std::env::vars_os() {
+        if crate::protocol::is_reserved_env(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+    let out = cmd
         .output()
         .map_err(|e| anyhow::anyhow!("cannot run {}: {e}", bin.display()))?;
     if !out.status.success() {
@@ -182,6 +194,117 @@ pub fn probe(bin: &Path) -> anyhow::Result<BrokerInfo> {
     Ok(info)
 }
 
+/// Bounds of a `broker.exec/v1` request (Sandbox's `execspec::bounds`).
+const ARG_LEN: usize = 4096;
+const ENV_MAX: usize = 128;
+const ENV_NAME_LEN: usize = 128;
+/// The variables the worker adds to every broker task's environment.
+const ADDED_ENV: usize = 4;
+
+/// Sandbox's rule for environment names that look like secrets: the broker
+/// refuses them (secrets reach a sandbox only as brokered credentials).
+/// Deliberately the same crude substring test, so a job is refused at
+/// submit rather than on every attempt.
+fn secret_like(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+        "COOKIE",
+        "SESSION",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+}
+
+/// Refuses, at submit, a broker job whose request Sandbox's broker would
+/// refuse on every attempt: a command over 4096 bytes, more than 124
+/// environment variables (the worker adds 4), names outside
+/// `[A-Za-z0-9_]` or over 128 bytes, values over 4096 bytes, NUL bytes, or
+/// names that look like secrets.
+pub fn check_request_bounds(command: &str, env: &[(String, String)]) -> Result<(), String> {
+    if command.len() > ARG_LEN || command.contains('\0') {
+        return Err(format!(
+            "a broker task's command must be at most {ARG_LEN} bytes without NUL \
+             (ship a script with --input instead)"
+        ));
+    }
+    if env.len() + ADDED_ENV > ENV_MAX {
+        return Err(format!(
+            "a broker job can set at most {} environment variables",
+            ENV_MAX - ADDED_ENV
+        ));
+    }
+    for (k, v) in env {
+        if k.is_empty()
+            || k.len() > ENV_NAME_LEN
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!(
+                "broker job environment name {k:?}: 1-{ENV_NAME_LEN} of [A-Za-z0-9_]"
+            ));
+        }
+        if v.len() > ARG_LEN || v.contains('\0') {
+            return Err(format!(
+                "broker job environment value of {k}: at most {ARG_LEN} bytes without NUL"
+            ));
+        }
+        if secret_like(k) {
+            return Err(format!(
+                "{k} looks like a secret, and the broker refuses secrets in a sandbox's \
+                 environment: name a broker credential with --broker-credential instead"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that Sandbox's broker can accept workspaces under `root` (the
+/// worker's `workspaces` directory): it refuses a workspace that is not the
+/// user's own, that group or others can write, or that lies inside a git
+/// repository (whose root would become writable). Workspaces are created
+/// private (0700); this catches the rest at start-up instead of failing
+/// every broker task.
+#[cfg(unix)]
+pub fn check_workspace_root(root: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let root = root
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", root.display()))?;
+    let m = std::fs::metadata(&root)?;
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if m.uid() != uid || m.mode() & 0o022 != 0 {
+        anyhow::bail!(
+            "--broker: the workspaces directory {} must belong to this user and not be \
+             writable by group or others (Sandbox refuses such workspaces)",
+            root.display()
+        );
+    }
+    if let Some(repo) = root
+        .ancestors()
+        .find(|a| std::fs::symlink_metadata(a.join(".git")).is_ok())
+    {
+        anyhow::bail!(
+            "--broker: the workspaces directory {} is inside the git repository {}; \
+             Sandbox refuses workspaces there. Use a --state-dir outside any repository",
+            root.display(),
+            repo.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn check_workspace_root(_root: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("--broker: broker isolation is not available on this OS")
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -213,7 +336,7 @@ pub fn request(
     ] {
         env.insert(k.into(), v.into());
     }
-    let window = task.timeout_secs.unwrap_or(24 * 3600);
+    let window = task.timeout_secs.unwrap_or(UNTIMED_WINDOW_SECS);
     let mut req = serde_json::json!({
         "version": BROKER_CONTRACT,
         "workspace_id": workspace_id(worker),
@@ -265,7 +388,8 @@ pub fn control_dir(ws: &Path) -> PathBuf {
 }
 
 /// Fold the broker's result into the task result: the broker's verdict
-/// wins over the CLI's exit code; a missing result is a failure.
+/// wins over the CLI's exit code; a missing result, or one of another
+/// contract or another attempt, is a failure.
 pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
     let parsed = std::fs::read(result_file)
         .ok()
@@ -277,6 +401,17 @@ pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
         r.success = false;
         return;
     };
+    let version = v.get("version").and_then(|s| s.as_str());
+    let attempt = v.get("attempt_id").and_then(|s| s.as_str());
+    if version != Some(BROKER_CONTRACT) || attempt != Some(lease_id(r.lease).as_str()) {
+        r.success = false;
+        r.error = Some(format!(
+            "broker result does not match this attempt (version {version:?}, attempt {attempt:?}, \
+             expected {BROKER_CONTRACT} and {})",
+            lease_id(r.lease)
+        ));
+        return;
+    }
     let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("error");
     r.success = state == "succeeded";
     r.exit_code = v
@@ -292,12 +427,27 @@ pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
             .pointer("/failure/message")
             .and_then(|s| s.as_str())
             .unwrap_or("");
+        let signal = v
+            .get("signal")
+            .and_then(|s| s.as_i64())
+            .map(|s| format!(" (signal {s})"))
+            .unwrap_or_default();
         let session = v
             .get("session_id")
             .and_then(|s| s.as_str())
             .map(|s| format!(" (broker session {s})"))
             .unwrap_or_default();
-        r.error = Some(format!("broker: {state}: {reason}: {msg}{session}"));
+        let hint = if state == "expired" {
+            format!(
+                " (a broker task without --timeout is ended after {} hours)",
+                UNTIMED_WINDOW_SECS / 3600
+            )
+        } else {
+            String::new()
+        };
+        r.error = Some(format!(
+            "broker: {state}: {reason}: {msg}{signal}{session}{hint}"
+        ));
     }
 }
 
