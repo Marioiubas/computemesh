@@ -8,6 +8,11 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+
+- Add an FFmpeg example for batch transcoding with shipped inputs and
+  collected outputs.
+
 ## [1.2.0] - 2026-12-06
 
 **Pipelines and hardware.** Jobs can depend on other jobs and receive their

@@ -196,6 +196,7 @@ mesh.
 | Example | What it shows |
 |---|---|
 | [Blender render farm](examples/blender-render-farm/) | Renders an animation one frame per task with the `.blend` shipped as an input, then a dependent job builds a contact sheet from the fetched frames (below) |
+| [FFmpeg batch transcode](examples/ffmpeg-transcode/) | Generates short clips, ships their inputs, and fetches and verifies the transcodes |
 | [Python hyper-parameter sweep](examples/python-sweep/) | Trains a model per grid point, collects each result as JSON, and ranks them in a final job that starts when the sweep succeeds |
 | [Pipeline](examples/pipeline/) | `--after` and `--inputs-from`, and how a failure cancels the jobs that depend on it |
 | [Render-like](examples/render-like/) | A Blender-shaped job using only `sh` and `awk`, so it runs anywhere |
