@@ -8,6 +8,11 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+
+- Add an FFmpeg example for batch transcoding with shipped inputs and
+  collected outputs.
+
 ## [1.2.3] - 2026-12-20
 
 Maintenance and security release, replacing the unpublished 1.2.2
