@@ -114,6 +114,14 @@ SCENARIOS = {
                    "stops forwarding; the lock is released and the running row commits; once the coordinator has "
                    "logged the Assign to n2, SIGKILL of n2 (it never read that Assign); the relay drops what it "
                    "held; n2 is not restarted"),
+    "service-commit-fails": dict(
+        kind="service", file="service-commit-fails.json", workers=["n2", "n3"], slots=2, replicas=2,
+        held="commit-fails", durable_fsync=True, time_mapping=HELD_TIME_MAPPING,
+        fault_text="rc.5's failed commit: workers n2 and n3, two slots each, two replicas; SQLite's write lock is "
+                   "held on state.db while both workers join and the replicas are dispatched, and kept for 8 s, past "
+                   "ComputeMesh's 5 s busy timeout, so the start records' commit fails (and its 1 s retries while "
+                   "the lock is held); the lock is released and the records commit; once both replicas are ready, "
+                   "kill -9 of slot 0's replica process, then (once ready again) of slot 1's"),
     "service-worker-kill-while-committing": dict(
         kind="service", file="service-worker-kill-while-committing.json", workers=["n2", "n3"], slots=1,
         replicas=1, held="worker-while-committing", durable_fsync=True,
@@ -980,9 +988,6 @@ def run_service(run, s):
                                 worker_alive=procs[p]["ppid"] in {w.pid for w in run.workers.values()}))
     endpoints = sv.get("endpoints") or []
     started_slots = replicas  # every replica slot started at least once when the run is quiescent
-    # rc.5's restarts contract (the owner's bound, s3b-restart-bound) is applied by Chronos, not here: the run
-    # reports the replica starts (from the replicas' own markers), the coordinator's restarts, and the events Chronos
-    # needs for k, below.
     props = {}
     props["h4-no-orphans"] = ("not_exercised" if not killed_worker_pids
                               else "pass" if not orphans_at_kill and not orphaned else "fail")
@@ -1006,6 +1011,7 @@ def run_service(run, s):
     meas["unstarted_dispatches"] = sum(1 for d in dispatches if not d["started"])
     facts["dispatches"] = dispatches
     facts["commit_to_spawn"] = classify_faults(faults, dispatches)
+    props["s3b-restart-bound"] = s3b_status(meas, replicas)
     facts.update(
         job=jid, epochs=run.epochs, faults=faults, service=sv, endpoints=endpoints,
         replica_view=[dict(slot=t["slot"], status=t["status"], attempts=t["attempts"], replica=t["replica"],
@@ -1024,6 +1030,16 @@ def run_service(run, s):
     injected += [s["fault_text"]]
     return dict(outcome=outcome_of(jid, tasks) if tasks else None, properties=props, measurements=meas,
                 volatile=facts, injected=injected, inconclusive=inconclusive)
+
+def s3b_status(meas, replicas):
+    """The observed status of `s3b-restart-bound`, as the rc.4 harness gave `s3-restart-accounting`: is the
+    coordinator's `restarts` within starts - replicas .. starts - replicas + k? Starts come from the replica
+    processes' own markers and k from the logged Assigns no worker started, never from the coordinator's counters.
+    Judged once at quiescence, over the service (one bound summed over its replicas). Chronos gives the verdict."""
+    r, starts, k = meas.get("service_restarts"), meas.get("replica_starts"), meas.get("unstarted_dispatches")
+    if r is None or starts is None or k is None or starts < replicas:
+        return "not_observable"
+    return "pass" if starts - replicas <= r <= starts - replicas + k else "fail"
 
 def wall_ms():
     return int(time.time() * 1000)
@@ -1099,6 +1115,9 @@ def run_held(run, s, mon, svc_args, facts, faults, inconclusive, killed_worker_p
         held_fault(run, faults, "dispatched", n2, view=disp)
         for w in s["workers"][1:]:
             run.start_worker(w)
+        if variant == "commit-fails":
+            wait_for(lambda: len([t for t in (run.job(jid) or {}).get("tasks", [])
+                                  if t.get("status") == "running"]) >= 2, 5, 0.05)
         if len(s["workers"]) > 1:
             run.wait_joined(len(s["workers"]))
         facts["join_order"] = [name for _, name in run.workers_joined()]
@@ -1135,6 +1154,32 @@ def run_held(run, s, mon, svc_args, facts, faults, inconclusive, killed_worker_p
             table = proc_table()
             orphans_at_kill |= {q for q, r in mon.snapshot().items() if r["ppid"] == p.pid and alive_in(table, q)}
             release()
+
+        elif variant == "commit-fails":
+            # Past ComputeMesh's 5 s busy timeout the start records' commit fails; rc.5 then starts nothing, counts
+            # nothing and retries the slot after 1 s.
+            sleep_until(lock_dispatch + 8)
+            facts["replica_started_under_lock"] = starts_count(run) > 0
+            facts["assign_logged_under_lock"] = assign_logged(run, jid)
+            log = open(os.path.join(run.work, "coordinator.log"), errors="replace").read()
+            failed = ANSI.sub("", log).count("cannot commit replica start records")
+            facts["failed_start_record_commits_logged"] = failed
+            if not failed:
+                inconclusive.append("no start-record commit failed while the lock was held")
+            release()
+            held_fault(run, faults, "commit-failures", failed_logged=failed)
+            for slot in (0, 1):
+                ready = wait_for(lambda: (service_view(run, jid) or {}).get("ready", 0) >= 2, 30)
+                view = replica_pids(run, jid, mon.snapshot())
+                pid, t = view.get(slot, (None, {}))
+                if not ready or pid is None:
+                    inconclusive.append(f"replica slot {slot} was not ready with a live process for its exit")
+                    continue
+                time.sleep(2)
+                run.log(f"kill -9 replica slot {slot} pid {pid}")
+                os.kill(pid, signal.SIGKILL)
+                held_fault(run, faults, "exit", slot, pid=pid)
+                time.sleep(1)
 
         else:  # coordinator-before-start, worker-before-start: the window between the commit and the spawn
             run.relay.set(False)
@@ -1431,10 +1476,26 @@ def migrate_exit_code(obs):
         runs.append(r)
     return dict(obs, runs=runs)
 
+def migrate_s3b(obs):
+    """Service observations only: add `s3b-restart-bound` from the run's own measurements (Chronos ADR-0055)."""
+    v = obs["volatile"]
+    if "reading" not in v:
+        return obs
+    runs = []
+    for r in obs["runs"]:
+        if "s3b-restart-bound" in r["properties"] or "unstarted_dispatches" not in r["measurements"]:
+            runs.append(r)
+            continue
+        runs.append(dict(r, properties=dict(r["properties"], **{
+            "s3b-restart-bound": s3b_status(r["measurements"], v["reading"]["replicas"])})))
+    return dict(obs, runs=runs)
+
 MIGRATIONS = [
     ("seconds as floats rewritten as integer milliseconds (keys *_s -> *_ms)",
      lambda o: dict(o, volatile=ms_fields(o["volatile"]))),
     ("`exit-code` and `wait_exit_code` added to runs[] from volatile.wait (Chronos F4)", migrate_exit_code),
+    ("`s3b-restart-bound` added to runs[] from the run's replica_starts, service_restarts and unstarted_dispatches "
+     "(Chronos ADR-0055)", migrate_s3b),
 ]
 
 def cmd_migrate(a):
