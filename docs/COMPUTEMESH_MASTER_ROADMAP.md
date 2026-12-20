@@ -20,8 +20,8 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | Release | Scope | State |
 |---|---|---|
 | 1.2.1 | Security release | Published (tag `v1.2.1`, crates.io) |
-| 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | Implemented and tested on branch `release-1.2.2` (`9e51a1b`). Not pushed, tagged or published. |
-| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2 | Release candidate `rc/1.3`, implemented and tested locally. Not pushed. |
+| 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | Draft PR #12 (`release-1.2.2`). Reproducible build pipeline added. Not tagged, merged or published. Ships the known, unfixed RUSTSEC-2026-0459 (see its changelog). |
+| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | Draft PR #11 (`rc/1.3`). Not tagged, merged or published. |
 | 1.4–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
@@ -69,9 +69,33 @@ Two Alpha 001 cases blocked on ComputeMesh.
 - `scripts/broker-acceptance.sh` sets the required mode. It then:
   - checks that `broker`, `brokerd` and `broker-sandbox-shim` exist;
   - records the ComputeMesh commit and the output of `broker capabilities`;
-  - fails on any `SKIPPED` line, or when no test ran.
-- Without a real broker, the run fails. Verified both ways on 2026-12-20.
-- **Not done:** CI does not run the broker tests yet. That needs a Sandbox build in CI (see [Open decisions](#open-decisions)).
+  - captures cargo's real exit status (no pipeline), and fails on a nonzero
+    exit, any `SKIPPED`/`FAILED`/`panicked` line, no passing summary, or a
+    required test that did not report `ok`.
+- **Review finding, fixed.** The first version piped `cargo test` through
+  `tee` under POSIX sh, so a failing cargo after a successful-looking
+  summary reported PASS. `scripts/test-broker-acceptance.sh` now injects
+  that fault and ten others (missing or non-executable binaries, a skipped
+  test, zero tests, a missing required test, failing `capabilities`). The
+  old runner wrongly passes three of them.
+- **Mandatory CI.** The `broker` jobs build Sandbox at the pinned revision
+  (`1893840fd026b0ca6aa4eeb0f8e6831f9f090c85`, set in `ci.yml`) on
+  ubuntu-24.04 (bubblewrap) and macos-15 (Seatbelt), then run the runner's
+  regression tests and the broker tests in required mode.
+- **Scenarios covered against the real broker:**
+  - positive execution and output collection;
+  - writes outside the workspace denied;
+  - environment scoping;
+  - isolation unavailable (only a native worker: the job waits);
+  - isolation lost after registration (tasks fail, never run natively);
+  - policy mismatch (never placed);
+  - timeout, and cancel with a detached grandchild, leaving no process;
+  - outputs written before a cancel are never published;
+  - a missing broker stops the worker from starting.
+- **Covered elsewhere:** a zombie lease uploading outputs after eviction
+  is refused coordinator-side whatever the backend
+  (`tests/artifacts.rs`: `a_stale_lease_cannot_publish_outputs`). A broker
+  result for the wrong attempt is rejected (`src/isolation/tests.rs`).
 
 ### Branch reconciliation
 
@@ -81,7 +105,7 @@ Two Alpha 001 cases blocked on ComputeMesh.
 | `release-1.2.2` | 1.2.2 fix | Merged into `rc/1.3`. Awaiting release approval. |
 | `pivot/services` (PR #8) | Services, JSON v1, `doctor`, hardware v2, Windows fixes | Merged into `rc/1.3`. |
 | `sandbox-backend` (PR #9) | Broker backend and review fixes | Merged into `rc/1.3`. |
-| `claude/intelos-integration` | An early, unversioned JSON output | Superseded by `computemesh.cli/v1`. Recommend closing it without merging. |
+| `claude/intelos-integration` | An early, unversioned JSON output and the same exit fix | Superseded. Archived as tag `archive/claude-intelos-integration` (`095411a`) and the branch deleted, unmerged. It had no PR. |
 
 Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 
@@ -97,21 +121,28 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 | 1.3 coordinator, 1.0–1.2 worker | Plain jobs run. Service replicas and broker jobs are never placed on it, because it advertises neither feature. They wait with a reason. |
 | 1.3 worker without `--broker` | Runs native jobs only. Broker jobs are not placed on it. |
 | 1.3 worker with a missing or broken `--broker` | Refuses to start. |
-| 1.0–1.2 database opened by 1.3 | Migrated to schema 4. |
+| 1.0–1.2 database opened by 1.3 | Migrated to schema 4. Tested with a real database written by the 1.2.1 binary (`tests/upgrade.rs`): jobs, stored output and pending work survive the SQLite 3.50 → 3.54 upgrade. |
 | 1.3 database opened by 1.0–1.2 | Refused (`min_version` 1.3.0). Back up the state directory before upgrading. |
 | `--json` consumers | `computemesh.cli/v1` only grows compatibly. Fields are added; none are removed or renamed. |
 | Exit codes | `wait` / `submit --wait`: 0 only if every task succeeded. Failed or cancelled work gives 2. Command errors give 1. From 1.2.2. |
+| Building from source | Rust 1.89 or newer (1.2.x: 1.88). Pre-built binaries are unaffected. |
+| IntelligenceOS | Its default branch still parses the old unversioned `--json` (`job["id"]`) and cannot read `computemesh.cli/v1`. Its `cmesh-json-v1` branch (`9c67d80`) is migrated and must land with or before ComputeMesh 1.3. |
 
 The wire protocol is negotiated by `features`. See
 [protocol.md](protocol.md).
 
 ## Platform matrix
 
-| Platform | Native jobs, services | Broker isolation |
-|---|---|---|
-| macOS aarch64 | Tested locally (and in CI on PRs #8 and #9) | Tested locally against Sandbox `1893840` (`macos-seatbelt`). Memory and process-count limits are **unsupported** by that backend, and its own `broker capabilities` reports so. |
-| Linux x86_64 | Tested in CI on PRs #8 and #9. The merged RC has not been through CI. | Not tested. Depends on Sandbox's Linux backend. |
-| Windows x86_64 | Tested in CI on PRs #8 and #9. The merged RC has not been through CI. | Not available. Broker tasks fail with "not available on this OS" and never run natively. |
+See [platforms.md](platforms.md) for what each OS supports, what is
+refused, and which limits are enforced versus only reserved. In short:
+
+- Native execution: Linux, macOS, Windows.
+- Broker isolation: Linux (bubblewrap) and macOS (Seatbelt), with
+  mandatory CI against real Sandbox. Windows refuses `--broker`.
+- `--cpus`, `--mem` and `--gpus` are reservations, never enforced limits.
+  Under the broker only the wall clock is enforced by ComputeMesh's
+  request. macOS cannot enforce memory or process counts, and nothing
+  claims it does.
 
 ## Known limitations (1.3.0-rc.1)
 
@@ -120,19 +151,22 @@ The wire protocol is negotiated by `features`. See
 - **Untimed broker jobs are capped at 24 hours** (`UNTIMED_WINDOW_SECS`).
 - **The broker refuses some job requests.** The rules: at most 4096 bytes per argument, at most 124 environment variables, names `[A-Za-z0-9_]`, and no NUL. It also refuses secret-like variable names, such as `TOKEN` or `PASSWORD`. ComputeMesh refuses such jobs at submit.
 - **No downgrade to 1.2 once a coordinator has opened its database with 1.3.**
-- **RUSTSEC-2026-0459.** This SQLite advisory affects the bundled SQLite. The fix needs rusqlite 0.41, which raises the MSRV from 1.88 to 1.89. Not yet decided.
-- **The merged RC has not run in CI.** CI runs the tests on Linux and macOS, plus separate Linux and Windows jobs. The RC was verified on macOS only, locally.
+- **RUSTSEC-2026-0459.** Fixed in 1.3 (bundled SQLite 3.54.1, MSRV 1.89, owner-approved). **Not fixed in 1.2.2**, which keeps the 1.88 minimum. Its changelog documents the exposure and mitigation, and its `audit` CI job reports the advisory. Releasing 1.2.2 therefore needs the owner to accept it explicitly.
 
 ## Open decisions
 
 These are for the owner. Nothing here is decided by this branch.
 
-1. Release 1.2.2: push `release-1.2.2`, tag `v1.2.2` and publish it.
-2. Push `rc/1.3` and open a PR, so CI covers Linux and Windows. This would supersede PRs #8 and #9.
-3. Close `claude/intelos-integration`.
-4. Decide whether to move Alpha 001's `CMESH_MAIN` pin to 1.2.2, and how to wire `isolation-unavailable-computemesh`. This goes through Noetform Assurance (`proposed/*` only).
-5. Decide whether to build Sandbox in CI, so the broker tests run in required mode on every PR.
-6. Decide on the RUSTSEC-2026-0459 fix and the MSRV 1.89 bump it needs.
+1. Authorize tagging and publishing 1.2.2, accepting its known
+   RUSTSEC-2026-0459 exposure, after independent verification of its
+   release artifacts.
+2. Authorize 1.3.0 once its review requirements are met.
+3. Through IntelligenceOS and Noetform Assurance, never this repository:
+   move the cancellation acceptance pin to 1.2.2 after artifact
+   verification, keeping the historical 1.2.1 failure, and replace the
+   hardcoded MISSING isolation case with a mandatory integration test.
+4. Close PRs #8 and #9 in favour of #11.
+5. Land IntelligenceOS `cmesh-json-v1` with or before ComputeMesh 1.3.
 
 ## Later
 
