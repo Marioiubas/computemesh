@@ -2,7 +2,9 @@
 //! `broker` (github.com/Marioiubas/sandbox): real coordinator, real worker,
 //! real sandboxed processes. Set `CMESH_TEST_BROKER` to a built `broker`
 //! binary (its `brokerd` and shim beside it) to run them; without it they
-//! are skipped.
+//! are skipped, unless `CMESH_REQUIRE_BROKER=1`, which makes a missing
+//! broker a failure (acceptance runs set it: a skipped required test must
+//! never count as a pass). `scripts/broker-acceptance.sh` does both.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -19,6 +21,11 @@ use computemesh::worker::{self, WorkerConfig};
 /// CI job meant to exercise the broker cannot pass without one.
 fn broker_bin() -> Option<PathBuf> {
     let Some(b) = std::env::var_os("CMESH_TEST_BROKER") else {
+        assert!(
+            !broker_required(),
+            "CMESH_REQUIRE_BROKER is set but CMESH_TEST_BROKER is not: \
+             a required broker test cannot be skipped"
+        );
         eprintln!("SKIPPED: CMESH_TEST_BROKER is not set; no real broker was exercised");
         return None;
     };
@@ -29,6 +36,10 @@ fn broker_bin() -> Option<PathBuf> {
         b.display()
     );
     Some(b)
+}
+
+fn broker_required() -> bool {
+    std::env::var("CMESH_REQUIRE_BROKER").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
 fn node() -> NodeInfo {
@@ -188,4 +199,29 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
     let v = wait_done(&mut client, id).await;
     assert_eq!(v.failed, 1);
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+}
+
+/// A worker told to use a broker that is not there does not start: it never
+/// falls back to running broker jobs (or any job) without the isolation the
+/// operator asked for. Needs no real broker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_whose_broker_is_missing_refuses_to_start() {
+    let wtmp = tempfile::Builder::new()
+        .prefix("cmw.")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let missing = wtmp.path().join("no-such-broker");
+    // Nothing listens here: the worker must fail on the probe, before it
+    // ever connects.
+    let mut cfg = WorkerConfig::new("127.0.0.1:9", "0".repeat(64), "t".repeat(32), node());
+    cfg.state_dir = Some(wtmp.path().join("state"));
+    cfg.broker = Some(missing.clone());
+    let r = tokio::time::timeout(Duration::from_secs(20), worker::run(cfg))
+        .await
+        .expect("the worker must refuse to start, not keep retrying");
+    let e = format!(
+        "{:#}",
+        r.expect_err("a worker with a missing broker started")
+    );
+    assert!(e.contains("no-such-broker"), "{e}");
 }
