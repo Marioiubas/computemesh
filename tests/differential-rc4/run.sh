@@ -39,6 +39,7 @@ trap cleanup EXIT
 
 if [ $# -eq 0 ]; then
   set -- service-replica-exit:3 service-worker-kill:3 service-coordinator-kill-before-commit:3 \
+         service-coordinator-kill-after-commit:3 \
          publish-restart:3 cancel-running:2 worker-kill:2 cancel-then-worker-kill:2 worker-stop:2 \
          worker-loss-bound:1 stale-partition:1
 fi

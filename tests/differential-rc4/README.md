@@ -119,40 +119,57 @@ The measurements are `runs_started`, `tasks_run`, `reruns`,
 
 ### Services
 
-Each service has one replica. It writes `PID PPID` to `markers/starts`, then
-runs `exec python3 -m http.server {port}`, with `--port --health tcp`.
+These follow the Chronos `rc4` service files (ADR-0054 F2/F3). Each replica
+writes `PID PPID` to `markers/starts`, then runs
+`exec python3 -m http.server {port}`, with `--port --health tcp`. The ticks
+are 250 ms long, counted from the moment every worker is connected. The
+service is submitted at tick 5.
 
-| Scenario | Setup and fault |
+| Scenario | Workers × slots, replicas | Real faults |
+|---|---|---|
+| `service-replica-exit` | 2×2, 2 | `kill -9` of slot 0's replica process at ticks 60 and 120. The process is found by its port. |
+| `service-worker-kill` | 2×1, 1 | SIGKILL of n2, the worker running the replica, at tick 60. It is not restarted. |
+| `service-coordinator-kill-before-commit` | 1×2, 1 | CM13-04, using the technique of `scripts/repro-cm13-04.sh` (branch `fix/cm13-04`), with `--durable-fsync` and `--heartbeat-timeout 4`. See below. |
+| `service-coordinator-kill-after-commit` | 1×2, 1 | The control: SIGKILL of the coordinator (`--durable-fsync`) at tick 80, after a copy of `state.db` shows the replica's row `running`. A restart at tick 90. |
+
+The CM13-04 run is event-driven, not timed in ticks. Its steps are:
+
+1. The service is submitted with no worker connected, so it stays pending.
+2. A separate process takes SQLite's write lock on `state.db`.
+3. Worker n2 joins. The replica starts while its `running` row waits on the
+   lock.
+4. The coordinator is SIGKILLed.
+5. The lock is released, and the coordinator is started again on its state
+   directory and port.
+
+The Chronos file's 5 s commit window stands in for the lock. The run is
+inconclusive in either of these cases:
+
+- no replica started while the lock was held;
+- the copy taken before the kill already holds a `running` row.
+
+A service run ends at quiescence, the point where the model judges s3: the
+coordinator is up, every replica is ready, and no new start has come for 3 s.
+
+The run reports only names that the rc.4 model knows, because
+`chronos compare` refuses any other:
+
+| Name | Meaning here |
 |---|---|
-| `service-replica-exit` | Worker n2. When the replica is ready, `kill -9` the replica. |
-| `service-worker-kill` | The replica becomes ready on n2. Worker n3 joins. SIGKILL n2. |
-| `service-coordinator-kill-before-commit` | CM13-04, using the technique of `scripts/repro-cm13-04.sh` (branch `fix/cm13-04`). The coordinator runs with `--durable-fsync` and `--heartbeat-timeout 4`. A 2-slot worker `w` joins, and the service asks for `--cpus 3`, so it stays pending. A separate process takes SQLite's write lock on `state.db`. A 4-slot worker `w2` joins. The replica starts while its dispatch write waits on the lock. The coordinator is SIGKILLed, the lock is released, and the coordinator is started again. |
+| `s3-restart-accounting` | `pass` when `service restarts == replica starts − replicas`, else `fail`. The contract from rc.4's docs is that it `holds`. |
+| `h4-no-orphans` | Only when a worker was killed: no replica process of that worker is alive afterwards. |
+| `h3-acknowledged-survives-restart` | Only after a coordinator restart: the service is still listed, and the epoch rose. |
+| `replica_starts` | The lines in `markers/starts`. |
+| `service_restarts` | `restarts` from `cmesh service list --json`. |
+| `restarts` | Coordinator restarts. |
+| `orphaned_runs` | Live replica processes that are not the replica the coordinator now lists. They are matched by port. |
 
-Each service run records these values:
+Under `volatile`, each run also keeps the following:
 
-- `replica-starts`: lines in `markers/starts`.
-- `service-restarts`: `restarts` from `cmesh service list --json`.
-- `endpoints`: ready endpoints at the end.
-- `orphaned-replicas`: live replica processes whose worker is gone, or that
-  are not the replica the worker now runs.
-- `s3-restart-accounting`: `pass` when `restarts == starts − replicas`, else
-  `fail`. In Chronos terms, the prediction is that it `holds`.
-- `h4-no-orphans`: for `service-worker-kill` only.
-
-A CM13-04 run is inconclusive in two cases: no replica started while the
-lock was held, or the copied database already shows the replica `running`
-before the kill.
-
-Under `volatile`, each service run also records:
-
-- the endpoints before the fault;
-- whether an orphaned replica still serves on its old port;
+- the endpoints;
+- each orphan's port, and whether it still serves;
 - the stored rows before and after the kill;
-- `reading` (`starts`, `restarts`, `expected_restarts_by_docs`).
-
-The measurement and property names must match the Chronos `rc4` files,
-because `chronos compare` refuses names that the prediction does not know.
-Rename them in `harness.py` if the Chronos files settle on other names.
+- `reading`, which holds `starts`, `restarts` and `expected_restarts_by_docs`.
 
 ## Platforms
 

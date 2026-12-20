@@ -73,13 +73,30 @@ SCENARIOS = {
     "cancel-then-worker-kill": batch("cancel-then-worker-kill.json", ["n2", "n3"], 2, (80, 120), 6,
                                      [(60, "cancel", None), (61, "kill-worker", "n3"),
                                       (80, "restart-worker", "n3")], 600),
-    "service-replica-exit": dict(kind="service", file="service-replica-exit.json", replicas=1,
-                                 fault="kill-replica"),
-    "service-worker-kill": dict(kind="service", file="service-worker-kill.json", replicas=1,
-                                fault="kill-worker"),
+    "service-replica-exit": dict(
+        kind="service", file="service-replica-exit.json", workers=["n2", "n3"], slots=2, replicas=2,
+        faults=[(60, "exit", 0), (120, "exit", 0)], horizon=400,
+        fault_text="kill -9 of the replica process of slot 0 at ticks 60 and 120"),
+    "service-worker-kill": dict(
+        kind="service", file="service-worker-kill.json", workers=["n2", "n3"], slots=1, replicas=1,
+        faults=[(60, "kill-worker", "n2")], horizon=400,
+        fault_text="SIGKILL of cmesh worker process n2, which runs the replica, at tick 60; it is not restarted"),
     "service-coordinator-kill-before-commit": dict(
-        kind="service", file="service-coordinator-kill-before-commit.json", replicas=1,
-        fault="kill-coordinator-before-commit", durable_fsync=True),
+        kind="service", file="service-coordinator-kill-before-commit.json", workers=["n2"], slots=2, replicas=1,
+        lock=True, durable_fsync=True, heartbeat_timeout=4,
+        time_mapping="none: event-driven. The 5 s commit window of the model stands in for SQLite's write lock, "
+                     "which the harness holds while the replica is dispatched",
+        fault_text="CM13-04: the service is submitted with no worker connected; SQLite's write lock is held on "
+                   "state.db; worker n2 joins and the replica starts while its running row waits on the lock; "
+                   "SIGKILL of the coordinator (--durable-fsync) before that row commits; the lock is released; "
+                   "the coordinator starts again on its state directory and port"),
+    "service-coordinator-kill-after-commit": dict(
+        kind="service", file="service-coordinator-kill-after-commit.json", workers=["n2"], slots=2, replicas=1,
+        durable_fsync=True, expect_committed=True,
+        faults=[(80, "kill-coordinator", None), (90, "restart-coordinator", None)], horizon=400,
+        fault_text="the CM13-04 control: SIGKILL of the coordinator (--durable-fsync) at tick 80, after the "
+                   "replica's running row has committed (checked in a copy of state.db), and a restart on its "
+                   "state directory and port at tick 90"),
 }
 
 # ---------------------------------------------------------------------------
@@ -626,14 +643,15 @@ def run_batch(run, s):
     props, notes = {}, []
     by_slot = {t["slot"]: t for t in stored}
     # i3 (proxy): each finished task's recorded result carries the highest attempt number of its processes.
-    fin = [t for t in tasks if t["status"] in ("succeeded", "failed")]
+    # Only tasks with a stored result exercise it: a task failed by its 5th lost worker has none.
+    fin = [t for t in tasks if t["status"] in ("succeeded", "failed")
+           and (by_slot.get(t["slot"]) or {}).get("last")]
     if fin:
         ok = True
         for t in fin:
-            rec = (by_slot.get(t["slot"]) or {}).get("last")
+            rec = by_slot[t["slot"]]["last"]
             seen = [r["attempt"] for r in runs.values() if r["index"] == t["index"]]
-            if rec is None or not seen or rec["attempt"] != max(seen):
-                ok = ok and (rec is None and not seen)
+            ok = ok and bool(seen) and rec["attempt"] == max(seen)
         props["i3-fenced-results"] = "pass" if ok else "fail"
         notes.append("i3 is a proxy: each finished task's result in the copied state database carries the "
                      "highest CMESH_ATTEMPT any of its processes ran under; two assignments with one number "
@@ -650,6 +668,8 @@ def run_batch(run, s):
         props["i7-no-requeue-after-cancel"] = "pass" if not after else "fail"
     else:
         props["i7-no-requeue-after-cancel"] = "not_exercised"
+    if not fin and any(t["status"] in ("succeeded", "failed") for t in tasks):
+        props["i3-fenced-results"] = "not_exercised"
     succ = [t for t in tasks if t["status"] == "succeeded"]
     if not succ:
         props["h2-published-matches-record"] = "not_exercised"
@@ -761,94 +781,153 @@ def starts_count(run):
     except OSError:
         return 0
 
+def replica_pids(run, jid, procs):
+    """{slot: (pid or None, task view)} for the replicas the coordinator lists, matched by port."""
+    view = run.job(jid)
+    table = proc_table()
+    out = {}
+    for t in (view or {}).get("tasks", []):
+        pid = None
+        if t.get("endpoint"):
+            port = t["endpoint"].rsplit(":", 1)[1]
+            for p in procs:
+                if alive_in(table, p) and re.search(rf"http\.server {port}( |$)", table[p][2]):
+                    pid = p
+        out[t["slot"]] = (pid, t)
+    return out
+
+def stored_rows(state_dir, jid):
+    try:
+        rows = db_tasks(state_dir, jid)
+    except sqlite3.Error as e:
+        return f"unreadable: {e}"
+    return [dict(slot=t["slot"], status=t["status"], attempts=t["attempts"], losses=t["losses"])
+            for t in rows] or "no task row for the replica: nothing about it is committed (it reads as pending)"
+
 def run_service(run, s):
-    fault = s["fault"]
-    inconclusive, facts = [], {}
+    inconclusive, facts, faults = [], {}, []
+    replicas = s["replicas"]
     run.start_coordinator()
     mon = Monitor(run, "service")
-    svc_args = ["service", "run", "--json", "-n", s["file"][:-5], "-r", str(s["replicas"]), "--port",
-                "--health", "tcp", "--health-interval", "1"]
-    cmd = replica_command(run.markers)
-    run.t0 = time.monotonic()
-    mon.start()
+    svc_args = ["service", "run", "--json", "-n", s["file"][:-5], "-r", str(replicas), "--port",
+                "--health", "tcp", "--health-interval", "1", "--", replica_command(run.markers)]
+    killed_worker_pids, orphans_at_kill = set(), set()
+    restarts = 0
 
-    if fault in ("kill-replica", "kill-worker"):
-        run.start_worker("n2")
-        run.wait_joined(1)
-        rc, doc = run.cmesh(*svc_args, "--", cmd)
+    if not s.get("lock"):
+        for n, w in enumerate(s["workers"]):
+            run.start_worker(w)
+            run.wait_joined(n + 1)
+        join_order = [name for _, name in run.workers_joined()]
+        if join_order != s["workers"]:
+            raise RuntimeError(f"workers joined out of order: {join_order}")
+        facts["join_order"] = join_order
+        run.t0 = time.monotonic()
+        at = lambda tick: run.t0 + tick * TICK
+        mon.start()
+        sleep_until(at(5))
+        rc, doc = run.cmesh(*svc_args)
         jid = doc["job_id"]
-        first = wait_for(lambda: (service_view(run, jid) or {}).get("endpoints"), 30)
-        if not first:
-            raise RuntimeError("the service never became ready")
-        facts["endpoints_before"] = first
-        snap = mon.snapshot()
-        replica_pid = max(snap, key=lambda p: snap[p]["start"]) if snap else None
-        if fault == "kill-replica":
-            run.log(f"kill -9 replica pid {replica_pid}")
-            os.kill(replica_pid, signal.SIGKILL)
-        else:
-            run.start_worker("n3")
-            run.wait_joined(2)
-            run.log(f"SIGKILL worker n2 pid {run.workers['n2'].pid}")
-            p = run.workers.pop("n2")
-            facts["killed_worker_pid"] = p.pid
-            run.signal_proc(p, signal.SIGKILL, "kill n2")
-        facts["fault_s_after_t0"] = round(time.monotonic() - run.t0, 3)
-        # Recovery: a second start and a ready endpoint again.
-        ok = wait_for(lambda: starts_count(run) >= 2 and (service_view(run, jid) or {}).get("ready", 0)
-                      >= s["replicas"], 60)
-        if not ok:
-            inconclusive.append("the replica did not start again and become ready within 60 s")
-        time.sleep(3)  # settle: no further restarts expected
-    else:  # kill-coordinator-before-commit (CM13-04), with SQLite's write lock
-        run.start_worker("w", slots=2)
-        run.wait_joined(1)
+        for tick, kind, target in s["faults"]:
+            sleep_until(at(tick))
+            late_ms = int((time.monotonic() - at(tick)) * 1000)
+            rec = dict(tick=tick, fault=kind, target=target, late_ms=late_ms)
+            view = replica_pids(run, jid, mon.snapshot())
+            rec["replicas"] = {sl: dict(pid=p, worker=t["worker"], replica=t["replica"], endpoint=t["endpoint"])
+                               for sl, (p, t) in view.items()}
+            if kind == "exit":
+                pid, t = view.get(target, (None, {}))
+                if pid is None or t.get("replica") != "ready":
+                    inconclusive.append(f"replica slot {target} was not ready with a live process at tick {tick}")
+                else:
+                    run.log(f"kill -9 replica slot {target} pid {pid}")
+                    os.kill(pid, signal.SIGKILL)
+            elif kind == "kill-worker":
+                on = {t["worker"] for _, (p, t) in view.items()}
+                if target not in on:
+                    inconclusive.append(f"no replica ran on {target} at tick {tick} (on: {sorted(on)})")
+                p = run.workers.pop(target)
+                killed_worker_pids.add(p.pid)
+                run.signal_proc(p, signal.SIGKILL, f"kill {target}")
+                time.sleep(0.5)
+                mon.sample()
+                table = proc_table()
+                orphans_at_kill |= {q for q, r in mon.snapshot().items()
+                                    if r["ppid"] == p.pid and alive_in(table, q)}
+            elif kind == "kill-coordinator":
+                pre = run.copy_state("before-kill")
+                rows = stored_rows(pre, jid)
+                facts["stored_before_kill"] = rows
+                if s.get("expect_committed") and not (
+                        isinstance(rows, list) and all(r["status"] == "running" for r in rows)):
+                    inconclusive.append("the replica's running row was not committed before the kill")
+                run.signal_proc(run.coord, signal.SIGKILL, "kill coordinator")
+                facts["stored_after_kill"] = stored_rows(run.copy_state("after-kill"), jid)
+            elif kind == "restart-coordinator":
+                run.start_coordinator()
+                restarts += 1
+            if late_ms > 1000:
+                inconclusive.append(f"{kind} at tick {tick} was {late_ms} ms late")
+            faults.append(rec)
+            run.log(f"fault {json.dumps(rec)}")
+        horizon = at(s["horizon"])
+    else:
+        # CM13-04 with the technique of scripts/repro-cm13-04.sh: the service is submitted with no worker, so it
+        # stays pending; SQLite's write lock is taken; the worker joins and the replica's dispatch write waits on
+        # the lock; the coordinator is killed before that write commits.
+        run.t0 = time.monotonic()
+        mon.start()
+        rc, doc = run.cmesh(*svc_args)
+        jid = doc["job_id"]
         db = os.path.join(run.work, "c", "state.db")
         locker = subprocess.Popen([sys.executable, "-I", "-c", LOCKER, db, run.markers],
                                   start_new_session=True)
         run.log(f"sqlite locker pid {locker.pid}")
-        # 3 slots: the 2-slot worker cannot take it, so the service stays pending until w2 joins.
-        rc, doc = run.cmesh(*svc_args, "--cpus", "3", "--", cmd)
-        jid = doc["job_id"]
         open(os.path.join(run.markers, "lock.go"), "w").close()
         if not wait_for(lambda: os.path.exists(os.path.join(run.markers, "locked")), 5, 0.02):
             raise RuntimeError("the SQLite write lock was not taken")
         run.log("write lock held")
-        run.start_worker("w2", slots=4)
-        under_lock = wait_for(lambda: starts_count(run) >= 1, 10, 0.05)
+        faults.append(dict(fault="write-lock", s_after_t0=round(time.monotonic() - run.t0, 3)))
+        run.start_worker(s["workers"][0])
+        under_lock = wait_for(lambda: starts_count(run) >= 1, 15, 0.05)
         facts["replica_started_under_lock"] = bool(under_lock)
         if not under_lock:
             inconclusive.append("no replica started while the write lock was held")
         pre = run.copy_state("before-kill")
-        try:
-            stored = db_tasks(pre, jid)
-            facts["stored_before_kill"] = [dict(status=t["status"], attempts=t["attempts"],
-                                                losses=t["losses"]) for t in stored] or \
-                "no task row for the replica: nothing about it is committed (it reads as pending)"
-            if any(t["status"] == "running" for t in stored):
-                inconclusive.append("the running state was already committed before the kill")
-        except sqlite3.Error as e:
-            facts["stored_before_kill"] = f"unreadable: {e}"
+        rows = stored_rows(pre, jid)
+        facts["stored_before_kill"] = rows
+        if isinstance(rows, list) and any(r["status"] == "running" for r in rows):
+            inconclusive.append("the running row was already committed before the kill")
         run.signal_proc(run.coord, signal.SIGKILL, "kill coordinator")
-        facts["fault_s_after_t0"] = round(time.monotonic() - run.t0, 3)
+        faults.append(dict(fault="kill-coordinator", s_after_t0=round(time.monotonic() - run.t0, 3)))
         open(os.path.join(run.markers, "release"), "w").close()
         try:
             locker.wait(timeout=10)
         except subprocess.TimeoutExpired:
             locker.kill()
-        after = run.copy_state("after-kill")
-        try:
-            facts["stored_after_kill"] = [dict(status=t["status"], attempts=t["attempts"],
-                                               losses=t["losses"]) for t in db_tasks(after, jid)] or \
-                "no task row for the replica: nothing about it is committed (it reads as pending)"
-        except sqlite3.Error as e:
-            facts["stored_after_kill"] = f"unreadable: {e}"
+        facts["stored_after_kill"] = stored_rows(run.copy_state("after-kill"), jid)
         run.start_coordinator()
-        ok = wait_for(lambda: starts_count(run) >= 2 and (service_view(run, jid) or {}).get("ready", 0)
-                      >= 1, 60)
-        if not ok:
-            inconclusive.append("the replica did not start again and become ready within 60 s of the restart")
-        time.sleep(3)
+        restarts += 1
+        faults.append(dict(fault="restart-coordinator", s_after_t0=round(time.monotonic() - run.t0, 3)))
+        horizon = time.monotonic() + 60
+
+    # Quiescence, as the model judges s3: the coordinator up and every replica running and ready, with no new
+    # start for 3 s; or the horizon.
+    stable_since, last_starts = None, -1
+    while True:
+        sv = service_view(run, jid) or {}
+        n = starts_count(run)
+        if sv.get("ready", 0) >= replicas and n == last_starts:
+            stable_since = stable_since or time.monotonic()
+            if time.monotonic() - stable_since >= 3:
+                break
+        else:
+            stable_since = None
+        last_starts = n
+        if time.monotonic() >= horizon:
+            inconclusive.append("the horizon passed before every replica was ready again")
+            break
+        time.sleep(0.25)
 
     mon.sample()
     sv = service_view(run, jid) or {}
@@ -856,65 +935,53 @@ def run_service(run, s):
     procs = mon.snapshot()
     table = proc_table()
     starts = starts_count(run)
-    restarts = sv.get("restarts")
-    worker_pids = {p.pid for p in run.workers.values() if p.poll() is None}
+    svc_restarts = sv.get("restarts")
+    current = {p for p, _ in replica_pids(run, jid, procs).values() if p}
     live = [p for p in procs if alive_in(table, p)]
-    # An orphaned replica: alive, but its worker is gone or it is not the replica that worker now runs.
-    latest = max(procs, key=lambda p: procs[p]["start"]) if procs else None
-    orphaned = [p for p in live if procs[p]["ppid"] not in worker_pids or (
-        p != latest and s["replicas"] == 1)]
-    orphan_endpoints = []
+    orphaned = [p for p in live if p not in current]
+    orphan_info = []
     for p in orphaned:
-        # Is it still serving? Find its port in its command line (exec'd python3 -m http.server PORT).
         m = re.search(r"http\.server (\d+)", table[p][2])
-        if m:
-            orphan_endpoints.append(dict(pid=p, port=int(m.group(1)),
-                                         serving=tcp_open("127.0.0.1", int(m.group(1)))))
+        port = int(m.group(1)) if m else None
+        orphan_info.append(dict(pid=p, ppid=procs[p]["ppid"], port=port,
+                                serving=tcp_open("127.0.0.1", port) if port else None,
+                                worker_alive=procs[p]["ppid"] in {w.pid for w in run.workers.values()}))
     endpoints = sv.get("endpoints") or []
+    started_slots = replicas  # every replica slot started at least once when the run is quiescent
     props = {}
-    if restarts is None:
+    if svc_restarts is None:
         props["s3-restart-accounting"] = "not_observable"
     else:
-        props["s3-restart-accounting"] = "pass" if restarts == starts - s["replicas"] else "fail"
-    if fault == "kill-worker":
-        props["h4-no-orphans"] = "pass" if not orphaned else "fail"
-    meas = {"replica-starts": starts, "service-restarts": restarts if restarts is not None else 0,
-            "endpoints": len(endpoints), "orphaned-replicas": len(orphaned)}
-    if restarts is None:
-        del meas["service-restarts"]
+        props["s3-restart-accounting"] = "pass" if svc_restarts == starts - started_slots else "fail"
+    props["h4-no-orphans"] = ("not_exercised" if not killed_worker_pids
+                              else "pass" if not orphans_at_kill and not orphaned else "fail")
+    if restarts:
+        rise = all(b > a for a, b in zip(run.epochs, run.epochs[1:]))
+        props["h3-acknowledged-survives-restart"] = "pass" if sv.get("id") == jid and rise else "fail"
+    else:
+        props["h3-acknowledged-survives-restart"] = "not_exercised"
+    meas = {"replica_starts": starts, "restarts": restarts, "orphaned_runs": len(orphaned)}
+    if svc_restarts is not None:
+        meas["service_restarts"] = svc_restarts
     tasks = (view or {}).get("tasks") or []
     stop_rc, _ = run.cmesh("service", "stop", "--json", str(jid))
     time.sleep(1)
     leftovers = kill_ours(list(procs), run.markers, run.log)
     run.stop_all()
-    state = run.copy_state("final")
-    try:
-        stored_final = [dict(status=t["status"], attempts=t["attempts"], losses=t["losses"])
-                        for t in db_tasks(state, jid)]
-    except sqlite3.Error as e:
-        stored_final = f"unreadable: {e}"
     facts.update(
-        job=jid, epochs=run.epochs, service=sv, replica_view=[dict(slot=t["slot"], status=t["status"],
-                                                                     attempts=t["attempts"],
-                                                                     replica=t["replica"],
-                                                                     endpoint=t["endpoint"],
-                                                                     worker=t["worker"]) for t in tasks],
+        job=jid, epochs=run.epochs, faults=faults, service=sv, endpoints=endpoints,
+        replica_view=[dict(slot=t["slot"], status=t["status"], attempts=t["attempts"], replica=t["replica"],
+                           endpoint=t["endpoint"], worker=t["worker"]) for t in tasks],
         replica_processes=[dict(pid=p, start=r["start"], ppid=r["ppid"], seen_s=[r["first"], r["last"]])
                            for p, r in sorted(procs.items(), key=lambda x: x[1]["start"])],
-        orphaned=orphan_endpoints, old_endpoints_still_listed=[e for e in facts.get("endpoints_before", [])
-                                                               if e in endpoints],
-        reading=dict(starts=starts, restarts=restarts, replicas=s["replicas"],
-                     expected_restarts_by_docs=starts - s["replicas"]),
-        service_stop_exit=stop_rc, stored_final=stored_final, leftover_replica_processes_killed=leftovers)
-    injected = [f"a service of {s['replicas']} replica(s) (python3 -m http.server on a --port, --health tcp) "
-                f"on cmesh worker processes"]
-    injected.append({
-        "kill-replica": "kill -9 of the replica process once it was ready",
-        "kill-worker": "SIGKILL of the replica's cmesh worker process (n2) with a second worker (n3) connected",
-        "kill-coordinator-before-commit": "SQLite's write lock held on the coordinator's state.db while the "
-            "replica was dispatched; SIGKILL of the coordinator (--durable-fsync) before the running state "
-            "was committed; the lock released; the coordinator started again on its state directory and port",
-    }[fault])
+        orphaned=orphan_info,
+        reading=dict(starts=starts, restarts=svc_restarts, replicas=replicas,
+                     expected_restarts_by_docs=starts - started_slots),
+        service_stop_exit=stop_rc, stored_final=stored_rows(run.copy_state("final"), jid),
+        leftover_replica_processes_killed=leftovers)
+    injected = [f"a service of {replicas} replica(s) (python3 -m http.server on a --port, --health tcp) on "
+                f"{len(s['workers'])} cmesh worker process(es) of {s['slots']} slots"]
+    injected += [s["fault_text"]]
     return dict(outcome=outcome_of(jid, tasks) if tasks else None, properties=props, measurements=meas,
                 volatile=facts, injected=injected, inconclusive=inconclusive)
 
@@ -947,10 +1014,9 @@ def write_observation(path, name, run_no, facts, sysrev, harnessrev, scen_sha, s
         "system": {"name": "computemesh", "revision": sysrev},
         "harness": {"name": HARNESS_NAME, "revision": harnessrev},
         "scenario": {"file": s["file"], "sha256": scen_sha},
-        "time_mapping": ("1 tick = 250 ms of wall-clock time, measured from the moment every worker is "
-                         "connected; ComputeMesh runs with its default timings (3 s heartbeat, 15 s eviction)"
-                         if s["kind"] == "batch" else
-                         "none: service scenarios are driven by events (ready, fault, recovery), not ticks"),
+        "time_mapping": s.get("time_mapping") or (
+            "1 tick = 250 ms of wall-clock time, measured from the moment every worker is connected; "
+            "ComputeMesh runs with its default timings (3 s heartbeat, 15 s eviction)"),
         "injected": facts["injected"],
         "runs": [{"run": 1, "outcome": facts["outcome"], "properties": facts["properties"],
                   "measurements": facts["measurements"]}],
@@ -989,7 +1055,7 @@ def cmd_run(a):
         bundle = os.path.join(sdir, f"run-{run_no}")
         os.makedirs(bundle)
         cfg = dict(bin=a.bin, slots=s.get("slots", 2), durable_fsync=s.get("durable_fsync", False),
-                   heartbeat_timeout=4 if s["file"].startswith("service-coordinator") else None)
+                   heartbeat_timeout=s.get("heartbeat_timeout"))
         run = Run(cfg, bundle)
         status, facts = "success", None
         print(f"[{now_iso()}] {a.scenario} run {run_no} ...", flush=True)
