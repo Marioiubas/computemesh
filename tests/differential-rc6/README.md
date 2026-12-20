@@ -3,10 +3,12 @@
 This harness runs Chronos scenarios against a **checksummed release candidate
 binary** of ComputeMesh 1.3.0-rc.6. rc.6 is rc.5 plus the CM13-05 fix
 (PR #20: a worker lost before a replica's start was sent counts no restart).
-**No rc.6 candidate exists yet.** `rc/1.3` is at `42901c7`; once
-`candidate/1.3.0-rc.6` is frozen, its package (tarballs, `.buildinfo`,
-`SHA256SUMS`) is what `run.sh` takes, and the buildinfo's `commit` becomes
-`system.revision`. For each run it writes what it saw as a
+The frozen candidate is `candidate/1.3.0-rc.6` =
+`f5f01e22b87cca1e3b07bdcba2b449b331be98ba`: `42901c7` plus one test-only
+commit (PR #23, a race in a worker workspace unit test; no production code
+changed). Its package (tarballs, `.buildinfo`, `SHA256SUMS`, matching
+`evidence/release-candidates/1.3.0-rc.6/`) is what `run.sh` takes, and the
+buildinfo's `commit` becomes `system.revision`. For each run it writes what it saw as a
 `chronos-observation/1` file. Chronos predicts the intended contract on its own
 (`chronos predict`), and `chronos compare` gives the verdicts. The harness only
 records what happened.
@@ -62,7 +64,7 @@ artifact store. Tokens are redacted in the kept logs.
 ## Running
 
 ```sh
-tests/differential-rc6/run.sh ~/intelligenceos/candidates/1.3.0-rc.6-<commit> \
+tests/differential-rc6/run.sh ~/intelligenceos/candidates/1.3.0-rc.6-f5f01e2 \
     ~/intelligenceos/differential-observations/1.3.0-rc.6 [SCENARIO[:RUNS] ...]
 ```
 
