@@ -1,0 +1,21 @@
+name: cmesh-v1.2.3-aarch64-unknown-linux-gnu
+commit: 62fbc19bd5db8c7737b7d6b1b25b390618aaa62f
+version: 1.2.3
+target: aarch64-unknown-linux-gnu
+source_date_epoch: 1797743332
+cargo_lock_sha256: b61785987badeecff0782f6b3083ed59c6128d32e303861cb6defcb09ef2a4cd
+rustflags: --remap-path-prefix=<checkout>=/build/computemesh --remap-path-prefix=<cargo-home>=/cargo
+binary_sha256: 57f721582dfec8bf5b92b1ce33c24db63a29ea35301455cbf7928205287c9213
+rustc:
+  rustc 1.96.0 (ac68faa20 2026-05-25)
+  binary: rustc
+  commit-hash: ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96
+  commit-date: 2026-05-25
+  host: aarch64-unknown-linux-gnu
+  release: 1.96.0
+  LLVM version: 22.1.2
+cargo: cargo 1.96.0 (30a34c682 2026-05-25)
+host: Linux 6.8.0-1077-azure aarch64
+runner_image: ubuntu22-arm64 20261213.219.1
+libc: ldd (Ubuntu GLIBC 2.35-0ubuntu3.19) 2.35
+cc: cc (Ubuntu 11.4.0-1ubuntu1~22.04.4) 11.4.0
