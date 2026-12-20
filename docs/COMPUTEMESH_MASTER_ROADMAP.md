@@ -20,7 +20,8 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | Release | Scope | State |
 |---|---|---|
 | 1.2.1 | Security release | Published (tag `v1.2.1`, crates.io) |
-| 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | Draft PR #12 (`release-1.2.2`). Reproducible build pipeline added. Not tagged, merged or published. Ships the known, unfixed RUSTSEC-2026-0459 (see its changelog). |
+| 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | **Held by the owner** (affected SQLite). Kept unpublished as the historical candidate: `release-1.2.2` at `278c45e`, PR #12. |
+| 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | Draft PR #13 (`release-1.2.3`), for independent review. Not tagged, merged or published. If it is not accepted, 1.3 supersedes the 1.2 line. |
 | 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | Draft PR #11 (`rc/1.3`). Not tagged, merged or published. |
 | 1.4–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
@@ -32,7 +33,7 @@ Two Alpha 001 cases blocked on ComputeMesh.
 
 - **Defect.** The released 1.2.1 `cmesh wait` exits 0 for a job a user cancelled.
   - It was reproduced against the real 1.2.1 binary: `wait` printed `2 cancelled` and exited 0.
-- **Fix.** 1.2.2 changes `exit_code` so any failed or cancelled task, or a cancel reason, gives 2.
+- **Fix.** 1.2.2 changed `exit_code` so any failed or cancelled task, or a cancel reason, gives 2. 1.2.3 carries the same fix and is the 1.2 release proposed for review.
 - **Tests.**
   - The unit test `wait_exits_nonzero_unless_every_task_succeeded`.
   - The real-binary test `tests/cli_exit.rs`. It follows the suite's steps:
@@ -42,8 +43,8 @@ Two Alpha 001 cases blocked on ComputeMesh.
     4. Afterwards 0 processes are left.
 - **1.3.** The RC already gives the same exit status through `job_state`. 1.2.2 was merged into it, and both tests pass there.
 - **Still needed before acceptance.** These are owner decisions:
-  1. Approve, tag and publish 1.2.2.
-  2. Decide whether the suite's `CMESH_MAIN` pin moves from 1.2.1 to 1.2.2. The pin and the case name belong to Noetform Assurance, and this branch does not change them.
+  1. Independently accept and authorize a replacement release: 1.2.3 or 1.3.
+  2. Only after that acceptance, decide whether the suite's `CMESH_MAIN` pin moves from 1.2.1. The pin and the case name belong to Noetform Assurance, and this branch does not change them.
 
 ### `isolation-unavailable-computemesh` (was MISSING)
 
@@ -102,7 +103,8 @@ Two Alpha 001 cases blocked on ComputeMesh.
 | Branch | Content | Disposition |
 |---|---|---|
 | `main` | 1.2.1 | Base for 1.2.2. |
-| `release-1.2.2` | 1.2.2 fix | Merged into `rc/1.3`. Awaiting release approval. |
+| `release-1.2.2` | 1.2.2 fix | Merged into `rc/1.3`. Held; historical candidate, never to be published. |
+| `release-1.2.3` (PR #13) | 1.2.2 plus SQLite 3.54.1 | Separate 1.2 maintenance candidate. Its dependency change is already in `rc/1.3`. |
 | `pivot/services` (PR #8) | Services, JSON v1, `doctor`, hardware v2, Windows fixes | Merged into `rc/1.3`. |
 | `sandbox-backend` (PR #9) | Broker backend and review fixes | Merged into `rc/1.3`. |
 | `claude/intelos-integration` | An early, unversioned JSON output and the same exit fix | Superseded. Archived as tag `archive/claude-intelos-integration` (`095411a`) and the branch deleted, unmerged. It had no PR. |
@@ -151,22 +153,30 @@ refused, and which limits are enforced versus only reserved. In short:
 - **Untimed broker jobs are capped at 24 hours** (`UNTIMED_WINDOW_SECS`).
 - **The broker refuses some job requests.** The rules: at most 4096 bytes per argument, at most 124 environment variables, names `[A-Za-z0-9_]`, and no NUL. It also refuses secret-like variable names, such as `TOKEN` or `PASSWORD`. ComputeMesh refuses such jobs at submit.
 - **No downgrade to 1.2 once a coordinator has opened its database with 1.3.**
-- **RUSTSEC-2026-0459.** Fixed in 1.3 (bundled SQLite 3.54.1, MSRV 1.89, owner-approved). **Not fixed in 1.2.2**, which keeps the 1.88 minimum. Its changelog documents the exposure and mitigation, and its `audit` CI job reports the advisory. Releasing 1.2.2 therefore needs the owner to accept it explicitly.
+- **RUSTSEC-2026-0459.** Fixed in 1.3 and in 1.2.3 (bundled SQLite 3.54.1, MSRV 1.89). The 1.2.2 candidate is affected and held.
 
 ## Open decisions
 
 These are for the owner. Nothing here is decided by this branch.
 
-1. Authorize tagging and publishing 1.2.2, accepting its known
-   RUSTSEC-2026-0459 exposure, after independent verification of its
-   release artifacts.
-2. Authorize 1.3.0 once its review requirements are met.
-3. Through IntelligenceOS and Noetform Assurance, never this repository:
-   move the cancellation acceptance pin to 1.2.2 after artifact
-   verification, keeping the historical 1.2.1 failure, and replace the
-   hardcoded MISSING isolation case with a mandatory integration test.
-4. Close PRs #8 and #9 in favour of #11.
-5. Land IntelligenceOS `cmesh-json-v1` with or before ComputeMesh 1.3.
+1. **1.3.0 is the priority.** Authorize it once every requirement holds:
+   - a clean dependency audit;
+   - database compatibility, persistence and recovery tests;
+   - cancellation regression tests;
+   - mandatory real Sandbox tests;
+   - Linux, macOS and Windows CI;
+   - independent verification of the binaries and of acceptance.
+2. **1.2.3**, the patched 1.2 maintenance release: approve its MSRV 1.89
+   (1.2.2 was 1.88), then independent review. If it is not accepted, 1.3
+   supersedes the 1.2 line.
+3. **Alpha 001**, through IntelligenceOS and Noetform Assurance, never this
+   repository, and only after a replacement release is independently
+   accepted:
+   - move the cancellation pin, keeping the historical 1.2.1 failure;
+   - replace the hardcoded MISSING isolation case with a mandatory
+     integration test.
+4. **Close PRs #8 and #9** in favour of #11.
+5. **Land IntelligenceOS `cmesh-json-v1`** with or before ComputeMesh 1.3.
 
 ## Later
 
