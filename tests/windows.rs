@@ -410,18 +410,24 @@ async fn health_check_processes_do_not_outlive_their_check() {
     // A check that starts a grandchild once, waits for it to run, and exits 0.
     let once = d.join("once");
     let hb1 = d.join("hb-check-exited");
+    let exited = d.join("check-exited");
     let check = ps_file(
         d,
         "check-exits",
         &format!(
             "if (Test-Path -LiteralPath {o}) {{ exit 0 }}\n\
-             New-Item -ItemType File -Path {o} | Out-Null\n{start}\nStart-Sleep -Seconds 4\nexit 0\n",
+             New-Item -ItemType File -Path {o} | Out-Null\n{start}\nStart-Sleep -Seconds 4\n\
+             New-Item -ItemType File -Path {e} | Out-Null\nexit 0\n",
             o = ps_quote(&once),
+            e = ps_quote(&exited),
             start = start_heartbeat(d, "hb1", &hb1)
         ),
     );
     let (s1, _) = c.submit(exec_service(check, 60)).await.unwrap();
     wait_for_files(std::slice::from_ref(&hb1), Duration::from_secs(30)).await;
+    // The grandchild may run until the check itself exits; only then must
+    // it be gone.
+    wait_for_files(std::slice::from_ref(&exited), Duration::from_secs(30)).await;
     assert_tree_dead(std::slice::from_ref(&hb1)).await;
 
     // A check still running when the service is stopped.
