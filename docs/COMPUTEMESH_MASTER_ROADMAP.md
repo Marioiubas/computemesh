@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-20, branch `rc/1.3` (version `1.3.0-rc.2`).
+Status as of 2026-12-20, branch `rc/1.3` (version `1.3.0-rc.3`).
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -21,8 +21,8 @@ No capability is **independently accepted** yet. Alpha 001 remains
 |---|---|---|
 | 1.2.1 | Security release | Published (tag `v1.2.1`, crates.io) |
 | 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | **Held by the owner** (affected SQLite). Kept unpublished as the historical candidate: `release-1.2.2` at `278c45e`, PR #12. |
-| 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | Independently reviewed at `62fbc19`. Tagged `v1.2.3`, authorized by the owner. The draft GitHub release is byte-identical to the reviewed candidate. **Publishing it, moving `main` and crates.io are still pending.** PR #13. |
-| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **rc.2** on `rc/1.3`, reconciled with `v1.2.3`. It needs fresh CI and independent verification. rc.1 (`0979592`) was reviewed, but that review does not carry over; it is frozen as `candidate/1.3.0-rc.1`. Draft PR #11. Not tagged, merged or published. |
+| 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | **Released 2026-12-20.** Built from `62fbc19`; the GitHub release, `main` and crates.io all match the reviewed candidate. PR #13 merged. |
+| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **rc.3** on `rc/1.3`. It fixes CM13-01: an exec health check now leaves no processes behind. It also merges the released 1.2.3 (`main` at `4e9d696`). It needs fresh CI and independent verification. rc.2 (`36f688d`) is kept unchanged as `candidate/1.3.0-rc.2`, and its acceptance does not carry over to rc.3. rc.1 is frozen as `candidate/1.3.0-rc.1`. Draft PR #11. Not tagged, merged or published. |
 | 1.4–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
@@ -115,7 +115,7 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 - **The client refuses services on an old coordinator.** `submit_with_id` now refuses services when the coordinator lacks the `services` feature. An older coordinator would run each replica once, as a task.
 - **The JSON output shows each worker's broker.** In `cmesh status --json`, each worker gains `broker: {contract, policy_digest} | null`. This is a compatible addition within `computemesh.cli/v1`.
 
-## Compatibility matrix (1.3.0-rc.2)
+## Compatibility matrix (1.3.0-rc.3)
 
 | Combination | Behaviour |
 |---|---|
@@ -128,7 +128,7 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 | `--json` consumers | `computemesh.cli/v1` only grows compatibly. Fields are added; none are removed or renamed. |
 | Exit codes | `wait` / `submit --wait`: 0 only if every task succeeded. Failed or cancelled work gives 2. Command errors give 1. From 1.2.2. |
 | Building from source | Rust 1.89 or newer (1.2.x: 1.88). Pre-built binaries are unaffected. |
-| IntelligenceOS | Its default branch still parses the old unversioned `--json` (`job["id"]`) and cannot read `computemesh.cli/v1`. Its `cmesh-json-v1` branch (`9c67d80`) is migrated and must land with or before ComputeMesh 1.3. |
+| IntelligenceOS | Its default branch still parses the old unversioned `--json` (`job["id"]`) and cannot read `computemesh.cli/v1`. Its `cmesh-json-v1` branch is migrated, pushed for independent review (CM13-03), and must land together with ComputeMesh 1.3. |
 
 The wire protocol is negotiated by `features`. See
 [protocol.md](protocol.md).
@@ -146,7 +146,7 @@ refused, and which limits are enforced versus only reserved. In short:
   request. macOS cannot enforce memory or process counts, and nothing
   claims it does.
 
-## Known limitations (1.3.0-rc.2)
+## Known limitations (1.3.0-rc.3)
 
 - **Services cannot run under broker isolation.** They are refused at submit.
 - **The broker does not isolate GPUs.** Broker jobs cannot reserve GPUs.
@@ -166,20 +166,18 @@ These are for the owner. Nothing here is decided by this branch.
    - mandatory real Sandbox tests;
    - Linux, macOS and Windows CI;
    - independent verification of the binaries and of acceptance.
-2. **1.2.3**, a standalone release that does not depend on Alpha 001:
-   - publish the verified draft;
-   - fast-forward `main` to `62fbc19`;
-   - `cargo publish`.
-
-   The steps are in the release package on the evidence branch,
-   `evidence/release-candidates/1.2.3/RELEASE.md`.
+2. **1.3.0-rc.3 review findings (2026-12-20).** These come from the independent review of rc.2:
+   - **CM13-01**, health-check process trees: fixed in rc.3.
+   - **CM13-02**, branch reconciliation: `main` is merged in.
+   - **CM13-03**, the IntelligenceOS adapter: pushed separately for its own review.
+   - Still open: a Chronos differential campaign covering cancellation, worker loss, stale leases, service recovery and artifact publication.
+   - New Sandbox authority, obligation and restrictive-composition contracts are a separately reviewed milestone. The pinned Sandbox integration stays as it is.
 3. **Alpha 001: postponed entirely by the owner.** Its pins, acceptance
    contracts, isolation-case requirements and verdicts stay untouched until
    the owner explicitly authorizes changes.
 4. **Land IntelligenceOS `cmesh-json-v1`** together with ComputeMesh 1.3,
    not before.
-   - It is ready for owner review as commit `8bed3b9` on a local branch,
-     not pushed.
+   - It is pushed for separate independent review (CM13-03).
    - It refuses JSON from before 1.3, so landing it early would break
      `intelos eval --mesh` on 1.2.x.
 5. **Outstanding verification:** independent Linux and Windows source
