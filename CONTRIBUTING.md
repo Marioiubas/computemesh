@@ -5,7 +5,7 @@ dependencies, and every claim in the docs backed by a test or a benchmark.
 
 ## Build
 
-Requires Rust 1.88 or newer (`rust-version` in `Cargo.toml`, checked by the
+Requires Rust 1.89 or newer (1.88 before 1.3) (`rust-version` in `Cargo.toml`, checked by the
 `msrv` CI job against the committed `Cargo.lock`). The TLS stack
 uses the *ring* provider and SQLite is bundled, so no C toolchain beyond
 what `cargo` needs, and no cmake.

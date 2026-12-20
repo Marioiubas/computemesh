@@ -8,7 +8,24 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Security
+
+- **SQLite 3.54.1 (RUSTSEC-2026-0459 / CVE-2026-119375).**
+  - The bundled SQLite moves from 3.50.2 to 3.54.1 (rusqlite 0.41,
+    libsqlite3-sys 0.39).
+  - Before 3.54.0, opening a database together with a crafted `-wal` file
+    whose page size differs from the database's could return leftover
+    process memory.
+  - ComputeMesh opens only its own `state.db` and artifact `index.db`, in
+    WAL mode, in state directories created `0700`. Reaching the flaw needs
+    write access to those directories.
+  - 1.2.2 still bundles 3.50.2; see its entry.
+
 ### Changed
+
+- **Minimum supported Rust is now 1.89** (was 1.88), required by rusqlite
+  0.41. Pre-built binaries are unaffected; building from source needs Rust
+  1.89 or newer.
 
 - **`cmesh wait` and `submit --wait` exit 2 for a job a user cancelled**
   (and for a stopped service), not 0. Exit 0 now means every task
