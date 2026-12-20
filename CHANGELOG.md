@@ -49,6 +49,12 @@ the failure semantics only change in backward-compatible ways.
   - Health checks (`--health http:/path|tcp|exec:<command>`) control whether
     a replica is listed as an endpoint, and restart a replica that keeps
     failing.
+  - An exec health check's whole process tree is ended when the check exits
+    or is abandoned: on a check timeout, a service stop, a replica exit, a
+    worker shutdown or a lost connection. In 1.3.0-rc.1 and rc.2 only the
+    check's shell was killed, so processes it started kept running (CM13-01).
+    This is process-tree cleanup, not isolation; see
+    [failure semantics](docs/failure-semantics.md#exec-health-checks-13-services).
   - Replicas use the same placement and resource reservations as tasks:
     `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.
 - **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model

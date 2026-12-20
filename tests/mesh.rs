@@ -1701,3 +1701,175 @@ async fn services_restart_report_endpoints_and_stop() {
     let w = c.status().await.unwrap().0;
     assert_eq!(w[0].busy_slots, 0, "replicas still hold slots");
 }
+
+/// Whether a process with this pid exists (`kill -0`).
+fn pid_alive(pid: &str) -> bool {
+    std::process::Command::new("sh")
+        .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Pids an exec health check recorded in `file`, one per line.
+fn recorded_pids(file: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Waits until every pid is gone; panics naming the survivors.
+async fn assert_all_gone(pids: &[String], within: Duration, what: &str) {
+    assert!(!pids.is_empty(), "{what}: the check recorded no pids");
+    let end = Instant::now() + within;
+    loop {
+        let alive: Vec<&String> = pids.iter().filter(|p| pid_alive(p)).collect();
+        if alive.is_empty() {
+            return;
+        }
+        if Instant::now() > end {
+            // Do not leave them behind for the next test run.
+            for p in &alive {
+                let _ = std::process::Command::new("kill").args(["-9", p]).status();
+            }
+            panic!("{what}: health-check processes still alive: {alive:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_for_pids(file: &std::path::Path, n: usize, limit: Duration) -> Vec<String> {
+    let end = Instant::now() + limit;
+    loop {
+        let p = recorded_pids(file);
+        if p.len() >= n {
+            return p;
+        }
+        assert!(Instant::now() < end, "no health check ran ({file:?})");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn exec_check(command: String, timeout_secs: u64) -> computemesh::protocol::HealthCheck {
+    computemesh::protocol::HealthCheck {
+        probe: computemesh::protocol::Probe::Exec { command },
+        interval_secs: 1,
+        timeout_secs,
+        failure_threshold: 1000,
+        start_period_secs: 0,
+    }
+}
+
+/// CM13-01: an exec health check's whole process tree is ended, not just its
+/// shell: when the check exits, when it times out, when the service is
+/// stopped or the replica exits while a check runs, and when the worker
+/// shuts down. This is process-tree cleanup, not isolation: a process that
+/// leaves the check's process group on purpose (`setsid`) is not covered.
+#[tokio::test(flavor = "multi_thread")]
+async fn health_check_processes_do_not_outlive_their_check() {
+    let m = coordinator(Duration::from_secs(2)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let w = spawn_worker(&m, node("w", 8, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+
+    // 1. A check that passes but leaves a child behind.
+    let f1 = d.join("exits");
+    let (s1, _) = c
+        .submit(service(
+            "exec sleep 1000",
+            1,
+            Some(exec_check(
+                format!("sleep 300 & echo $! >> {}; exit 0", f1.display()),
+                5,
+            )),
+        ))
+        .await
+        .unwrap();
+    wait_until(&mut c, s1, Duration::from_secs(15), |v| {
+        v.endpoints.len() == 1
+    })
+    .await;
+    let p1 = wait_for_pids(&f1, 2, Duration::from_secs(10)).await;
+    assert_all_gone(&p1, Duration::from_secs(3), "check exited").await;
+
+    // 2. A check that times out with a child still running.
+    let f2 = d.join("timeout");
+    let (s2, _) = c
+        .submit(service(
+            "exec sleep 1000",
+            1,
+            Some(exec_check(
+                format!(
+                    "echo $$ >> {f}; sleep 300 & echo $! >> {f}; wait",
+                    f = f2.display()
+                ),
+                1,
+            )),
+        ))
+        .await
+        .unwrap();
+    let p2 = wait_for_pids(&f2, 4, Duration::from_secs(15)).await;
+    assert_all_gone(&p2, Duration::from_secs(4), "check timed out").await;
+
+    // 3. The service is stopped while a check is running (the reviewer's case).
+    let f3 = d.join("stopped");
+    let (s3, _) = c
+        .submit(service(
+            "exec sleep 1000",
+            1,
+            Some(exec_check(
+                format!("sleep 300 & echo $! >> {}; wait", f3.display()),
+                600,
+            )),
+        ))
+        .await
+        .unwrap();
+    let p3 = wait_for_pids(&f3, 1, Duration::from_secs(10)).await;
+    c.cancel(s3).await.unwrap();
+    let (v3, _) = wait_done(&mut c, s3, Duration::from_secs(10)).await;
+    assert!(v3.finished, "{v3:?}");
+    assert_all_gone(&p3, Duration::from_secs(3), "service stopped").await;
+
+    // 4. The replica exits while a check is running.
+    let f4 = d.join("replica-exit");
+    let (s4, _) = c
+        .submit(service(
+            "sleep 2; exit 1",
+            1,
+            Some(exec_check(
+                format!("sleep 300 & echo $! >> {}; wait", f4.display()),
+                600,
+            )),
+        ))
+        .await
+        .unwrap();
+    let p4 = wait_for_pids(&f4, 1, Duration::from_secs(10)).await;
+    wait_until(&mut c, s4, Duration::from_secs(15), |v| v.restarts >= 1).await;
+    assert_all_gone(&p4, Duration::from_secs(3), "replica exited").await;
+
+    // 5. The worker shuts down while a check is running.
+    let f5 = d.join("worker-stop");
+    let (_s5, _) = c
+        .submit(service(
+            "exec sleep 1000",
+            1,
+            Some(exec_check(
+                format!("sleep 300 & echo $! >> {}; wait", f5.display()),
+                600,
+            )),
+        ))
+        .await
+        .unwrap();
+    let p5 = wait_for_pids(&f5, 1, Duration::from_secs(10)).await;
+    for id in [s1, s2, s4] {
+        c.cancel(id).await.unwrap();
+    }
+    w.abort();
+    let _ = w.await;
+    assert_all_gone(&p5, Duration::from_secs(3), "worker shut down").await;
+}

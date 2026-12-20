@@ -10,6 +10,7 @@ never quietly runs the work with weaker protection.
 |---|---|---|---|
 | Native tasks, services | Yes | Yes | Yes |
 | Process-tree cleanup (timeout, cancel, lost worker) | Process group | Process group | Job Object |
+| Exec health-check tree ended when the check ends or is abandoned | Process group | Process group | Job Object |
 | `--isolation broker` (Sandbox `broker.exec/v1`) | Yes, via Sandbox's `linux-native` backend (bubblewrap) | Yes, via Sandbox's `macos-seatbelt` backend | **Refused.** A worker given `--broker` will not start. |
 | Services under `--isolation broker` | Refused at submit | Refused at submit | Refused at submit |
 | GPUs under `--isolation broker` | Refused at submit (the sandbox does not isolate GPUs) | Refused at submit | Refused at submit |

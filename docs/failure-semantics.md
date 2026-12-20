@@ -369,6 +369,32 @@ Windows the worker clears the job's kill-on-close limit before closing it).
 This keeps the 1.0 behaviour; if you want a clean machine after each task,
 have the task wait for or stop what it started.
 
+### Exec health checks (1.3 services)
+
+An exec health check (`--health exec:<command>`) gets the same treatment
+as a task, with one difference: its tree is **always** ended, including
+after it exits normally. A check is a probe, so nothing it starts may
+outlive it.
+
+* **Unix:** the check runs in its own process group. The worker waits for
+  the check's shell to exit without reaping it, so the group id cannot be
+  reused, then kills the group with `killpg(SIGKILL)` and reaps the shell.
+* **Windows:** the check runs in its own Job Object, started suspended as
+  above, and the job is closed when the check ends.
+
+The tree is also ended when the check is abandoned:
+
+* on a check timeout;
+* when the service is stopped;
+* when the replica exits;
+* when the worker shuts down or its connection ends.
+
+This is process-tree cleanup, not isolation. A process that leaves the
+check's process group on purpose (`setsid`, `setpgid`, a daemonizing double
+fork) is not tracked; containing that is what `--isolation broker` is for,
+and services cannot use it yet. If the worker process itself is killed with
+SIGKILL on Unix, nothing runs to end a check's tree, as for tasks.
+
 ## Limits worth knowing
 
 * **Output is a tail.** Only the last 8 KiB of stdout and of stderr is kept,

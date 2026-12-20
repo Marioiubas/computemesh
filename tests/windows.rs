@@ -345,3 +345,79 @@ async fn a_worker_with_a_broker_refuses_to_start_on_windows() {
     );
     assert!(e.contains("not available on this OS"), "{e}");
 }
+
+/// A PowerShell `Start-Process` line that starts a grandchild rewriting
+/// `file` every 200 ms forever (see [`heartbeat_tree`]).
+fn start_heartbeat(file: &Path) -> String {
+    let grandchild = format!(
+        "while ($true) {{ Set-Content -LiteralPath {} -Value (Get-Date).Ticks \
+         -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}",
+        ps_quote(file)
+    );
+    let utf16: Vec<u8> = grandchild
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    format!(
+        "Start-Process -NoNewWindow -FilePath powershell -ArgumentList \
+         '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{}'",
+        base64(&utf16)
+    )
+}
+
+fn exec_service(check: String, timeout_secs: u64) -> JobSpec {
+    JobSpec {
+        max_attempts: 1,
+        service: Some(computemesh::protocol::ServiceSpec {
+            port: false,
+            health: Some(computemesh::protocol::HealthCheck {
+                probe: computemesh::protocol::Probe::Exec { command: check },
+                interval_secs: 1,
+                timeout_secs,
+                failure_threshold: 1000,
+                start_period_secs: 0,
+            }),
+            max_backoff_secs: 1,
+        }),
+        ..job(&powershell("Start-Sleep -Seconds 300"), 1)
+    }
+}
+
+/// CM13-01 on Windows: an exec health check runs in its own Job Object,
+/// which is closed when the check exits and when the service is stopped
+/// while a check runs, ending everything the check started.
+#[tokio::test(flavor = "multi_thread")]
+async fn health_check_processes_do_not_outlive_their_check() {
+    let m = coordinator().await;
+    let _w = spawn_worker(&m, node("w", 4));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+
+    // A check that starts a grandchild once, waits for it to run, and exits 0.
+    let once = m.dir.join("once");
+    let hb1 = m.dir.join("hb-check-exited");
+    let check = powershell(&format!(
+        "if (Test-Path -LiteralPath {o}) {{ exit 0 }}; \
+         New-Item -ItemType File -Path {o} | Out-Null; {start}; Start-Sleep -Seconds 4; exit 0",
+        o = ps_quote(&once),
+        start = start_heartbeat(&hb1)
+    ));
+    let (s1, _) = c.submit(exec_service(check, 60)).await.unwrap();
+    wait_for_files(std::slice::from_ref(&hb1), Duration::from_secs(30)).await;
+    assert_tree_dead(std::slice::from_ref(&hb1)).await;
+
+    // A check still running when the service is stopped.
+    let hb2 = m.dir.join("hb-service-stopped");
+    let check = powershell(&format!(
+        "{}; Start-Sleep -Seconds 300",
+        start_heartbeat(&hb2)
+    ));
+    let (s2, _) = c.submit(exec_service(check, 600)).await.unwrap();
+    wait_for_files(std::slice::from_ref(&hb2), Duration::from_secs(30)).await;
+    c.cancel(s2).await.unwrap();
+    let (v, _) = wait_done(&mut c, s2, Duration::from_secs(20)).await;
+    assert!(v.finished, "{v:?}");
+    assert_tree_dead(std::slice::from_ref(&hb2)).await;
+
+    c.cancel(s1).await.unwrap();
+}

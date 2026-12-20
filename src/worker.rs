@@ -1325,7 +1325,7 @@ fn make_writable(p: &Path) {
 /// Killing them would change the documented 1.0 failure semantics, and on
 /// Unix the group leader has already been reaped, so a late `killpg` could
 /// in principle hit a reused process group id.
-struct TreeGuard {
+pub(crate) struct TreeGuard {
     #[cfg(unix)]
     pgid: Option<u32>,
     #[cfg(windows)]
@@ -1347,7 +1347,10 @@ impl TreeGuard {
     /// run. On error the child is still suspended or already killed (the
     /// guard is dropped, closing the job), never running unconfined.
     #[cfg(windows)]
-    fn confine(child: &tokio::process::Child, job: crate::winjob::Job) -> std::io::Result<Self> {
+    pub(crate) fn confine(
+        child: &tokio::process::Child,
+        job: crate::winjob::Job,
+    ) -> std::io::Result<Self> {
         let not_running = || std::io::Error::other("process exited before it was resumed");
         let handle = child.raw_handle().ok_or_else(not_running)?;
         let pid = child.id().ok_or_else(not_running)?;

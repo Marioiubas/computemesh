@@ -165,14 +165,8 @@ async fn probe_once(h: &HealthCheck, task: &TaskSpec, port: Option<u16>) -> Resu
             apply_task_env(&mut cmd, task);
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            #[cfg(unix)]
-            cmd.process_group(0);
-            let status = cmd
-                .status()
-                .await
-                .map_err(|e| format!("cannot run check: {e}"))?;
+                .stderr(Stdio::null());
+            let status = run_check(cmd).await?;
             if status.success() {
                 Ok(())
             } else {
@@ -180,6 +174,145 @@ async fn probe_once(h: &HealthCheck, task: &TaskSpec, port: Option<u16>) -> Resu
             }
         }
     }
+}
+
+/// Runs an exec health check and ends its whole process tree, not just its
+/// shell: when the check exits (a check is a probe, so nothing it starts may
+/// outlive it), and when this future is dropped (check timeout, service
+/// stop, replica exit, worker shutdown or lost connection all drop it).
+///
+/// This is ordinary process-tree cleanup, not isolation. A process that
+/// leaves the check's process group on purpose (`setsid`, a daemonizing
+/// double fork into a new session) is not tracked; containing that is the
+/// broker's job. If the worker process itself is killed with SIGKILL on
+/// Unix, nothing runs and the check's tree is left; on Windows the kernel
+/// closes the Job Object and ends it.
+#[cfg(unix)]
+async fn run_check(mut cmd: tokio::process::Command) -> Result<std::process::ExitStatus, String> {
+    // Its own process group, so the group id names exactly this check's tree.
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run check: {e}"))?;
+    let pid = child.id().ok_or("check exited before it started")? as libc::pid_t;
+    let group = std::sync::Arc::new(std::sync::Mutex::new(CheckGroup {
+        pgid: pid,
+        reaped: false,
+    }));
+    // Kills the group if this future is dropped before the check is reaped.
+    let _guard = GroupGuard(group.clone());
+    let (tx, rx) = oneshot::channel();
+    // Detached, so the group is still ended and the leader reaped when this
+    // future is dropped: the guard's SIGKILL makes the wait below return.
+    tokio::spawn(async move {
+        let exited = tokio::task::spawn_blocking(move || wait_exited_unreaped(pid)).await;
+        let status = {
+            let mut g = group.lock().unwrap_or_else(|e| e.into_inner());
+            let status = match exited {
+                Ok(Ok(())) => {
+                    // The leader is a zombie, so the group id cannot have
+                    // been reused: end everything left in the group, then
+                    // reap the leader.
+                    // SAFETY: killpg only sends a signal.
+                    unsafe {
+                        libc::killpg(g.pgid, libc::SIGKILL);
+                    }
+                    child.try_wait()
+                }
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(std::io::Error::other(e)),
+            };
+            g.reaped = true;
+            status
+        };
+        let _ = tx.send(status);
+    });
+    match rx.await {
+        Ok(Ok(Some(status))) => Ok(status),
+        Ok(Ok(None)) => Err("check exit status unavailable".into()),
+        Ok(Err(e)) => Err(format!("waiting for check: {e}")),
+        Err(_) => Err("check abandoned".into()),
+    }
+}
+
+#[cfg(unix)]
+struct CheckGroup {
+    pgid: libc::pid_t,
+    /// Set once the leader is reaped; from then on the group id may be
+    /// reused by an unrelated process and must not be signalled.
+    reaped: bool,
+}
+
+#[cfg(unix)]
+struct GroupGuard(std::sync::Arc<std::sync::Mutex<CheckGroup>>);
+
+#[cfg(unix)]
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.reaped {
+            // SAFETY: killpg only sends a signal; the leader is not yet
+            // reaped, so the group id still names this check's group.
+            unsafe {
+                libc::killpg(g.pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Blocks until `pid` has exited, leaving it unreaped (`WNOWAIT`) so its
+/// process group id stays reserved until the group has been killed.
+#[cfg(unix)]
+fn wait_exited_unreaped(pid: libc::pid_t) -> std::io::Result<()> {
+    loop {
+        // SAFETY: waitid writes only into `info`, which outlives the call.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Windows: the check runs in its own Job Object, which is always closed
+/// when the check ends or this future is dropped, ending the whole tree.
+#[cfg(windows)]
+async fn run_check(mut cmd: tokio::process::Command) -> Result<std::process::ExitStatus, String> {
+    let job = crate::winjob::Job::new().map_err(|e| format!("cannot create job object: {e}"))?;
+    // Start suspended so nothing runs before it is in the job.
+    cmd.creation_flags(crate::winjob::CREATE_SUSPENDED)
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run check: {e}"))?;
+    let _tree = match crate::worker::TreeGuard::confine(&child, job) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = child.kill().await;
+            return Err(format!("cannot confine check to a job object: {e}"));
+        }
+    };
+    // `_tree` is never disarmed: dropping it closes the job and kills
+    // whatever the check left running.
+    child
+        .wait()
+        .await
+        .map_err(|e| format!("waiting for check: {e}"))
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn run_check(mut cmd: tokio::process::Command) -> Result<std::process::ExitStatus, String> {
+    cmd.kill_on_drop(true);
+    cmd.status()
+        .await
+        .map_err(|e| format!("cannot run check: {e}"))
 }
 
 /// `GET path` on 127.0.0.1:port answers 2xx or 3xx. A minimal HTTP/1.1
