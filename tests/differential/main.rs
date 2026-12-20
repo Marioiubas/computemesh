@@ -711,18 +711,70 @@ fn alive(pid: i32) -> bool {
             .rsplit_once(')')
             .map(|(_, rest)| !rest.trim_start().starts_with('Z'))
             .unwrap_or(false),
-        Err(_) => {
-            // No procfs (macOS): ask the kernel.
-            // SAFETY: signal 0 only checks that the process exists.
-            unsafe { libc::kill(pid, 0) == 0 }
-        }
+        Err(_) if procfs() => false,
+        // No procfs (macOS): the process table from `ps`, where a zombie has exited too.
+        Err(_) => ps_table()
+            .get(&pid)
+            .map(|(state, _)| !state.starts_with('Z'))
+            .unwrap_or(false),
     }
 }
 
+/// A process's command line, its arguments joined by single spaces: from `/proc`, or from `ps` without one.
+fn command_line(pid: i32) -> Option<String> {
+    if procfs() {
+        return fs::read(format!("/proc/{pid}/cmdline")).ok().map(|c| {
+            String::from_utf8_lossy(&c)
+                .trim_end_matches('\0')
+                .replace('\0', " ")
+        });
+    }
+    ps_table().get(&pid).map(|(_, command)| command.clone())
+}
+
+fn procfs() -> bool {
+    Path::new("/proc/self/stat").exists()
+}
+
+/// Every process's state and command line from one `ps -A` call, kept for at most [`PS_FRESH`] so that the
+/// monitor's many `alive` calls per sample cost one `ps` (macOS has no procfs).
+fn ps_table() -> PsTable {
+    static TABLE: Mutex<Option<(Instant, PsTable)>> = Mutex::new(None);
+    let mut cached = TABLE.lock().unwrap();
+    if let Some((at, table)) = cached.as_ref() {
+        if at.elapsed() < PS_FRESH {
+            return table.clone();
+        }
+    }
+    let mut table = BTreeMap::new();
+    if let Ok(out) = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,stat=,command="])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            if let (Some(pid), Some(state)) = (fields.next(), fields.next()) {
+                if let Ok(pid) = pid.parse::<i32>() {
+                    let command = fields.collect::<Vec<_>>().join(" ");
+                    table.insert(pid, (state.to_string(), command));
+                }
+            }
+        }
+    }
+    *cached = Some((Instant::now(), table.clone()));
+    table
+}
+
+/// Each process's `ps` state and command line, by pid.
+type PsTable = BTreeMap<i32, (String, String)>;
+
+/// How long one `ps` table answers `alive` and `command_line` without procfs.
+const PS_FRESH: Duration = Duration::from_millis(20);
+
 /// Our task processes only: their command line names the marker directory.
 fn ours(pid: i32, markers: &Path) -> bool {
-    fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|c| String::from_utf8_lossy(&c).contains(&*markers.to_string_lossy()))
+    command_line(pid)
+        .map(|c| c.contains(&*markers.to_string_lossy()))
         .unwrap_or(false)
 }
 
@@ -1688,9 +1740,7 @@ fn meets(windows: &[(Instant, Instant)], from: Instant, to: Instant) -> bool {
 fn kill_check_children(children: &BTreeMap<i32, CheckChild>) -> usize {
     let mut killed = 0;
     for pid in children.keys() {
-        let ours = fs::read(format!("/proc/{pid}/cmdline"))
-            .map(|c| c == b"sleep\x00300\x00")
-            .unwrap_or(false);
+        let ours = command_line(*pid).as_deref() == Some("sleep 300");
         if alive(*pid) && ours {
             // SAFETY: the pid is a `sleep 300` our own health check started.
             unsafe {
