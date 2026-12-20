@@ -2080,10 +2080,13 @@ async fn service_whose_start_record_cannot_commit_is_retried_not_started() {
     let marker = tmp.path().join("starts");
     let (mut c, id, _w1) = pending_service(&m, &marker).await;
 
-    // Longer than the coordinator's 5 s busy timeout: the commit fails.
+    // The commit fails only after two 5 s busy timeouts: the group commit,
+    // then the persister's retry of each batch on its own. Hold the lock
+    // past both (about 10 s), so the failure and the 1 s retry happen; the
+    // retried dispatch then waits for the lock and starts after it.
     let lock = hold_write_lock(&m.dir);
     let _w2 = spawn_worker(&m, node("big", 2, &[]));
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    tokio::time::sleep(Duration::from_secs(13)).await;
     assert_eq!(starts(&marker), 0, "started without a committed record");
     drop(lock);
     wait_starts(&marker, 1, Duration::from_secs(15)).await;
