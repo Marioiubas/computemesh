@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       runs:
-        description: "Runs per scenario (CHRONOS_RUNS)"
+        description: "Runs per scenario (CHRONOS_RUNS, 1 to 20)"
         required: false
         default: "1"
       milestone:
@@ -30,10 +30,30 @@ env:
 
 jobs:
   differential:
+    name: differential (${{ matrix.test }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Ten runs of the longest scenario (worker_loss_bound, about four minutes each) take about forty minutes.
+    timeout-minutes: 120
+    strategy:
+      # Every scenario runs and keeps its bundle, whichever fails.
+      fail-fast: false
+      matrix:
+        test:
+          - cancel_running
+          - worker_kill
+          - stale_partition
+          - worker_stop
+          - publish_restart
+          - cancel_then_worker_kill
+          - worker_loss_bound
+          - replica_crash
+          - replica_crash_loop
+          - replica_unhealthy
+          - replica_worker_kill
+          - replica_coordinator_restart
+          - replica_stale_report
+          - service_stop
     env:
-      CHRONOS_RUNS: ${{ github.event.inputs.runs || '1' }}
       CHRONOS_KEEP_LOGS: "1"
     steps:
       # The pull request's own head, not the merge commit, so the recorded harness revision is a real commit; full
@@ -42,32 +62,63 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      # Runs per scenario and retention: the manual inputs, or, on a pull request, the head commit's trailers
+      # `Differential-Runs: N` (1 to 20) and `Differential-Milestone: true`. A workflow that is not on the default
+      # branch cannot be started by hand, so a campaign commit carries them.
+      - name: Campaign settings
+        id: settings
+        shell: bash
+        run: |
+          runs="${{ github.event.inputs.runs }}"
+          milestone="${{ github.event.inputs.milestone }}"
+          if [ -z "$runs" ]; then
+            runs=$(git log -1 --format='%(trailers:key=Differential-Runs,valueonly)' | head -1 | tr -d ' ')
+          fi
+          if [ -z "$milestone" ]; then
+            milestone=$(git log -1 --format='%(trailers:key=Differential-Milestone,valueonly)' | head -1 | tr -d ' ')
+          fi
+          case "$runs" in ''|*[!0-9]*) runs=1 ;; esac
+          if [ "$runs" -lt 1 ] || [ "$runs" -gt 20 ]; then
+            echo "::error::Differential-Runs must be 1 to 20, got $runs"
+            exit 1
+          fi
+          [ "$milestone" = true ] || milestone=false
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+          echo "milestone=$milestone" >> "$GITHUB_OUTPUT"
+          echo "runs=$runs milestone=$milestone"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --all-targets
       - name: Run the differential harness
         id: harness
+        env:
+          CHRONOS_RUNS: ${{ steps.settings.outputs.runs }}
         run: |
           bundle="$RUNNER_TEMP/differential"
           mkdir -p "$bundle/observations"
           echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
           set +e
           CHRONOS_OBSERVATION_DIR="$bundle/observations" \
-            cargo test --release --test differential -- --ignored --test-threads 1 2>&1 | tee "$bundle/test-output.txt"
+            cargo test --release --test differential -- --ignored --test-threads 1 --exact "${{ matrix.test }}" \
+            2>&1 | tee "$bundle/test-output.txt"
           status=${PIPESTATUS[0]}
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
         shell: bash
       - name: Complete the artifact bundle
         if: always() && steps.harness.outputs.bundle != ''
+        env:
+          CHRONOS_RUNS: ${{ steps.settings.outputs.runs }}
+          DIFFERENTIAL_TEST: ${{ matrix.test }}
+          DIFFERENTIAL_RETENTION_DAYS: ${{ steps.settings.outputs.milestone == 'true' && 90 || 30 }}
         run: sh tests/differential/ci-bundle.sh "${{ steps.harness.outputs.bundle }}" "${{ steps.harness.outputs.status || 1 }}"
       - name: Upload the artifact bundle
         if: always() && steps.harness.outputs.bundle != ''
         uses: actions/upload-artifact@v4
         with:
-          name: differential-${{ github.run_id }}-${{ github.run_attempt }}
+          name: differential-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.test }}
           path: ${{ steps.harness.outputs.bundle }}
-          # 30 days by default; 90 for a milestone or release run (a manual run with `milestone` set), subject to the
-          # repository's own limit. Significant counterexamples are archived separately, in Chronos.
-          retention-days: ${{ github.event.inputs.milestone == 'true' && 90 || 30 }}
+          # 30 days by default; 90 for a milestone or release run, subject to the repository's own limit.
+          # Significant counterexamples are archived separately, in Chronos.
+          retention-days: ${{ steps.settings.outputs.milestone == 'true' && 90 || 30 }}
           if-no-files-found: error

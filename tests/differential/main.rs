@@ -1,5 +1,5 @@
-//! Differential harness for Chronos, ported to ComputeMesh 1.3.0-rc.3 (ADR-0053 of the Chronos project, milestone
-//! E2; first written for 1.2.1 under ADR-0052, milestone D2).
+//! Differential harness for Chronos, ported to ComputeMesh 1.3.0-rc.3 (ADR-0053 of the Chronos project, milestones
+//! E2, services in E5; first written for 1.2.1 under ADR-0052, milestone D2).
 //!
 //! Each test runs one Chronos scenario against **real, separate `cmesh` processes** on this host: a coordinator
 //! process, worker processes, real TLS over loopback TCP, and real task processes. Faults are real too: `SIGKILL` of a
@@ -9,7 +9,7 @@
 //! The harness observes from the outside only, through documented outputs: `cmesh ... --json` documents (schema
 //! `computemesh.cli/v1`, docs/json-output.md; any other schema is refused), their exit codes, the files `cmesh fetch`
 //! downloads, the files each task writes about itself (`pid-*`), and the process table. The coordinator's log is read
-//! only for the credentials and the epoch it prints at start. Nothing in `src/` is changed or instrumented. Each run is written as a `chronos-observation/1` file that Chronos's `compare` command checks against
+//! only for the credentials and the epoch it prints at start. Nothing in `src/` is changed or instrumented. Each run is written as a `chronos-observation/2` file that Chronos's `compare` command checks against
 //! its model's prediction. That file is an implementation test on one host, not a production observation, and its
 //! counts are not performance figures.
 //!
@@ -74,6 +74,31 @@ enum Fault {
     StopWorker(&'static str),
     /// `SIGCONT` of a stopped worker process.
     ContinueWorker(&'static str),
+    /// `SIGKILL` of the running process of a service's replica (by slot).
+    KillReplica(usize),
+    /// From now on the replica's exec health check fails: the harness creates the file the check tests.
+    HealthFail(usize),
+    /// From now on the replica's exec health check passes: the harness removes that file.
+    HealthPass(usize),
+}
+
+/// A service's health check, in seconds and checks, as `cmesh service run` takes it.
+#[derive(Clone, Copy)]
+struct Health {
+    interval: u64,
+    threshold: u32,
+    start_period: u64,
+}
+
+/// A service scenario: `cmesh service run` instead of `submit` (ADR-0053 §4.4, milestone E5).
+#[derive(Clone, Copy)]
+struct Svc {
+    replicas: u32,
+    /// `--max-backoff`, in seconds: the model's default is 60, `cmesh`'s 300, so the harness always passes it.
+    max_backoff: u64,
+    health: Option<Health>,
+    /// A replica that exits with code 1 after this many milliseconds; `None`, one that runs until it is stopped.
+    exit_after_ms: Option<u64>,
 }
 
 struct Scenario {
@@ -90,6 +115,8 @@ struct Scenario {
     faults: &'static [(u64, Fault)],
     durable_fsync: bool,
     horizon: u64,
+    /// A service scenario; `tasks` is then its number of replicas and `task_ticks` is unused.
+    service: Option<Svc>,
 }
 
 const CANCEL_RUNNING: Scenario = Scenario {
@@ -104,6 +131,7 @@ const CANCEL_RUNNING: Scenario = Scenario {
     faults: &[(60, Fault::Cancel)],
     durable_fsync: false,
     horizon: 600,
+    service: None,
 };
 
 const WORKER_KILL: Scenario = Scenario {
@@ -121,6 +149,7 @@ const WORKER_KILL: Scenario = Scenario {
     ],
     durable_fsync: false,
     horizon: 1200,
+    service: None,
 };
 
 const STALE_PARTITION: Scenario = Scenario {
@@ -135,6 +164,7 @@ const STALE_PARTITION: Scenario = Scenario {
     faults: &[(20, Fault::Partition), (200, Fault::Heal)],
     durable_fsync: false,
     horizon: 1200,
+    service: None,
 };
 
 const PUBLISH_RESTART: Scenario = Scenario {
@@ -152,6 +182,7 @@ const PUBLISH_RESTART: Scenario = Scenario {
     ],
     durable_fsync: true,
     horizon: 1200,
+    service: None,
 };
 
 /// The model has no pause, so `worker-stop.json` models the freeze as its nearest fault, a partition of the worker;
@@ -171,6 +202,7 @@ const WORKER_STOP: Scenario = Scenario {
     ],
     durable_fsync: false,
     horizon: 1200,
+    service: None,
 };
 
 /// New for 1.3 (ADR-0053 §4.1): cancel while four run, then one tick later SIGKILL of a worker, and a restart.
@@ -190,6 +222,7 @@ const CANCEL_THEN_WORKER_KILL: Scenario = Scenario {
     ],
     durable_fsync: false,
     horizon: 600,
+    service: None,
 };
 
 /// New for 1.3 (ADR-0053 §4.2): the only worker is killed five times while it runs the one task.
@@ -216,7 +249,195 @@ const WORKER_LOSS_BOUND: Scenario = Scenario {
     ],
     durable_fsync: false,
     horizon: 900,
+    service: None,
 };
+
+// Services (ADR-0053 §4.4, milestone E5): the files E4 added to `rust/differential/1.3.0-rc.3/`. Two workers of two
+// slots, a service submitted at tick 5. A service never finishes, so each run lasts until its horizon.
+
+const SERVICE_HEALTH: Health = Health {
+    interval: 1,
+    threshold: 3,
+    start_period: 2,
+};
+
+const fn svc(replicas: u32, health: Option<Health>) -> Option<Svc> {
+    Some(Svc {
+        replicas,
+        max_backoff: 60,
+        health,
+        exit_after_ms: None,
+    })
+}
+
+const REPLICA_CRASH: Scenario = Scenario {
+    file: "replica-crash.json",
+    sha256: "fb6391ddede172613b52c2049dae3cd81fe6a51486bf4a3abd40f08776a10b70",
+    workers: &["n2", "n3"],
+    relayed: &[],
+    slots: 2,
+    task_ticks: (0, 0),
+    tasks: 2,
+    submit_at: 5,
+    faults: &[(100, Fault::KillReplica(0))],
+    durable_fsync: false,
+    horizon: 600,
+    service: svc(2, None),
+};
+
+/// The model's `run_ticks: 2`: the replica exits with code 1 half a second after it starts.
+const REPLICA_CRASH_LOOP: Scenario = Scenario {
+    file: "replica-crash-loop.json",
+    sha256: "f078a2030be2b06fb1662c8d62789ca42d31b1030a3e249948fcf29b0e2a4e98",
+    workers: &["n2", "n3"],
+    relayed: &[],
+    slots: 2,
+    task_ticks: (0, 0),
+    tasks: 1,
+    submit_at: 5,
+    faults: &[],
+    durable_fsync: false,
+    horizon: 600,
+    service: Some(Svc {
+        replicas: 1,
+        max_backoff: 30,
+        health: None,
+        exit_after_ms: Some(500),
+    }),
+};
+
+/// The model's scheduled probe outcomes are a file the exec check tests: present, the check fails.
+const REPLICA_UNHEALTHY: Scenario = Scenario {
+    file: "replica-unhealthy.json",
+    sha256: "5f1a4f0e5291dc8bf3182209b0f789c2c381bd40e96ef9c81247d6715fced01c",
+    workers: &["n2", "n3"],
+    relayed: &[],
+    slots: 2,
+    task_ticks: (0, 0),
+    tasks: 1,
+    submit_at: 5,
+    faults: &[(100, Fault::HealthFail(0)), (200, Fault::HealthPass(0))],
+    durable_fsync: false,
+    horizon: 400,
+    service: svc(1, Some(SERVICE_HEALTH)),
+};
+
+const REPLICA_WORKER_KILL: Scenario = Scenario {
+    file: "replica-worker-kill.json",
+    sha256: "6bd043ad7ca502b69864368025a1bf25ea4732a12c7f94c6c659344ace440027",
+    workers: &["n2", "n3"],
+    relayed: &[],
+    slots: 2,
+    task_ticks: (0, 0),
+    tasks: 2,
+    submit_at: 5,
+    faults: &[
+        (100, Fault::KillWorker("n2")),
+        (200, Fault::RestartWorker("n2")),
+    ],
+    durable_fsync: false,
+    horizon: 600,
+    service: svc(2, None),
+};
+
+const REPLICA_COORDINATOR_RESTART: Scenario = Scenario {
+    file: "replica-coordinator-restart.json",
+    sha256: "74f2206b7d6ca1d4278e9a68170ef131d7d45053491b6181fa14a7dd8051f6c4",
+    workers: &["n2", "n3"],
+    relayed: &[],
+    slots: 2,
+    task_ticks: (0, 0),
+    tasks: 2,
+    submit_at: 5,
+    faults: &[
+        (100, Fault::KillCoordinator),
+        (140, Fault::RestartCoordinator),
+    ],
+    durable_fsync: false,
+    horizon: 600,
+    service: svc(2, None),
+};
+
+/// Worker `n2` behind the relay, cut off past the 15 s eviction while the checks fail.
+const REPLICA_STALE_REPORT: Scenario = Scenario {
+    file: "replica-stale-report.json",
+    sha256: "0bc62072a754c26478b64016a6d63c7e497a1567ee1b1477983f7898afc1ecf8",
+    workers: &["n2", "n3"],
+    relayed: &["n2"],
+    slots: 2,
+    task_ticks: (0, 0),
+    tasks: 2,
+    submit_at: 5,
+    faults: &[
+        (100, Fault::Partition),
+        (130, Fault::HealthFail(0)),
+        (135, Fault::HealthFail(1)),
+        (170, Fault::Heal),
+        (300, Fault::HealthPass(0)),
+        (300, Fault::HealthPass(1)),
+    ],
+    durable_fsync: false,
+    horizon: 700,
+    service: svc(2, Some(SERVICE_HEALTH)),
+};
+
+/// `cmesh service stop ID --json` at tick 100, then `cmesh wait ID --json`.
+const SERVICE_STOP: Scenario = Scenario {
+    file: "service-stop.json",
+    sha256: "9a910dec9747ac5b55d5c823e57d629c59ed08bb52102e07fe69925c6f9fda2e",
+    workers: &["n2", "n3"],
+    relayed: &[],
+    slots: 2,
+    task_ticks: (0, 0),
+    tasks: 2,
+    submit_at: 5,
+    faults: &[(100, Fault::Cancel)],
+    durable_fsync: false,
+    horizon: 400,
+    service: svc(2, Some(SERVICE_HEALTH)),
+};
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about two and a half minutes; run with --ignored"]
+async fn replica_crash() {
+    observe(&REPLICA_CRASH).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about two and a half minutes; run with --ignored"]
+async fn replica_crash_loop() {
+    observe(&REPLICA_CRASH_LOOP).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about two minutes; run with --ignored"]
+async fn replica_unhealthy() {
+    observe(&REPLICA_UNHEALTHY).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about two and a half minutes; run with --ignored"]
+async fn replica_worker_kill() {
+    observe(&REPLICA_WORKER_KILL).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about two and a half minutes; run with --ignored"]
+async fn replica_coordinator_restart() {
+    observe(&REPLICA_COORDINATOR_RESTART).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about three minutes; run with --ignored"]
+async fn replica_stale_report() {
+    observe(&REPLICA_STALE_REPORT).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about two minutes; run with --ignored"]
+async fn service_stop() {
+    observe(&SERVICE_STOP).await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts cmesh processes for about a minute; run with --ignored (see the module documentation)"]
@@ -540,9 +761,30 @@ fn read_runs(markers: &Path, runs: &mut BTreeMap<String, Run>) {
     }
 }
 
-/// Samples the task processes every [`SAMPLE`] until stopped.
+/// A process a service's exec health check started in the background. The harness's check writes that process's pid
+/// to `check-pids`, tests its file and exits; CM13-01 (CHANGELOG, 1.3.0) says nothing it started may outlive it.
+#[derive(Clone, Copy, Debug)]
+struct CheckChild {
+    first_seen: Instant,
+    last_alive: Option<Instant>,
+}
+
+fn read_check_pids(markers: &Path, checks: &mut BTreeMap<i32, CheckChild>, now: Instant) {
+    let Ok(text) = fs::read_to_string(markers.join("check-pids")) else {
+        return;
+    };
+    for pid in text.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+        checks.entry(pid).or_insert(CheckChild {
+            first_seen: now,
+            last_alive: None,
+        });
+    }
+}
+
+/// Samples the task processes, and the health-check children, every [`SAMPLE`] until stopped.
 struct Monitor {
     runs: Arc<Mutex<BTreeMap<String, Run>>>,
+    checks: Arc<Mutex<BTreeMap<i32, CheckChild>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -550,8 +792,9 @@ struct Monitor {
 impl Monitor {
     fn start(markers: PathBuf) -> Monitor {
         let runs = Arc::new(Mutex::new(BTreeMap::new()));
+        let checks = Arc::new(Mutex::new(BTreeMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (r, s) = (runs.clone(), stop.clone());
+        let (r, c, s) = (runs.clone(), checks.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             while !s.load(Ordering::Relaxed) {
                 {
@@ -565,11 +808,22 @@ impl Monitor {
                         }
                     }
                 }
+                {
+                    let mut checks = c.lock().unwrap();
+                    let now = Instant::now();
+                    read_check_pids(&markers, &mut checks, now);
+                    for (pid, child) in checks.iter_mut() {
+                        if alive(*pid) {
+                            child.last_alive = Some(now);
+                        }
+                    }
+                }
                 std::thread::sleep(SAMPLE);
             }
         });
         Monitor {
             runs,
+            checks,
             stop,
             thread: Some(thread),
         }
@@ -585,6 +839,10 @@ impl Monitor {
             let _ = t.join();
         }
         self.snapshot()
+    }
+
+    fn check_children(&self) -> BTreeMap<i32, CheckChild> {
+        self.checks.lock().unwrap().clone()
     }
 }
 
@@ -648,11 +906,13 @@ struct Reply {
 
 impl Cli {
     async fn call(&self, args: &[String]) -> anyhow::Result<Reply> {
+        // `--json` goes right after the subcommand (`service run`, `service list` and `service stop` are two words):
+        // after `--` it would be part of the task's command.
+        let words = if args[0] == "service" { 2 } else { 1 };
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_cmesh"))
-            // `--json` goes right after the subcommand: after `--` it would be part of the task's command.
-            .arg(&args[0])
+            .args(&args[..words])
             .arg("--json")
-            .args(&args[1..])
+            .args(&args[words..])
             .env("CMESH_COORDINATOR", &self.addr)
             .env("CMESH_FINGERPRINT", &self.fingerprint)
             .env("CMESH_ADMIN_TOKEN", &self.admin_token)
@@ -748,6 +1008,96 @@ impl Cli {
             r.code,
             r.doc["job"]["state"].as_str().unwrap_or("").to_string(),
         ))
+    }
+
+    /// `cmesh service run --json …`: the service's job id.
+    async fn service_run(&self, s: &Scenario, v: &Svc, markers: &Path) -> anyhow::Result<u64> {
+        let mut args: Vec<String> = vec![
+            "service".into(),
+            "run".into(),
+            "--name".into(),
+            s.file.trim_end_matches(".json").into(),
+            "--replicas".into(),
+            v.replicas.to_string(),
+            "--port".into(),
+            "--max-backoff".into(),
+            v.max_backoff.to_string(),
+        ];
+        if let Some(h) = v.health {
+            args.extend([
+                "--health".into(),
+                health_check(markers),
+                "--health-interval".into(),
+                h.interval.to_string(),
+                "--health-threshold".into(),
+                h.threshold.to_string(),
+                "--start-period".into(),
+                h.start_period.to_string(),
+            ]);
+        }
+        args.push("--".into());
+        args.push(replica_command(markers, v.exit_after_ms));
+        let r = self.call(&args).await?;
+        assert_eq!(r.doc["kind"], "submitted", "{}", r.doc);
+        assert_eq!(
+            r.doc["tasks"].as_u64(),
+            Some(v.replicas as u64),
+            "{}",
+            r.doc
+        );
+        Ok(r.doc["job_id"].as_u64().expect("job_id"))
+    }
+
+    /// `cmesh service stop ID --json`.
+    async fn service_stop(&self, id: u64) -> anyhow::Result<Reply> {
+        let r = self
+            .call(&["service".into(), "stop".into(), id.to_string()])
+            .await?;
+        assert_eq!(r.doc["kind"], "cancelled", "{}", r.doc);
+        Ok(r)
+    }
+
+    /// `cmesh service list --json`: each running service's `ready` count and endpoints.
+    async fn services(&self) -> anyhow::Result<Vec<(u64, u64, BTreeSet<String>)>> {
+        let r = self.call(&["service".into(), "list".into()]).await?;
+        assert_eq!(r.doc["kind"], "services", "{}", r.doc);
+        Ok(r.doc["services"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| {
+                (
+                    v["id"].as_u64().unwrap_or(0),
+                    v["ready"].as_u64().unwrap_or(0),
+                    strings(&v["endpoints"]),
+                )
+            })
+            .collect())
+    }
+
+    /// `cmesh job ID --json` of a service: the job's restarts and endpoints, and each replica's slot, index, status,
+    /// health state and endpoint.
+    async fn service_view(&self, id: u64) -> anyhow::Result<ServiceView> {
+        let r = self.call(&["job".into(), id.to_string()]).await?;
+        assert_eq!(r.doc["kind"], "job", "{}", r.doc);
+        assert_eq!(r.doc["job"]["service"], true, "{}", r.doc);
+        Ok(ServiceView {
+            finished: r.doc["job"]["finished"].as_bool().expect("job.finished"),
+            restarts: r.doc["job"]["restarts"].as_u64().expect("job.restarts"),
+            endpoints: strings(&r.doc["job"]["endpoints"]),
+            replicas: r.doc["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| ReplicaDoc {
+                    slot: t["slot"].as_u64().expect("task.slot") as usize,
+                    index: t["index"].as_i64().expect("task.index"),
+                    status: t["status"].as_str().unwrap_or("").to_string(),
+                    replica: t["replica"].as_str().map(str::to_string),
+                    endpoint: t["endpoint"].as_str().map(str::to_string),
+                })
+                .collect(),
+        })
     }
 
     /// `cmesh fetch ID --out DIR` (no `--json` in 1.3): the exit status and the files written.
@@ -878,6 +1228,10 @@ struct Facts {
     outcome: Option<String>,
     properties: BTreeMap<&'static str, &'static str>,
     measurements: BTreeMap<&'static str, u64>,
+    /// `chronos-observation/2`: each job's `cmesh wait --json` exit code, null when the job had not finished.
+    exit_codes: BTreeMap<u64, Option<i32>>,
+    /// `chronos-observation/2`: properties the model does not check, each with the documentation it is held to.
+    harness_only: BTreeMap<&'static str, (&'static str, &'static str)>,
     volatile: Value,
 }
 
@@ -1019,6 +1373,9 @@ async fn run_once(s: &Scenario, run: usize) -> Facts {
             }
             Fault::Partition => relay.set(false),
             Fault::Heal => relay.set(true),
+            Fault::KillReplica(_) | Fault::HealthFail(_) | Fault::HealthPass(_) => {
+                unreachable!("a service fault in a batch scenario")
+            }
         }
         injected_at.push(json!({
             "tick": tick, "fault": format!("{fault:?}"), "late_ms": late,
@@ -1242,10 +1599,896 @@ async fn run_once(s: &Scenario, run: usize) -> Facts {
         }
     }
 
+    let exit_code = waited.as_ref().ok().map(|(code, _)| *code);
     Facts {
         outcome: Some(outcome(id, &final_tasks)),
         properties,
         measurements,
+        exit_codes: BTreeMap::from([(id, exit_code)]),
+        harness_only: BTreeMap::new(),
+        volatile,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Services (ADR-0053 §4.4, milestone E5)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn strings(v: &Value) -> BTreeSet<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().map(str::to_string))
+        .collect()
+}
+
+/// One replica in `cmesh job ID --json`.
+struct ReplicaDoc {
+    slot: usize,
+    index: i64,
+    status: String,
+    replica: Option<String>,
+    endpoint: Option<String>,
+}
+
+/// A service's `cmesh job ID --json`.
+struct ServiceView {
+    finished: bool,
+    restarts: u64,
+    endpoints: BTreeSet<String>,
+    replicas: Vec<ReplicaDoc>,
+}
+
+/// The replica command. It records `pid-INDEX-ATTEMPT-PID` (each run of a replica has its own `CMESH_ATTEMPT`), then
+/// sleeps until it is stopped, or exits with code 1 after `exit_after_ms`. The shell stays the replica's process, so
+/// its command line names the marker directory and a leftover can be recognised.
+fn replica_command(markers: &Path, exit_after_ms: Option<u64>) -> String {
+    let m = markers.display();
+    let record = format!("echo $$ $PPID > {m}/pid-$CMESH_TASK_INDEX-$CMESH_ATTEMPT-$$");
+    match exit_after_ms {
+        None => format!("{record}; sleep 100000; :"),
+        Some(ms) => format!("{record}; sleep {}.{:03}; exit 1", ms / 1000, ms % 1000),
+    }
+}
+
+/// The exec health check. It starts a background child that records its pid and sleeps (the probe of CM13-01, s7), and
+/// it passes unless the file `fail-INDEX` exists (the model's scheduled probe outcomes). It waits (up to 2 s) until the
+/// child has recorded its pid, so that the child exists when the check exits.
+fn health_check(markers: &Path) -> String {
+    let m = markers.display();
+    format!(
+        "exec:sh -c 'echo $$ >> {m}/check-pids; exec sleep 300' & \
+         n=0; while [ $n -lt 40 ] && ! grep -qx $! {m}/check-pids 2>/dev/null; do sleep 0.05; n=$((n+1)); done; \
+         test ! -e {m}/fail-$CMESH_TASK_INDEX"
+    )
+}
+
+/// `scheduler::restart_backoff` as `docs/services.md` describes it: 1 s after a stable run or a first quick exit, then
+/// doubling, up to `--max-backoff`.
+fn backoff(streak: u32, max_secs: u64) -> Duration {
+    let secs = 1u64 << streak.min(20);
+    Duration::from_secs(secs.min(max_secs.max(1)))
+}
+
+/// `scheduler::STABLE_RUN`: a run this long resets the streak.
+const STABLE_RUN: Duration = Duration::from_secs(60);
+/// The coordinator applies restart waits about every quarter of its 15 s heartbeat timeout (docs/services.md).
+const RESTART_SWEEP: Duration = Duration::from_millis(3750);
+
+/// Is `t` inside any of these windows?
+fn within(windows: &[(Instant, Instant)], t: Instant) -> bool {
+    windows.iter().any(|(a, b)| *a <= t && t <= *b)
+}
+
+/// Does `[from, to]` meet any of these windows?
+fn meets(windows: &[(Instant, Instant)], from: Instant, to: Instant) -> bool {
+    windows.iter().any(|(a, b)| *a <= to && from <= *b)
+}
+
+fn kill_check_children(children: &BTreeMap<i32, CheckChild>) -> usize {
+    let mut killed = 0;
+    for pid in children.keys() {
+        let ours = fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|c| c == b"sleep\x00300\x00")
+            .unwrap_or(false);
+        if alive(*pid) && ours {
+            // SAFETY: the pid is a `sleep 300` our own health check started.
+            unsafe {
+                libc::kill(*pid, libc::SIGKILL);
+            }
+            killed += 1;
+        }
+    }
+    killed
+}
+
+async fn run_service_once(s: &Scenario, run: usize) -> Facts {
+    let v = s.service.expect("a service scenario");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let markers = dir.join("markers");
+    fs::create_dir_all(&markers).unwrap();
+    let port = free_port();
+    let coord_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let (first, creds) = start_coordinator(&dir, port, s.durable_fsync, 1);
+    let creds = creds.unwrap();
+    let mut epochs = vec![first.epoch];
+    let mut coordinator = Some(first);
+    let relay = Relay::start(coord_addr).await;
+    let worker_addr = |name: &str| {
+        if s.relayed.contains(&name) {
+            relay.addr.to_string()
+        } else {
+            coord_addr.to_string()
+        }
+    };
+    let client = Cli {
+        addr: coord_addr.to_string(),
+        fingerprint: creds.fingerprint.clone(),
+        admin_token: creds.admin_token.clone(),
+    };
+    let mut workers: BTreeMap<&str, Proc> = BTreeMap::new();
+    for (joined, &w) in s.workers.iter().enumerate() {
+        workers.insert(w, start_worker(&dir, w, &worker_addr(w), &creds, s.slots));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while client.workers().await.map(|v| v.len()).unwrap_or(0) <= joined {
+            assert!(Instant::now() < deadline, "worker {w} never connected");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let mut joined: Vec<(u64, String)> = client.workers().await.unwrap();
+    joined.sort();
+    let join_order: Vec<String> = joined.into_iter().map(|(_, n)| n).collect();
+    assert_eq!(
+        join_order,
+        s.workers.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+        "workers joined out of order"
+    );
+
+    let t0 = Instant::now();
+    let mut monitor = Monitor::start(markers.clone());
+    let at = |tick: u64| t0 + TICK * tick as u32;
+    let horizon = at(s.horizon);
+    tokio::time::sleep_until(at(s.submit_at).into()).await;
+    let id = client.service_run(s, &v, &markers).await.unwrap();
+    let submitted = Instant::now();
+
+    // What the faults did.
+    let mut injected_at: Vec<Value> = Vec::new();
+    let mut stop_acked: Option<(Instant, SystemTime)> = None;
+    let mut stop_exit: Option<i32> = None;
+    let mut killed_worker_pids: BTreeSet<i32> = BTreeSet::new();
+    let mut orphans_seen: BTreeSet<i32> = BTreeSet::new();
+    let mut killed_replicas: Vec<(i32, Instant)> = Vec::new();
+    let mut fail_since: BTreeMap<usize, Instant> = BTreeMap::new();
+    let mut fail_windows: Vec<(usize, Instant, Instant)> = Vec::new();
+    // Times in which a replica can end, or be placed again, for a reason other than its own exit: a worker or the
+    // coordinator killed and restarted, a partition. A run that ends in one is a loss, not an exit.
+    let mut loss_windows: Vec<(Instant, Instant)> = Vec::new();
+    let mut loss_open: Option<Instant> = None;
+    let mut coordinator_restarts = 0u64;
+    let mut job_kept_after_restart = true;
+
+    // What the samples showed.
+    let mut samples = 0u64;
+    let mut poll_failures = 0u64;
+    let mut s1_bad: Vec<String> = Vec::new();
+    let mut s3_bad: Vec<String> = Vec::new();
+    let mut s6_bad: Vec<String> = Vec::new();
+    let mut pending_since: BTreeMap<usize, Instant> = BTreeMap::new();
+    let mut longest_pending = Duration::ZERO;
+    let mut unhealthy_seen: Vec<(usize, Instant)> = Vec::new();
+    let mut slot_index: BTreeMap<usize, i64> = BTreeMap::new();
+    let mut last_view: Option<ServiceView> = None;
+    let mut polls = 0u64;
+
+    let mut faults = s.faults.iter().peekable();
+    let mut next_poll = Instant::now();
+    loop {
+        if let Some(&&(tick, fault)) = faults.peek() {
+            if at(tick) <= next_poll {
+                tokio::time::sleep_until(at(tick).into()).await;
+                faults.next();
+                let late = ms(Instant::now() - at(tick));
+                let live_before = monitor.snapshot().iter().filter(|r| alive(r.pid)).count();
+                let now = Instant::now();
+                match fault {
+                    Fault::Cancel => {
+                        let reply = client.service_stop(id).await.unwrap();
+                        stop_acked = Some((Instant::now(), SystemTime::now()));
+                        stop_exit = Some(reply.code);
+                    }
+                    Fault::KillReplica(slot) => {
+                        let index = slot_index.get(&slot).copied().unwrap_or(slot as i64);
+                        let target = monitor
+                            .snapshot()
+                            .into_iter()
+                            .filter(|r| r.index == index && alive(r.pid))
+                            .max_by_key(|r| (r.created, r.attempt))
+                            .expect("the replica has a running process");
+                        // SAFETY: a negative pid names the process group our own replica process leads.
+                        unsafe {
+                            libc::kill(-target.pid, libc::SIGKILL);
+                        }
+                        killed_replicas.push((target.pid, now));
+                    }
+                    Fault::HealthFail(slot) => {
+                        let index = slot_index.get(&slot).copied().unwrap_or(slot as i64);
+                        fs::write(markers.join(format!("fail-{index}")), b"").unwrap();
+                        fail_since.insert(slot, now);
+                    }
+                    Fault::HealthPass(slot) => {
+                        let index = slot_index.get(&slot).copied().unwrap_or(slot as i64);
+                        let _ = fs::remove_file(markers.join(format!("fail-{index}")));
+                        if let Some(from) = fail_since.remove(&slot) {
+                            fail_windows.push((slot, from, now));
+                        }
+                    }
+                    Fault::KillWorker(name) => {
+                        let p = workers.remove(name).unwrap();
+                        killed_worker_pids.insert(p.pid() as i32);
+                        p.kill();
+                        loss_open.get_or_insert(now);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        for r in monitor.snapshot() {
+                            if killed_worker_pids.contains(&r.ppid) && alive(r.pid) {
+                                orphans_seen.insert(r.pid);
+                            }
+                        }
+                    }
+                    Fault::RestartWorker(name) => {
+                        workers.insert(
+                            name,
+                            start_worker(&dir, name, &worker_addr(name), &creds, s.slots),
+                        );
+                        // The lost replica was placed again long before; the window ends once the worker is back.
+                        if let Some(from) = loss_open.take() {
+                            loss_windows.push((from, now + Duration::from_secs(5)));
+                        }
+                    }
+                    Fault::KillCoordinator => {
+                        if let Some(c) = coordinator.take() {
+                            c.proc.kill();
+                        }
+                        loss_open.get_or_insert(now);
+                    }
+                    Fault::RestartCoordinator => {
+                        let (c, _) = start_coordinator(&dir, port, s.durable_fsync, 2);
+                        epochs.push(c.epoch);
+                        coordinator = Some(c);
+                        coordinator_restarts += 1;
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while client.workers().await.is_err() {
+                            assert!(
+                                Instant::now() < deadline,
+                                "the restarted coordinator never answered"
+                            );
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        job_kept_after_restart = matches!(
+                            client.service_view(id).await,
+                            Ok(view) if view.replicas.len() == v.replicas as usize
+                        );
+                        // Workers reconnect and the replicas are placed again within the next half minute.
+                        if let Some(from) = loss_open.take() {
+                            loss_windows.push((from, Instant::now() + Duration::from_secs(30)));
+                        }
+                    }
+                    Fault::Partition => {
+                        relay.set(false);
+                        loss_open.get_or_insert(now);
+                    }
+                    Fault::Heal => {
+                        relay.set(true);
+                        // The worker's session may only now find out it was evicted, and end its replicas.
+                        if let Some(from) = loss_open.take() {
+                            loss_windows.push((from, now + Duration::from_secs(20)));
+                        }
+                    }
+                    Fault::StopWorker(_) | Fault::ContinueWorker(_) => {
+                        unreachable!("no service scenario pauses a worker")
+                    }
+                }
+                injected_at.push(json!({
+                    "tick": tick, "fault": format!("{fault:?}"), "late_ms": late,
+                    "live_task_processes_before": live_before,
+                }));
+                continue;
+            }
+        }
+        if next_poll >= horizon {
+            break;
+        }
+        tokio::time::sleep_until(next_poll.into()).await;
+        next_poll = (next_poll + TICK).max(Instant::now());
+        polls += 1;
+        let now = Instant::now();
+        match client.service_view(id).await {
+            Ok(view) => {
+                samples += 1;
+                for r in &view.replicas {
+                    slot_index.insert(r.slot, r.index);
+                    match r.status.as_str() {
+                        "succeeded" | "failed" => s1_bad.push(format!(
+                            "{} ms: replica slot {} is {}",
+                            ms(now - t0),
+                            r.slot,
+                            r.status
+                        )),
+                        "cancelled" if stop_acked.is_none() => s1_bad.push(format!(
+                            "{} ms: replica slot {} is cancelled, but the service was not stopped",
+                            ms(now - t0),
+                            r.slot
+                        )),
+                        _ => {}
+                    }
+                    if r.status == "pending" && stop_acked.is_none() {
+                        let since = *pending_since.entry(r.slot).or_insert(now);
+                        longest_pending = longest_pending.max(now - since);
+                    } else {
+                        pending_since.remove(&r.slot);
+                    }
+                    if r.replica.as_deref() == Some("unhealthy") {
+                        unhealthy_seen.push((r.slot, now));
+                    }
+                }
+                let ready: BTreeSet<String> = view
+                    .replicas
+                    .iter()
+                    .filter(|r| r.status == "running" && r.replica.as_deref() == Some("ready"))
+                    .filter_map(|r| r.endpoint.clone())
+                    .collect();
+                if view.endpoints != ready {
+                    s3_bad.push(format!(
+                        "{} ms: endpoints {:?}, but the running ready replicas' endpoints are {:?}",
+                        ms(now - t0),
+                        view.endpoints,
+                        ready
+                    ));
+                }
+                if let Some((acked, _)) = stop_acked {
+                    if !view.endpoints.is_empty() {
+                        s6_bad.push(format!(
+                            "{} ms: endpoints {:?} after the stop was acknowledged at {} ms",
+                            ms(now - t0),
+                            view.endpoints,
+                            ms(acked - t0)
+                        ));
+                    }
+                }
+                last_view = Some(view);
+            }
+            Err(_) => {
+                // The coordinator is down: nothing is known about how long a replica waits.
+                poll_failures += 1;
+                pending_since.clear();
+            }
+        }
+        if polls.is_multiple_of(4) {
+            if let Ok(list) = client.services().await {
+                for (sid, ready, endpoints) in list.into_iter().filter(|e| e.0 == id) {
+                    if ready != endpoints.len() as u64 {
+                        s3_bad.push(format!(
+                            "{} ms: service list says {ready} ready with endpoints {endpoints:?}",
+                            ms(now - t0)
+                        ));
+                    }
+                    if let Some((acked, _)) = stop_acked {
+                        if now > acked + Duration::from_secs(5) {
+                            s6_bad.push(format!(
+                                "{} ms: service {sid} is still listed as running",
+                                ms(now - t0)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (slot, from) in std::mem::take(&mut fail_since) {
+        fail_windows.push((slot, from, horizon));
+    }
+    if let Some(from) = loss_open.take() {
+        loss_windows.push((from, horizon));
+    }
+    let ended = Instant::now();
+
+    // `cmesh wait ID --json` only for a stopped service; a running one never finishes.
+    let waited: Option<Result<(i32, String), String>> = if stop_acked.is_some() {
+        Some(
+            tokio::time::timeout(Duration::from_secs(60), client.wait(id))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .map_err(|e| format!("{e:#}")),
+        )
+    } else {
+        None
+    };
+    let final_view = client.service_view(id).await.ok().or(last_view);
+    let runs = monitor.finish();
+    let children = monitor.check_children();
+    let alive_at_end: BTreeSet<i32> = runs
+        .iter()
+        .filter(|r| alive(r.pid))
+        .map(|r| r.pid)
+        .collect();
+
+    let mut properties: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    let mut harness_only: BTreeMap<&'static str, (&'static str, &'static str)> = BTreeMap::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut measurements: BTreeMap<&'static str, u64> = BTreeMap::new();
+
+    // The runs of each replica, in start order. A run ended if its process is gone; it ended at its last sample.
+    let mut by_index: BTreeMap<i64, Vec<&Run>> = BTreeMap::new();
+    for r in &runs {
+        by_index.entry(r.index).or_default().push(r);
+    }
+    // In start order: the pid file's time, then the attempt. Attempt numbers start again at 1 after a coordinator
+    // restart, so they alone do not order the runs.
+    for list in by_index.values_mut() {
+        list.sort_by_key(|r| (r.created, r.attempt));
+    }
+    let created = |r: &Run| -> Instant {
+        // The pid file's modification time, on the monotonic clock.
+        let age = SystemTime::now()
+            .duration_since(r.created)
+            .unwrap_or_default();
+        Instant::now().checked_sub(age).unwrap_or(t0)
+    };
+    let end_of = |r: &Run| -> Option<Instant> {
+        if alive_at_end.contains(&r.pid) {
+            None
+        } else {
+            Some(r.last_seen.unwrap_or_else(|| created(r)) + SAMPLE / 2)
+        }
+    };
+    let stopped_at = stop_acked.map(|(i, _)| i);
+    let killed_by_harness = |r: &Run| killed_replicas.iter().any(|(pid, _)| *pid == r.pid);
+
+    // s1: no replica ever Succeeded or Failed, none Cancelled before the stop, and none waited `pending` longer than
+    // its longest backoff plus a restart sweep and a margin (while the coordinator answered).
+    let pending_bound = Duration::from_secs(v.max_backoff) + RESTART_SWEEP + Duration::from_secs(3);
+    if longest_pending > pending_bound {
+        s1_bad.push(format!(
+            "a replica waited pending for {} ms, longer than {} ms",
+            ms(longest_pending),
+            ms(pending_bound)
+        ));
+    }
+    properties.insert(
+        "s1-replicas-stay-up",
+        if samples == 0 {
+            "not_exercised"
+        } else {
+            verdict(s1_bad.is_empty())
+        },
+    );
+    notes.push(format!(
+        "s1 from {samples} samples of job --json every 250 ms: no replica succeeded or failed, none was cancelled \
+         before the stop, none waited pending longer than --max-backoff + 3.75 s + 3 s"
+    ));
+
+    // s2: each exit (not a loss) is followed by the next run no sooner than its backoff and no later than the backoff
+    // plus one restart sweep, with a margin for sampling. The streak follows scheduler.rs: a run of 60 s or more
+    // resets it, a shorter one adds one, a loss leaves it alone.
+    let mut s2_pairs: Vec<Value> = Vec::new();
+    let mut s2_ok = true;
+    for (index, list) in &by_index {
+        // `None` once a pair the harness cannot classify has passed: an exit inside a loss window still counts for the
+        // coordinator, so the streak is unknown until a stable run resets it.
+        let mut streak = Some(0u32);
+        for pair in list.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let Some(end) = end_of(a) else { continue };
+            let start_b = created(b);
+            if meets(&loss_windows, created(a), start_b) {
+                streak = None;
+                s2_pairs.push(
+                    json!({"index": index, "attempt": a.attempt, "judged": false, "why": "loss"}),
+                );
+                continue;
+            }
+            streak = if end.saturating_duration_since(created(a)) >= STABLE_RUN {
+                Some(1)
+            } else {
+                streak.map(|n| n + 1)
+            };
+            let Some(streak) = streak else {
+                s2_pairs.push(json!({
+                    "index": index, "attempt": a.attempt, "judged": false, "why": "streak unknown after a loss",
+                }));
+                continue;
+            };
+            let wait = backoff(streak - 1, v.max_backoff);
+            let gap = start_b.saturating_duration_since(end);
+            let ok = gap + Duration::from_millis(300) >= wait
+                && gap <= wait + RESTART_SWEEP + Duration::from_millis(1500);
+            s2_ok &= ok;
+            s2_pairs.push(json!({
+                "index": index, "attempt": a.attempt, "judged": true, "streak": streak,
+                "wait_ms": ms(wait), "gap_ms": ms(gap), "ok": ok,
+            }));
+        }
+    }
+    let judged = s2_pairs.iter().filter(|p| p["judged"] == true).count();
+    properties.insert(
+        "s2-restart-backoff",
+        if judged == 0 {
+            "not_exercised"
+        } else {
+            verdict(s2_ok)
+        },
+    );
+    notes.push(
+        "s2 judges each pair of runs of a replica whose first run ended by an exit, not a loss (worker or coordinator \
+         killed, partition): the next run's pid file is written no sooner than the backoff - 0.3 s after the first \
+         run's last sample, and no later than the backoff + 3.75 s + 1.5 s"
+            .into(),
+    );
+
+    // s3: in every sample, the job's endpoints are exactly the endpoints of its running replicas whose state is
+    // `ready`, and `service list` counts as many ready replicas as it lists endpoints.
+    properties.insert(
+        "s3-endpoints-ready",
+        if samples == 0 {
+            "not_exercised"
+        } else {
+            verdict(s3_bad.is_empty())
+        },
+    );
+    // s4: computemesh.cli/v1 does not expose leases, so which worker's report changed a state cannot be told.
+    notes.push("s4 is not observable: computemesh.cli/v1 does not expose leases".into());
+
+    // s5 and health_kills, only with a health check, and only for runs no loss touched.
+    let mut health_kills = 0u64;
+    let mut s5_notes: Vec<String> = Vec::new();
+    if let Some(h) = v.health {
+        let mut s5_ok = true;
+        let index_windows = |index: i64| -> Vec<(Instant, Instant)> {
+            fail_windows
+                .iter()
+                .filter(|(slot, _, _)| {
+                    slot_index.get(slot).copied().unwrap_or(*slot as i64) == index
+                })
+                .map(|(_, a, b)| (*a, *b))
+                .collect()
+        };
+        let interval = Duration::from_secs(h.interval);
+        let start_period = Duration::from_secs(h.start_period);
+        for (index, list) in &by_index {
+            let windows = index_windows(*index);
+            for r in list {
+                let begin = created(r);
+                let end = end_of(r);
+                if meets(&loss_windows, begin, end.unwrap_or(ended)) {
+                    continue;
+                }
+                if stopped_at.is_some_and(|stop| end.is_none_or(|e| e >= stop))
+                    || killed_by_harness(r)
+                {
+                    continue;
+                }
+                match end {
+                    Some(e) => {
+                        let window = windows
+                            .iter()
+                            .find(|(a, b)| *a <= e && e <= *b + Duration::from_millis(1500));
+                        match window {
+                            None => {
+                                s5_ok = false;
+                                s5_notes.push(format!(
+                                    "index {index} attempt {}: ended at {} ms while its check passed",
+                                    r.attempt,
+                                    ms(e - t0)
+                                ));
+                            }
+                            Some((a, _)) => {
+                                health_kills += 1;
+                                let counted_from = (*a).max(begin + start_period);
+                                let earliest = counted_from + interval * (h.threshold - 1);
+                                if e + Duration::from_millis(600) < earliest {
+                                    s5_ok = false;
+                                    s5_notes.push(format!(
+                                        "index {index} attempt {}: killed at {} ms, before {} failures could count",
+                                        r.attempt,
+                                        ms(e - t0),
+                                        h.threshold
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // Still running at the end: no failing window may have lasted long enough to kill it.
+                        for (a, b) in &windows {
+                            let due = (*a).max(begin + start_period)
+                                + interval * h.threshold
+                                + Duration::from_millis(2500);
+                            if due < *b {
+                                s5_ok = false;
+                                s5_notes.push(format!(
+                                    "index {index} attempt {}: survived failing checks from {} ms to {} ms",
+                                    r.attempt,
+                                    ms(*a - t0),
+                                    ms(*b - t0)
+                                ));
+                            }
+                        }
+                    }
+                }
+                // A run alive through a failing window long enough must have been killed in it.
+                if let Some(e) = end {
+                    for (a, b) in &windows {
+                        let due = (*a).max(begin + start_period)
+                            + interval * h.threshold
+                            + Duration::from_millis(2500);
+                        if *a >= begin && due < *b && e > due {
+                            s5_ok = false;
+                            s5_notes.push(format!(
+                                "index {index} attempt {}: still running {} ms after its checks began to fail",
+                                r.attempt,
+                                ms(e - *a)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // A replica is `unhealthy` only while (or just after) its check fails.
+        for (slot, when) in &unhealthy_seen {
+            let index = slot_index.get(slot).copied().unwrap_or(*slot as i64);
+            let ok = index_windows(index)
+                .iter()
+                .any(|(a, b)| *a <= *when && *when <= *b + Duration::from_secs(2))
+                || within(&loss_windows, *when);
+            if !ok {
+                s5_ok = false;
+                s5_notes.push(format!(
+                    "slot {slot}: unhealthy at {} ms while its check passed",
+                    ms(*when - t0)
+                ));
+            }
+        }
+        properties.insert("s5-health-kills", verdict(s5_ok));
+        notes.push(
+            "s5 judges runs no loss touched: a replica ends only while its check fails, no sooner than \
+             (threshold - 1) checks after the failures can count, and before threshold checks + 2.5 s; it is \
+             `unhealthy` only while its check fails or within 2 s after"
+                .into(),
+        );
+        if loss_windows.is_empty() {
+            measurements.insert("health_kills", health_kills);
+        } else {
+            notes.push(
+                "health_kills is not reported: a partition or a kill makes the end of some runs ambiguous".into(),
+            );
+        }
+        // s7 (harness-only): no process an exec check started outlives the check by more than 2 s.
+        let longest = children
+            .values()
+            .filter_map(|c| {
+                c.last_alive
+                    .map(|l| l.saturating_duration_since(c.first_seen))
+            })
+            .max()
+            .unwrap_or_default();
+        let observed = if children.is_empty() {
+            "not_exercised"
+        } else {
+            verdict(longest <= Duration::from_secs(2))
+        };
+        harness_only.insert(
+            "s7-exec-check-tree",
+            (
+                "CHANGELOG.md 1.3.0 (CM13-01): an exec health check's whole process tree is ended when the check \
+                 exits or is abandoned",
+                observed,
+            ),
+        );
+        notes.push(format!(
+            "s7: {} background processes started by exec checks; the longest seen alive {} ms after it was first \
+             seen (the bound is 2000 ms)",
+            children.len(),
+            ms(longest)
+        ));
+    } else {
+        notes.push("s5 is not reported: without a health check a replica is ready at once, which 250 ms samples cannot confirm".into());
+    }
+
+    // s6 and i7: after the stop, no run starts, every run ends within 10 s, the endpoints are empty, every replica
+    // ends cancelled, and the service leaves `service list`.
+    if let Some((acked, acked_wall)) = stop_acked {
+        let started_after = runs.iter().filter(|r| r.created > acked_wall).count();
+        let lingering = runs
+            .iter()
+            .filter(|r| end_of(r).is_none_or(|e| e > acked + Duration::from_secs(10)))
+            .count();
+        if lingering > 0 {
+            s6_bad.push(format!(
+                "{lingering} replica processes were alive 10 s after the stop"
+            ));
+        }
+        if started_after > 0 {
+            s6_bad.push(format!(
+                "{started_after} replica processes started after the stop"
+            ));
+        }
+        if let Some(view) = &final_view {
+            if !view.finished || view.replicas.iter().any(|r| r.status != "cancelled") {
+                s6_bad.push("the stopped service's replicas did not all end cancelled".into());
+            }
+        }
+        properties.insert("s6-cancel-stops-service", verdict(s6_bad.is_empty()));
+        properties.insert("i7-no-requeue-after-cancel", verdict(started_after == 0));
+    } else {
+        properties.insert("s6-cancel-stops-service", "not_exercised");
+        properties.insert("i7-no-requeue-after-cancel", "not_exercised");
+    }
+
+    // The counts. A replica stopped and had to run again for every run but its last, and for its last if that ended
+    // before the horizon (not by the stop).
+    let replica_restarts: u64 = by_index
+        .values()
+        .map(|list| {
+            let last = list.last().expect("a run");
+            let last_ended = end_of(last).is_some_and(|e| stopped_at.is_none_or(|stop| e < stop));
+            (list.len() as u64 - 1) + u64::from(last_ended)
+        })
+        .sum();
+    let reported_restarts = final_view.as_ref().map_or(0, |v| v.restarts);
+    // s8 (a hypothesis): the reported restarts count every one of them.
+    properties.insert(
+        "s8-restarts-counted",
+        if final_view.is_none() {
+            "not_exercised"
+        } else {
+            verdict(reported_restarts == replica_restarts)
+        },
+    );
+
+    // h3: after the coordinator restart the service is still there, whole, and the epoch rose.
+    if coordinator_restarts > 0 {
+        let epochs_rise = epochs.windows(2).all(|w| w[1] > w[0]);
+        properties.insert(
+            "h3-acknowledged-survives-restart",
+            verdict(job_kept_after_restart && epochs_rise),
+        );
+    } else {
+        properties.insert("h3-acknowledged-survives-restart", "not_exercised");
+    }
+    // h4: no replica process outlived its worker.
+    if killed_worker_pids.is_empty() {
+        properties.insert("h4-no-orphans", "not_exercised");
+    } else {
+        properties.insert("h4-no-orphans", verdict(orphans_seen.is_empty()));
+    }
+
+    let runs_started = runs.len() as u64;
+    let tasks_run = by_index.len() as u64;
+    let mut overlapping = 0u64;
+    for list in by_index.values() {
+        let spans: Vec<(Instant, Instant)> = list
+            .iter()
+            .filter_map(|r| Some((r.first_seen?, r.last_seen?)))
+            .collect();
+        if spans
+            .iter()
+            .enumerate()
+            .any(|(a, x)| spans.iter().skip(a + 1).any(|y| x.0 < y.1 && y.0 < x.1))
+        {
+            overlapping += 1;
+        }
+    }
+    measurements.insert("runs_started", runs_started);
+    measurements.insert("tasks_run", tasks_run);
+    measurements.insert("reruns", runs_started - tasks_run);
+    measurements.insert("overlapping_tasks", overlapping);
+    measurements.insert("orphaned_runs", orphans_seen.len() as u64);
+    measurements.insert("restarts", coordinator_restarts);
+    measurements.insert("services", 1);
+    measurements.insert("replica_runs", runs_started);
+    measurements.insert("replica_restarts", replica_restarts);
+    measurements.insert("reported_restarts", reported_restarts);
+
+    let leftovers = kill_leftovers(&markers);
+    let leftover_checks = kill_check_children(&children);
+    let host = Command::new("uname")
+        .arg("-srm")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let window_ms = |w: &[(Instant, Instant)]| -> Vec<[u64; 2]> {
+        w.iter()
+            .map(|(a, b)| {
+                [
+                    ms(a.saturating_duration_since(t0)),
+                    ms(b.saturating_duration_since(t0)),
+                ]
+            })
+            .collect()
+    };
+    let volatile = json!({
+        "host": host,
+        "join_order": join_order,
+        "run": run,
+        "job": id,
+        "epochs": epochs,
+        "submitted_ms_after_tick0": ms(submitted - t0),
+        "ended_ms_after_tick0": ms(ended - t0),
+        "faults": injected_at,
+        "samples": samples,
+        "poll_failures": poll_failures,
+        "longest_pending_ms": ms(longest_pending),
+        "loss_windows_ms": window_ms(&loss_windows),
+        "fail_windows_ms": fail_windows.iter().map(|(slot, a, b)| json!({
+            "slot": slot, "ms": [ms(a.saturating_duration_since(t0)), ms(b.saturating_duration_since(t0))],
+        })).collect::<Vec<_>>(),
+        "replica_runs": runs.iter().map(|r| json!({
+            "index": r.index, "attempt": r.attempt,
+            "created_ms": ms(created(r).saturating_duration_since(t0)),
+            "seen_ms": r.first_seen.zip(r.last_seen).map(|(a, b)| [ms(a - t0), ms(b - t0)]),
+            "alive_at_end": alive_at_end.contains(&r.pid),
+        })).collect::<Vec<_>>(),
+        "s2_pairs": s2_pairs,
+        "s1_violations": s1_bad.iter().take(20).collect::<Vec<_>>(),
+        "s3_violations": s3_bad.iter().take(20).collect::<Vec<_>>(),
+        "s5_violations": s5_notes.iter().take(20).collect::<Vec<_>>(),
+        "s6_violations": s6_bad.iter().take(20).collect::<Vec<_>>(),
+        "unhealthy_samples": unhealthy_seen.len(),
+        "check_children": children.len(),
+        "final": final_view.as_ref().map(|v| json!({
+            "finished": v.finished, "restarts": v.restarts, "endpoints": v.endpoints,
+            "replicas": v.replicas.iter().map(|r| json!({
+                "slot": r.slot, "index": r.index, "status": r.status, "replica": r.replica,
+            })).collect::<Vec<_>>(),
+        })),
+        "stop_exit_code": stop_exit,
+        "wait": match &waited {
+            None => json!(null),
+            Some(Ok((code, state))) => json!({"exit_code": code, "state": state}),
+            Some(Err(e)) => json!({"error": e}),
+        },
+        "leftover_replica_processes_killed": leftovers,
+        "leftover_check_processes_killed": leftover_checks,
+        "notes": notes,
+    });
+
+    for (_, w) in workers {
+        w.kill();
+    }
+    if let Some(c) = coordinator {
+        c.proc.kill();
+    }
+    if std::env::var_os("CHRONOS_KEEP_LOGS").is_some() {
+        let keep = output_dir().join(format!("logs-{}-{run}", s.file.trim_end_matches(".json")));
+        let _ = fs::create_dir_all(&keep);
+        for e in fs::read_dir(&dir).unwrap().flatten() {
+            if e.file_name().to_string_lossy().ends_with(".log") {
+                let _ = fs::copy(e.path(), keep.join(e.file_name()));
+            }
+        }
+    }
+
+    let outcome = final_view.as_ref().map(|view| {
+        let mut rs: Vec<&ReplicaDoc> = view.replicas.iter().collect();
+        rs.sort_by_key(|r| r.slot);
+        format!(
+            "{id}:{}",
+            rs.iter().map(|r| letter(&r.status)).collect::<String>()
+        )
+    });
+    let exit_code = match &waited {
+        Some(Ok((code, _))) => Some(*code),
+        _ => None,
+    };
+    Facts {
+        outcome,
+        properties,
+        measurements,
+        exit_codes: BTreeMap::from([(id, exit_code)]),
+        harness_only,
         volatile,
     }
 }
@@ -1310,15 +2553,36 @@ fn harness_revision() -> String {
 }
 
 fn injected(s: &Scenario) -> Vec<String> {
-    let mut out = vec![format!(
-        "workload: {} tasks of {}-{} ticks submitted at tick {} to {} worker processes of {} slots",
-        s.tasks,
-        s.task_ticks.0,
-        s.task_ticks.1,
-        s.submit_at,
-        s.workers.len(),
-        s.slots
-    )];
+    let mut out = vec![match s.service {
+        None => format!(
+            "workload: {} tasks of {}-{} ticks submitted at tick {} to {} worker processes of {} slots",
+            s.tasks,
+            s.task_ticks.0,
+            s.task_ticks.1,
+            s.submit_at,
+            s.workers.len(),
+            s.slots
+        ),
+        Some(v) => format!(
+            "workload: cmesh service run of {} replicas ({}, --max-backoff {}, {}) at tick {} on {} worker processes of {} slots",
+            v.replicas,
+            match v.exit_after_ms {
+                Some(ms) => format!("each exits with code 1 after {ms} ms"),
+                None => "each runs until stopped".into(),
+            },
+            v.max_backoff,
+            match v.health {
+                Some(h) => format!(
+                    "an exec health check, --health-interval {} --health-threshold {} --start-period {}",
+                    h.interval, h.threshold, h.start_period
+                ),
+                None => "no health check".into(),
+            },
+            s.submit_at,
+            s.workers.len(),
+            s.slots
+        ),
+    }];
     for &(tick, f) in s.faults {
         out.push(match f {
             Fault::KillWorker(n) => format!("SIGKILL of the cmesh worker process {n} at tick {tick}"),
@@ -1334,11 +2598,23 @@ fn injected(s: &Scenario) -> Vec<String> {
                 s.relayed.join(", ")
             ),
             Fault::Heal => format!("the relay forwards again at tick {tick}"),
+            Fault::Cancel if s.service.is_some() => {
+                format!("cmesh service stop of the service from an admin client at tick {tick}")
+            }
             Fault::Cancel => format!("cancel of the job from an admin client at tick {tick}"),
             Fault::StopWorker(n) => format!(
                 "SIGSTOP of the cmesh worker process {n} at tick {tick}; its task processes keep running"
             ),
             Fault::ContinueWorker(n) => format!("SIGCONT of the cmesh worker process {n} at tick {tick}"),
+            Fault::KillReplica(slot) => {
+                format!("SIGKILL of the running process of replica slot {slot} at tick {tick}")
+            }
+            Fault::HealthFail(slot) => format!(
+                "from tick {tick} the exec health check of replica slot {slot} fails (the harness creates the file it tests)"
+            ),
+            Fault::HealthPass(slot) => format!(
+                "from tick {tick} the exec health check of replica slot {slot} passes (the harness removes that file)"
+            ),
         });
     }
     if s.durable_fsync {
@@ -1359,6 +2635,9 @@ impl std::fmt::Debug for Fault {
             Fault::Cancel => "cancel".into(),
             Fault::StopWorker(n) => format!("stop-worker {n}"),
             Fault::ContinueWorker(n) => format!("continue-worker {n}"),
+            Fault::KillReplica(slot) => format!("kill-replica {slot}"),
+            Fault::HealthFail(slot) => format!("health-fail {slot}"),
+            Fault::HealthPass(slot) => format!("health-pass {slot}"),
         };
         f.write_str(&s)
     }
@@ -1372,18 +2651,39 @@ async fn observe(s: &Scenario) {
     let mut out_runs = Vec::new();
     let mut volatile = Vec::new();
     for run in 1..=runs {
-        let facts = run_once(s, run).await;
+        let facts = if s.service.is_some() {
+            run_service_once(s, run).await
+        } else {
+            run_once(s, run).await
+        };
+        let exit_codes: serde_json::Map<String, Value> = facts
+            .exit_codes
+            .iter()
+            .map(|(job, code)| (job.to_string(), json!(code)))
+            .collect();
+        let harness_only: serde_json::Map<String, Value> = facts
+            .harness_only
+            .iter()
+            .map(|(id, (documented, observed))| {
+                (
+                    id.to_string(),
+                    json!({"documented": documented, "observed": observed}),
+                )
+            })
+            .collect();
         out_runs.push(json!({
             "run": run,
             "outcome": facts.outcome,
             "properties": facts.properties,
             "measurements": facts.measurements,
+            "exit_codes": exit_codes,
+            "harness_only": harness_only,
         }));
         volatile.push(facts.volatile);
     }
     let name = s.file.trim_end_matches(".json");
     let observation = json!({
-        "schema": "chronos-observation/1",
+        "schema": "chronos-observation/2",
         "evidence_class": EVIDENCE,
         "name": format!("{name}-observed"),
         "system": {"name": "computemesh", "revision": system_revision()},
