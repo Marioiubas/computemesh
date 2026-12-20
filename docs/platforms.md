@@ -35,19 +35,24 @@ under the broker.
 
 Under the broker, the following limits are **enforced**:
 
-| Limit | Linux backend | macOS backend (`macos-seatbelt`) |
+| Limit | Linux backend (`linux-native`) | macOS backend (`macos-seatbelt`) |
 |---|---|---|
 | Wall clock (`--timeout`; untimed jobs are capped at 24 hours) | Enforced for the whole sandboxed session | Enforced for the whole sandboxed session |
-| CPU seconds, file size, open files | Whatever that host's `broker capabilities` reports | Per process (`broker capabilities`: `per_process`) |
-| Memory | Whatever that host's `broker capabilities` reports | **Not enforced** (`unsupported`) |
-| Process count | Whatever that host's `broker capabilities` reports | **Not enforced** (`unsupported`) |
+| CPU seconds, file size, open files | Per process | Per process |
+| Memory | Per process (`memory_bytes: per_process`) | **Not enforced** (`unsupported`) |
+| Process count | **Not enforced** (`unsupported`) | **Not enforced** (`unsupported`) |
 
 - **ComputeMesh adds no limits of its own.** It passes only the wall-clock
   limit to the broker. It never advertises enforcement the backend lacks.
 - **How to check a host:** run `broker capabilities` on it. The CI `broker`
   job prints this for every run.
-- **Linux limits not yet recorded.** The Linux backend's per-limit report is
-  not written down here. Read it from that host's `broker capabilities`.
+- **Source of these values.** They are what `broker capabilities` reported
+  for Sandbox `1893840` in CI on ubuntu-24.04 and macos-15 (2026-12-20).
+  A different Sandbox revision or host may differ. Check `broker
+  capabilities` on the host itself.
+- **Not passed today.** ComputeMesh does not pass CPU, memory or file
+  limits to the broker. Only the wall clock is requested. The backend's
+  per-process limits apply as its policy sets them.
 
 ## Verification status
 
