@@ -38,7 +38,7 @@ cleanup() { pkill -9 -f "$out/" 2>/dev/null || true; }
 trap cleanup EXIT
 
 if [ $# -eq 0 ]; then
-  set -- service-replica-exit:3 service-worker-kill:3 service-coordinator-kill-before-commit:3 \
+  set -- service-replica-exit:3 service-worker-kill:3 service-commit-fails:3 service-coordinator-kill-before-commit:3 \
          service-coordinator-kill-after-commit:3 service-coordinator-kill-before-start:5 \
          service-worker-kill-before-start:3 service-worker-kill-while-committing:3 \
          publish-restart:3 cancel-running:2 worker-kill:2 cancel-then-worker-kill:2 worker-stop:2 \
