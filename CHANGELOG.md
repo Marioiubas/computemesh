@@ -23,6 +23,22 @@ coordinators and databases work unchanged.
   (a dependency did not succeed) all exit 2. Scripts that treated exit 0
   after `cmesh cancel` as normal need to accept 2.
 
+### Security: known, not fixed in 1.2.2
+
+- **RUSTSEC-2026-0459 / CVE-2026-119375 (bundled SQLite 3.50.2).**
+  - SQLite before 3.54.0 can return leftover process memory when it opens a
+    database together with a crafted `-wal` file whose page size differs.
+  - 1.2.2 still bundles SQLite 3.50.2 (rusqlite 0.37). The only patched
+    bundled build, rusqlite 0.41, requires Rust 1.89, and this maintenance
+    release keeps the 1.88 minimum, so the fix ships in 1.3.
+  - Exposure: ComputeMesh opens only its own `state.db` (coordinator) and
+    artifact `index.db`, in state directories it creates `0700`. It never
+    opens a database or WAL file supplied by a user or a remote peer.
+    Exploiting this needs write access to those directories.
+  - Mitigation until 1.3: keep coordinator and worker state directories
+    private to the service account (the default), and do not copy database
+    files from untrusted sources into them.
+
 ## [1.2.1] - 2026-12-08
 
 **Security fixes.** No protocol or database changes; 1.2.0 workers, clients

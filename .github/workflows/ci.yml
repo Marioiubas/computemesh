@@ -74,3 +74,15 @@ jobs:
       # Full suite: unit tests plus tests/windows.rs, the end-to-end
       # process-tree (Job Object) tests. tests/mesh.rs is Unix-only.
       - run: cargo test
+
+  # Known vulnerabilities in the locked dependency graph (RustSec). 1.2.2
+  # knowingly ships RUSTSEC-2026-0459 (see CHANGELOG): this job reports it
+  # rather than ignoring it, so a release is a decision, not an accident.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
