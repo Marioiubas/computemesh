@@ -20,6 +20,7 @@ byte-identical archives.
 | Paths | `--remap-path-prefix` maps the checkout to `/build/computemesh` and `CARGO_HOME` to `/cargo`. |
 | Time | `SOURCE_DATE_EPOCH` is the commit time. |
 | Windows linker | `/Brepro`, which writes no timestamp. |
+| macOS linker | `-Wl,-S`: no debug map. Otherwise the binary's UUID would depend on where the checkout and the Rust toolchain are installed. |
 | Archive | Fixed entry order, owner 0, fixed modes, every mtime set to `SOURCE_DATE_EPOCH`, and gzip with no name or time (`scripts/package_release.py`). |
 | Cache | A separate `target/release-build` directory, so developer artifacts cannot leak in. |
 
