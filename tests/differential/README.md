@@ -25,6 +25,10 @@ SHA-256.
 | `worker_stop` | `worker-stop.json` | `SIGSTOP` of worker process `n3` past the 15 s eviction, then `SIGCONT`. The model has no pause, so it models this as a partition of the worker; unlike a partitioned worker, a frozen one runs no timer of its own. |
 | `publish_restart` | `publish-restart.json` | `SIGKILL` of the coordinator process (`--durable-fsync`), then a restart on its state directory and port |
 
+Workers join one at a time, in the scenario's order (`n2`, `n3`, …), and the observation records that order. The
+coordinator numbers workers as they join and gives a tied placement to the lowest number, so the join order decides
+which worker gets an extra task. The model's workers join in that order.
+
 The time mapping is 1 tick = 250 ms of wall-clock time, counted from the moment every worker is connected. ComputeMesh
 runs with its default timings: a 3 s heartbeat and a 15 s eviction. Task lengths are spread over the scenario's tick
 range by index, the same in every run.

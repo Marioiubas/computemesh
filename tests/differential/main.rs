@@ -682,15 +682,33 @@ async fn run_once(s: &Scenario, run: usize) -> Facts {
         }
     };
     let mut workers: BTreeMap<&str, Proc> = BTreeMap::new();
-    for &w in s.workers {
-        workers.insert(w, start_worker(&dir, w, &worker_addr(w), &creds, s.slots));
-    }
+    // Workers join one at a time, in the scenario's order. The coordinator numbers workers as they join and breaks
+    // placement ties by the lowest number, so the join order decides which worker gets the extra task; the model's
+    // workers join as n2, n3, n4, … and the harness reproduces that instead of leaving it to a race.
     let mut client = connect(&coord_addr.to_string(), &creds, Duration::from_secs(30)).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while client.status().await.unwrap().0.len() < s.workers.len() {
-        assert!(Instant::now() < deadline, "the workers never connected");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for (joined, &w) in s.workers.iter().enumerate() {
+        workers.insert(w, start_worker(&dir, w, &worker_addr(w), &creds, s.slots));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while client.status().await.unwrap().0.len() <= joined {
+            assert!(Instant::now() < deadline, "worker {w} never connected");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
+    let mut joined: Vec<(u64, String)> = client
+        .status()
+        .await
+        .unwrap()
+        .0
+        .iter()
+        .map(|w| (w.id, w.info.name.clone()))
+        .collect();
+    joined.sort();
+    let join_order: Vec<String> = joined.into_iter().map(|(_, n)| n).collect();
+    assert_eq!(
+        join_order,
+        s.workers.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+        "workers joined out of order"
+    );
 
     // Tick 0 is the moment every worker is connected, as in the model.
     let t0 = Instant::now();
@@ -938,6 +956,7 @@ async fn run_once(s: &Scenario, run: usize) -> Facts {
         .unwrap_or_default();
     let volatile = json!({
         "host": host,
+        "join_order": join_order,
         "run": run,
         "job": id,
         "epochs": epochs,
