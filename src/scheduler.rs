@@ -111,7 +111,8 @@ pub struct Task {
     pub index: i64,
     pub status: TaskStatus,
     /// Attempts that ran to completion with a failure. For a service
-    /// replica: every exit, whatever its exit code.
+    /// replica: every exit, whatever its exit code, but not an attempt
+    /// whose process never started (CM13-06).
     pub attempts: u32,
     /// Times the task was lost because its worker disconnected. For a
     /// service replica also every coordinator restart while it ran, but not
@@ -1536,7 +1537,12 @@ impl Scheduler {
                 w.failed += 1;
             }
             let t = &mut job.tasks[slot];
-            t.attempts = t.attempts.saturating_add(1);
+            // An attempt whose process never started is not a restart
+            // (CM13-06); it still backs off like a quick exit, so a failure
+            // that lasts does not spin.
+            if r.started != Some(false) {
+                t.attempts = t.attempts.saturating_add(1);
+            }
             t.replica = None;
             t.endpoint = None;
             if r.duration_ms >= STABLE_RUN.as_millis() as u64 {
@@ -2072,6 +2078,7 @@ mod tests {
             stderr_tail: String::new(),
             error: None,
             outputs: None,
+            started: None,
         }
     }
 
@@ -2138,6 +2145,56 @@ mod tests {
         assert!(s.job(id).unwrap().is_finished());
         assert!(s.schedule().is_empty());
         check_invariants(&s);
+    }
+
+    /// CM13-06: a replica attempt whose process never started is retried
+    /// with the same backoff as a quick exit but counts no restart. An
+    /// unknown `started` (older workers) counts, as before.
+    #[test]
+    fn service_attempts_that_never_started_are_not_restarts() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, service_node("a", 4));
+        let (id, _) = s.submit(service(1)).unwrap();
+        let mut a = s.schedule().pop().unwrap();
+        let mut last_due = Instant::now();
+        for i in 0..3 {
+            let r = result(&a, false).not_started();
+            assert!(s.complete(a.worker, r).is_accepted());
+            check_invariants(&s);
+            let v = s.job(id).unwrap().view();
+            assert_eq!((v.pending, v.running, v.restarts), (1, 0, 0), "try {i}");
+            assert_eq!(s.job(id).unwrap().tasks[0].attempts, 0);
+            // Backs off like a quick exit, doubling.
+            let due = s.next_restart_due().unwrap();
+            assert!(due > last_due, "no backoff on try {i}");
+            last_due = due;
+            assert!(s.schedule().is_empty(), "retried before its backoff");
+            let entry = s.delayed.pop_first().unwrap();
+            s.delayed.insert((Instant::now(), entry.1, entry.2));
+            let again = s.schedule().pop().unwrap();
+            assert!(again.task.lease > a.task.lease, "a new lease");
+            assert_eq!(again.task.attempt, a.task.attempt, "the same attempt again");
+            a = again;
+        }
+        // A run that started and exited counts, and so does an unknown one.
+        let mut r = result(&a, false);
+        r.started = Some(true);
+        assert!(s.complete(a.worker, r).is_accepted());
+        assert_eq!(s.job(id).unwrap().view().restarts, 1);
+        let entry = s.delayed.pop_first().unwrap();
+        s.delayed.insert((Instant::now(), entry.1, entry.2));
+        let a = s.schedule().pop().unwrap();
+        assert!(s.complete(a.worker, result(&a, false)).is_accepted());
+        assert_eq!(s.job(id).unwrap().view().restarts, 2);
+        // Batch tasks are unchanged: a failed start is a failed attempt.
+        let mut s = Scheduler::new();
+        s.add_worker(1, service_node("a", 4));
+        let (id, _) = s.submit(job(1)).unwrap();
+        let a = s.schedule().pop().unwrap();
+        assert!(s
+            .complete(a.worker, result(&a, false).not_started())
+            .is_accepted());
+        assert_eq!(s.job(id).unwrap().tasks[0].attempts, 1);
     }
 
     #[test]
@@ -3319,6 +3376,7 @@ mod tests {
             stderr_tail: String::new(),
             error: None,
             outputs: None,
+            started: None,
         };
         let tasks = vec![
             RestoredTask {

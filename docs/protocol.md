@@ -258,6 +258,13 @@ aborted, or never started), `duration_ms`,
 (digest of the output manifest; omitted when null). The coordinator keeps
 `outputs` only in an accepted, successful result whose manifest and blobs
 it verified; see [failure-semantics.md](failure-semantics.md#outputs).
+In 1.3 (1.3.0-rc.7 and later), `started` (bool, omitted when unknown):
+`false` when the worker knows the task's process never started (no free
+port, no workspace, inputs not fetched or staged, a failed spawn, a broker
+`refused` result), `true` once it has. A missing `started` is read as
+started, so results of older workers are counted as before, and an older
+coordinator ignores the field. A service replica's attempt with
+`started: false` is retried but is not counted in `restarts`.
 
 `WorkerView`: `id`, `info`, `addr`, `busy_slots`, `reserved_mem_mb`,
 `running`, `completed`, `failed`, `connected_secs`, and in 1.2 `busy_gpus`

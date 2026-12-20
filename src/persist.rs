@@ -343,6 +343,7 @@ mod tests {
                 stderr_tail: String::new(),
                 error: None,
                 outputs: None,
+                started: None,
             };
             assert!(s.complete(1, r).is_accepted());
             let job = s.job(id).unwrap();

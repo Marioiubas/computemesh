@@ -674,6 +674,13 @@ pub struct TaskResult {
     /// and its blobs are in its artifact store before accepting it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs: Option<Digest>,
+    /// 1.3 (CM13-06): whether the task's process was started. `Some(false)`
+    /// only when the worker knows nothing ran (no port, workspace or inputs,
+    /// a failed spawn, a broker refusal), so a service replica's attempt
+    /// that never ran is not counted as a restart. `None` (unknown, and what
+    /// workers before 1.3.0-rc.7 send) counts as started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<bool>,
 }
 
 impl TaskResult {
@@ -693,7 +700,14 @@ impl TaskResult {
             stderr_tail: String::new(),
             error: None,
             outputs: None,
+            started: None,
         }
+    }
+
+    /// Marks the result as an attempt whose process never started.
+    pub fn not_started(mut self) -> Self {
+        self.started = Some(false);
+        self
     }
 }
 
@@ -1159,6 +1173,38 @@ pub fn generate_token() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// CM13-06: `started` is optional on the wire both ways. A result from
+    /// an older worker (no field) reads as unknown, and an unknown or
+    /// started result is sent exactly as before, so older coordinators see
+    /// no change. Only `started: false` adds the field.
+    #[test]
+    fn task_result_started_is_compatible_both_ways() {
+        let r = TaskResult {
+            job: 1,
+            slot: 0,
+            index: 0,
+            attempt: 1,
+            lease: 7,
+            worker: "w".into(),
+            success: false,
+            exit_code: None,
+            duration_ms: 0,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            error: Some("failed to start: x".into()),
+            outputs: None,
+            started: None,
+        };
+        let old = serde_json::to_value(&r).unwrap();
+        assert!(old.get("started").is_none(), "{old}");
+        let back: TaskResult = serde_json::from_value(old).unwrap();
+        assert_eq!(back.started, None);
+        let ns = serde_json::to_value(r.clone().not_started()).unwrap();
+        assert_eq!(ns["started"], serde_json::json!(false));
+        let back: TaskResult = serde_json::from_value(ns).unwrap();
+        assert_eq!(back.started, Some(false));
+    }
 
     /// 1.2.1: a worker cannot claim unbounded capacity.
     #[test]

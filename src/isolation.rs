@@ -414,6 +414,11 @@ pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
     }
     let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("error");
     r.success = state == "succeeded";
+    // `refused` is the broker's "nothing ran" (execution/v1). Every other
+    // state, `error` included, may have run something, so it counts.
+    if state == "refused" {
+        r.started = Some(false);
+    }
     r.exit_code = v
         .get("exit_code")
         .and_then(|c| c.as_i64())
@@ -462,7 +467,7 @@ pub async fn run(
     bin: &Path,
 ) -> TaskResult {
     let fail = |msg: String| {
-        let mut r = TaskResult::for_task(task, worker.clone());
+        let mut r = TaskResult::for_task(task, worker.clone()).not_started();
         r.error = Some(msg);
         r
     };

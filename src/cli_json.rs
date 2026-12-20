@@ -513,6 +513,7 @@ mod tests {
                 stderr_tail: "err".into(),
                 error: None,
                 outputs: None,
+                started: None,
             }),
             replica: Some(ReplicaState::Ready),
             endpoint: None,

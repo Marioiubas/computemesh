@@ -209,6 +209,8 @@ fn results_map_onto_task_results() {
         r.success = !ok;
         apply_result(&mut r, &f);
         assert_eq!(r.success, ok);
+        // `refused` means nothing ran (CM13-06); a run keeps what it had.
+        assert_eq!(r.started, if ok { None } else { Some(false) });
         if !ok {
             let e = r.error.unwrap();
             assert!(
@@ -244,7 +246,9 @@ fn results_map_onto_task_results() {
     )
     .unwrap();
     let mut r = TaskResult::for_task(&t, "w".into());
+    r.started = Some(true);
     apply_result(&mut r, &f);
+    assert_eq!(r.started, Some(true), "a failed run still ran");
     assert!(!r.success && r.error.unwrap().contains("signal 9"));
 }
 

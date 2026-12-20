@@ -398,6 +398,15 @@ persisted: it starts at once and, after a crash, runs again.
   counts nothing, and is tried again 1 s later. A coordinator whose storage
   keeps failing therefore starts no new replicas; the log says
   `cannot commit replica start records`.
+- **An attempt that never started counts nothing.** When the worker cannot
+  start the replica's process (no free port, its workspace or inputs cannot
+  be prepared, the spawn fails, or the broker refuses it), the replica waits
+  out its restart backoff and is tried again, but `restarts` and `attempts`
+  do not change. The task's last result shows why (`failed to start: …`).
+  This needs a 1.3.0-rc.7 or later worker: an older one does not say whether
+  the process started, so its failed attempts count as before (CM13-06,
+  fixed after 1.3.0-rc.6). A broker result in state `error` counts, since
+  the broker does not say whether the workload ran.
 
 Design and tests: [CM13-04](design/cm13-04-service-start-durability.md).
 

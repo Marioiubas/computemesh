@@ -2097,6 +2097,53 @@ async fn service_whose_start_record_cannot_commit_is_retried_not_started() {
     wait_done(&mut c, id, Duration::from_secs(10)).await;
 }
 
+/// CM13-06: a replica attempt that fails before its process starts (here
+/// its working directory does not exist yet, so spawning fails) is retried
+/// with backoff but is not a restart. rc.6 and earlier counted each one.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_attempts_that_never_start_are_not_restarts() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("starts");
+    let dir = tmp.path().join("not-yet");
+    let _w = spawn_worker(&m, node("w", 2, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+    let spec = JobSpec {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        ..service(
+            &format!("echo $$ >> {}; exec sleep 1000", marker.display()),
+            1,
+            None,
+        )
+    };
+    let (id, _) = c.submit(spec).await.unwrap();
+    // Several attempts fail (backoff 1 s at most).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
+        let err = tasks[0].last.as_ref().and_then(|r| r.error.clone());
+        if err.is_some_and(|e| e.contains("failed to start")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no failed attempt: {tasks:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (v, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
+    assert_eq!(starts(&marker), 0);
+    assert_eq!(tasks[0].attempts, 0, "a failed start counted as an attempt");
+    assert_eq!(v.restarts, 0, "never started, yet restarts {}", v.restarts);
+
+    std::fs::create_dir(&dir).unwrap();
+    wait_starts(&marker, 1, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(starts(&marker), 1);
+    assert_eq!(c.job(id).await.unwrap().restarts, 0, "1 start, no restart");
+    c.cancel(id).await.unwrap();
+    wait_done(&mut c, id, Duration::from_secs(10)).await;
+}
+
 /// Batch tasks keep 1.2's semantics: their starts are not persisted, so
 /// they start while storage is held up and leave no task row behind.
 #[tokio::test(flavor = "multi_thread")]

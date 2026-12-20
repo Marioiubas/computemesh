@@ -1269,6 +1269,7 @@ mod tests {
             stderr_tail: String::new(),
             error: None,
             outputs,
+            started: None,
         }
     }
 

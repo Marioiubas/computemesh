@@ -212,7 +212,7 @@ tell whether it serves.
 | `slot` | integer | Position in the job, from 0 |
 | `index` | integer | The `{i}` value |
 | `status` | string | `pending`, `running`, `succeeded`, `failed`, `cancelled` |
-| `attempts` | integer | Batch tasks: failed attempts so far. Service replicas: exits so far, whatever the exit code. Restarts after a lost worker or a coordinator restart are not counted here; they appear only in the service's `restarts`. |
+| `attempts` | integer | Batch tasks: failed attempts so far. Service replicas: exits so far, whatever the exit code; an attempt whose process never started is not counted (1.3.0-rc.7 and later workers). Restarts after a lost worker or a coordinator restart are not counted here; they appear only in the service's `restarts`. |
 | `worker` | string \| null | Worker of the current or last attempt |
 | `exit_code` | integer \| null | Of the last finished attempt; null if it never exited (spawn failure, timeout, killed) |
 | `duration_ms` | integer \| null | Of the last finished attempt |

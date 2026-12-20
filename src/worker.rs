@@ -501,7 +501,7 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                         Some(s) if s.port => match crate::service::assign_port(&mut task) {
                             Ok(p) => Some(p),
                             Err(e) => {
-                                let mut r = TaskResult::for_task(&task, name.clone());
+                                let mut r = TaskResult::for_task(&task, name.clone()).not_started();
                                 r.error = Some(format!("failed to start: no free port: {e}"));
                                 if out_tx.send(Msg::TaskDone { result: r }).is_err() {
                                     break;
@@ -750,7 +750,8 @@ pub(crate) async fn run_command(
     kill: Option<tokio::sync::oneshot::Receiver<String>>,
 ) -> TaskResult {
     let start = Instant::now();
-    let mut result = TaskResult::for_task(task, worker);
+    // Not started until the process is (and, on Windows, confined).
+    let mut result = TaskResult::for_task(task, worker).not_started();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -800,6 +801,9 @@ pub(crate) async fn run_command(
             return result;
         }
     };
+    // The process exists and (on Windows) is confined and resumed: from
+    // here on the attempt ran, however it ends.
+    result.started = Some(true);
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
 
@@ -872,7 +876,9 @@ async fn run_workspace_task(
 ) -> (TaskResult, Option<WorkspaceGuard>) {
     let start = Instant::now();
     let deadline = task.timeout_secs.map(|s| start + Duration::from_secs(s));
-    let mut result = TaskResult::for_task(&task, worker.clone());
+    // Every early return below happens before the process exists; the
+    // result of running it replaces this one.
+    let mut result = TaskResult::for_task(&task, worker.clone()).not_started();
     let fail = |mut r: TaskResult, msg: String| {
         r.error = Some(msg);
         r.duration_ms = start.elapsed().as_millis() as u64;
@@ -996,11 +1002,11 @@ async fn run_workspace_task(
             Some(bin) => crate::isolation::run(&task, worker, &ws, deadline, bin).await,
             #[cfg(not(unix))]
             Some(_) => fail(
-                TaskResult::for_task(&task, worker),
+                TaskResult::for_task(&task, worker).not_started(),
                 "broker isolation is not available on this OS".into(),
             ),
             None => fail(
-                TaskResult::for_task(&task, worker),
+                TaskResult::for_task(&task, worker).not_started(),
                 "failed to start: broker isolation is not available on this worker \
                  (start it with --broker)"
                     .into(),
@@ -1617,6 +1623,22 @@ mod tests {
         assert_eq!(r.exit_code, Some(3));
         assert_eq!(r.stdout_tail.trim(), "hi 7");
         assert_eq!(r.stderr_tail.trim(), "oops");
+    }
+
+    /// CM13-06: a result says whether the process started. A failed run
+    /// and a timed-out one both started; a failed spawn did not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn results_say_whether_the_process_started() {
+        let r = run_task(task("exit 3", None), "w".into()).await;
+        assert_eq!(r.started, Some(true));
+        let r = run_task(task("sleep 30", Some(1)), "w".into()).await;
+        assert_eq!(r.started, Some(true), "a timeout ran");
+        let mut t = task("true", None);
+        t.cwd = Some("/nonexistent/cmesh-cm13-06".into());
+        let r = run_task(t, "w".into()).await;
+        assert!(r.error.unwrap().starts_with("failed to start"));
+        assert_eq!(r.started, Some(false));
     }
 
     #[cfg(unix)]

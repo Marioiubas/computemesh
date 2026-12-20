@@ -75,6 +75,12 @@ the failure semantics only change in backward-compatible ways.
     restart (CM13-05, found by the Chronos model of 1.3.0-rc.5). rc.5 counted
     it, so `restarts` could exceed the documented bound when a worker was
     lost while a start record was committing.
+  - A service replica attempt whose process never started (no free port,
+    workspace or inputs, a failed spawn, a broker refusal) is retried with
+    backoff but no longer counts as a restart (CM13-06, found by the
+    independent verification of 1.3.0-rc.6). Workers report it in the new
+    optional `TaskResult.started` field; results without it (older
+    workers) count as before.
   - Replicas use the same placement and resource reservations as tasks:
     `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.
 - **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model
