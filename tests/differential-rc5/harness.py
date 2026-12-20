@@ -1280,8 +1280,9 @@ def ms_fields(x, key=""):
     `seen_s` or `ended_s_after_tick0`) becomes integer milliseconds under the same key with `ms`, and any other
     non-integer number is refused."""
     if isinstance(x, dict):
-        return {(re.sub(r"(^|_)s(_|$)", r"\1ms\2", k) if re.search(r"(^|_)s(_|$)", k) else k):
-                ms_fields(v, k) for k, v in x.items()}
+        # Keys become strings, as JSON writes them anyway (a replica slot is an int key).
+        return {(re.sub(r"(^|_)s(_|$)", r"\1ms\2", str(k)) if re.search(r"(^|_)s(_|$)", str(k)) else str(k)):
+                ms_fields(v, str(k)) for k, v in x.items()}
     if isinstance(x, list):
         return [ms_fields(v, key) for v in x]
     if isinstance(x, float):
