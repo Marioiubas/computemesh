@@ -8,7 +8,7 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
-## [1.2.3] - unreleased
+## [1.2.3] - 2026-12-20
 
 Maintenance and security release, replacing the unpublished 1.2.2
 candidate. No protocol, database or flag changes; 1.2.1 workers,
