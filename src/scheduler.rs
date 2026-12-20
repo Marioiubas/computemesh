@@ -114,7 +114,8 @@ pub struct Task {
     /// replica: every exit, whatever its exit code.
     pub attempts: u32,
     /// Times the task was lost because its worker disconnected. For a
-    /// service replica also every coordinator restart while it ran.
+    /// service replica also every coordinator restart while it ran, but not
+    /// a worker lost before its `Assign` was sent (CM13-05).
     pub losses: u32,
     /// Worker currently holding resources for this task: set while the task
     /// is `Running`, and while a `Cancelled` task's process is still alive
@@ -375,6 +376,10 @@ pub struct InFlight {
     pub mem_mb: u64,
     /// Indices of the GPUs reserved for it (empty for most tasks).
     pub gpus: Vec<u32>,
+    /// A service replica whose `Assign` the coordinator still holds until
+    /// its start record commits (CM13-04). Its worker has not been told to
+    /// start it, so losing the worker loses nothing that ran (CM13-05).
+    pub unsent: bool,
 }
 
 #[derive(Debug)]
@@ -1083,7 +1088,11 @@ impl Scheduler {
             }
             job.unhold(slot);
             if job.tasks[slot].status == TaskStatus::Running {
-                job.tasks[slot].losses += 1;
+                // A replica whose start was never sent did not run: it is
+                // started again elsewhere without counting a restart.
+                if !f.unsent {
+                    job.tasks[slot].losses += 1;
+                }
                 job.tasks[slot].replica = None;
                 job.tasks[slot].endpoint = None;
                 // A service keeps its replicas whatever happens to workers.
@@ -1640,6 +1649,7 @@ impl Scheduler {
                         cpus: need,
                         mem_mb: job.spec.mem_mb,
                         gpus: gpus.clone(),
+                        unsent: job.spec.service.is_some(),
                     },
                 );
                 free -= need as u64;
@@ -1841,6 +1851,17 @@ impl Scheduler {
         let t = self.jobs.get(&key.0)?.tasks.get(key.1)?;
         (t.status == TaskStatus::Running && t.lease == lease && t.worker == Some(worker))
             .then_some(key)
+    }
+
+    /// Records that a held service replica's `Assign` was sent to its
+    /// worker (after its start record committed). From now on losing the
+    /// worker counts as a restart. No effect on any other lease.
+    pub fn mark_sent(&mut self, worker: WorkerId, lease: Lease) {
+        if let Some(w) = self.workers.get_mut(&worker) {
+            if let Some(f) = w.inflight.values_mut().find(|f| f.lease == lease) {
+                f.unsent = false;
+            }
+        }
     }
 
     /// The worker currently holding `lease` (running or cancelled-but-alive),
@@ -2208,10 +2229,22 @@ mod tests {
         let mut s = Scheduler::new();
         let (id, _) = s.submit(service(1)).unwrap();
         s.add_worker(1, service_node("a", 1));
-        assert_eq!(s.schedule().len(), 1);
+        s.add_worker(2, service_node("b", 1));
+        let a = s.schedule().pop().unwrap();
         assert_eq!(s.job(id).unwrap().view().restarts, 0);
-        assert_eq!(s.remove_worker(1), 1);
+        // CM13-05: a worker lost before the replica's start was sent to it
+        // ran nothing, so the replica moves on without counting a restart.
+        assert_eq!(s.remove_worker(a.worker), 1);
+        assert_eq!(s.job(id).unwrap().view().restarts, 0, "never sent");
+        let b = s.schedule().pop().unwrap();
+        assert_ne!(b.worker, a.worker);
+        // Sent: losing the worker now counts.
+        s.mark_sent(b.worker, b.task.lease);
+        assert_eq!(s.remove_worker(b.worker), 1);
         assert_eq!(s.job(id).unwrap().view().restarts, 1, "lost worker");
+        // mark_sent ignores other and stale leases.
+        s.mark_sent(b.worker, b.task.lease);
+        s.mark_sent(a.worker, 999);
 
         // A replica running when the coordinator stopped is started again.
         let mut s = Scheduler::new();

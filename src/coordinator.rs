@@ -1007,6 +1007,7 @@ async fn held_dispatches(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<He
         for a in h.assigns {
             let (job, slot, lease) = (a.task.job, a.task.slot, a.task.lease);
             if committed.is_ok() && st.sched.running_lease(a.worker, lease).is_some() {
+                st.sched.mark_sent(a.worker, lease);
                 send_assign(&st, a);
                 continue;
             }

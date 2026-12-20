@@ -71,6 +71,10 @@ the failure semantics only change in backward-compatible ways.
     not started; a failed commit starts nothing and is retried after 1 s.
     Batch starts are unchanged. See
     [failure semantics](docs/failure-semantics.md#service-replica-starts-and-restarts-13-services).
+  - A worker lost before it was sent a replica's start no longer counts a
+    restart (CM13-05, found by the Chronos model of 1.3.0-rc.5). rc.5 counted
+    it, so `restarts` could exceed the documented bound when a worker was
+    lost while a start record was committing.
   - Replicas use the same placement and resource reservations as tasks:
     `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.
 - **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model

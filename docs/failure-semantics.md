@@ -382,15 +382,18 @@ persisted: it starts at once and, after a crash, runs again.
   crash. Each start follows a committed record, and the next start of the
   same replica counts one restart: through its exit (`attempts`), its lost
   worker, or a coordinator restart that found it `running` (`losses`).
-- **`restarts` can overcount by one** per coordinator crash or lost worker
-  that falls between the commit and the worker starting the process: the
+- **`restarts` can overcount by one** per coordinator crash that falls
+  between the commit and the worker starting the process, or per lost worker
+  that had already been sent the assignment but had not started it: the
   dispatch is counted although nothing started. The coordinator cannot tell
   this apart from a started replica. So `restarts` counts *committed
   dispatches after the first*.
 - **Cancelled, lost or replaced while committing.** If the service is
   stopped, the worker is lost, or the replica is dispatched again before the
   commit lands, the assignment is not sent. A stopped service's replica is
-  released as if the worker had reported it killed.
+  released as if the worker had reported it killed. A worker lost before it
+  was sent the assignment counts no restart: the replica never ran there
+  (CM13-05, fixed after 1.3.0-rc.5, which counted one).
 - **A failed commit starts nothing.** The replica goes back to pending,
   counts nothing, and is tried again 1 s later. A coordinator whose storage
   keeps failing therefore starts no new replicas; the log says

@@ -30,11 +30,13 @@ That is two real starts and `restarts` 0. Reproduced 3 of 3 on the rc.4 binary, 
    - For every replica slot, `restarts ≥ starts − 1`, however many times the coordinator, the worker or both crash.
    - Every start is preceded by a committed record. The next dispatch of the slot then counts one restart, through one of three routes:
      - a result: `attempts + 1`;
-     - a lost worker: `losses + 1`;
+     - a lost worker that had been sent the `Assign`: `losses + 1`;
      - a restore of a `running` record: `losses + 1`.
 3. **When `restarts` can overcount.** It can count one restart that never started a process, in two cases:
    - The coordinator crashes after the record commits but before `Assign` reaches the worker.
-   - The worker is lost in that same window.
+   - The worker is lost after `Assign` was sent to it but before it started the process.
+
+   A worker lost while the commit is still pending, or before `Assign` was sent, counts nothing (CM13-05). The scheduler marks each held replica's reservation `unsent` until `Assign` goes out. rc.5 counted that loss as well, which the Chronos rc.5 model found: a restart outside the bound.
 
    The coordinator cannot tell these cases apart from a started replica without a durable record on the worker. So `restarts` counts *committed dispatches after the first*. Each is a start or a start that was cut short.
 4. **The record must still be current when the commit lands.** If anything changed while the commit was pending, `Assign` is not sent:
@@ -76,7 +78,7 @@ That is two real starts and `restarts` 0. Reproduced 3 of 3 on the rc.4 binary, 
 - **Coordinator with storage held:** the write lock is held, so commits wait.
   - No `Assign` before the commit lands. Then exactly one `Assign`.
   - Cancellation while the commit is pending: no start, and the job finishes.
-  - Worker lost while the commit is pending: no start on the lost worker, and one start elsewhere.
+  - Worker lost while the commit is pending: no start on the lost worker, one start elsewhere, and `restarts` 0 (CM13-05; rc.5 gave 1).
 - **Crash before and after the commit:** both stay consistent with `restarts ≥ starts − 1`. Then a repeated recovery (two restarts in a row).
 - **Failed commit:** no start, and the slot is retried.
 - **Batch:** a batch `Assign` is sent while storage is blocked, and no task row is written at dispatch.

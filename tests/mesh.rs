@@ -2066,9 +2066,9 @@ async fn service_worker_lost_while_its_start_record_commits() {
     assert_eq!(starts(&marker), 1);
     let (v, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
     assert_eq!(tasks[0].worker.as_deref(), Some("big2"), "{tasks:?}");
-    // The dispatch to the lost worker is counted although it never started
-    // (the documented bound: restarts >= starts - 1).
-    assert_eq!(v.restarts, 1);
+    // CM13-05: the dispatch to the lost worker was never sent, so it is not
+    // a restart (rc.5 counted it, outside the documented bound).
+    assert_eq!(v.restarts, 0);
     c.cancel(id).await.unwrap();
     wait_done(&mut c, id, Duration::from_secs(10)).await;
 }
