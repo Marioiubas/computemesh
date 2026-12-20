@@ -51,6 +51,13 @@ flags="--remap-path-prefix=$(native "$root")=/build/computemesh$us--remap-path-p
 brepro=
 case $target in *-windows-msvc) brepro=" -C link-arg=/Brepro" ;; esac
 [ -z "$brepro" ] || flags="$flags$us-Clink-arg=/Brepro"
+# Apple's linker records the absolute path of every object file it links
+# (the debug map) and derives the binary's UUID from it; strip = true drops
+# the map afterwards, but the UUID stays. Record those paths relative to the
+# checkout instead.
+osoprefix=
+case $target in *-apple-darwin) osoprefix=" -C link-arg=-Wl,-oso_prefix,<checkout>/" ;; esac
+[ -z "$osoprefix" ] || flags="$flags$us-Clink-arg=-Wl,-oso_prefix,$root/"
 export CARGO_ENCODED_RUSTFLAGS="$flags"
 # A target dir of its own, so a developer's cached artifacts cannot leak in.
 export CARGO_TARGET_DIR="$root/target/release-build"
@@ -71,7 +78,7 @@ bin="$CARGO_TARGET_DIR/$target/release/$exe"
     echo "target: $target"
     echo "source_date_epoch: $SOURCE_DATE_EPOCH"
     echo "cargo_lock_sha256: $("$python" -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' Cargo.lock)"
-    echo "rustflags: --remap-path-prefix=<checkout>=/build/computemesh --remap-path-prefix=<cargo-home>=/cargo$brepro"
+    echo "rustflags: --remap-path-prefix=<checkout>=/build/computemesh --remap-path-prefix=<cargo-home>=/cargo$brepro$osoprefix"
     echo "binary_sha256: $("$python" -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$bin")"
     echo "rustc:"
     rustc "+$TOOLCHAIN" -vV | sed 's/^/  /'
