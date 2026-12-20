@@ -1,0 +1,120 @@
+//! 1.2.2: `cmesh wait` on a job a user cancelled exits nonzero. The real
+//! binary against an in-process coordinator and worker, as in Noetform's
+//! Alpha 001 case `cancelled-workload`: two running tasks, `cmesh cancel`,
+//! then `cmesh wait` must report both cancelled and exit 2, and the task
+//! processes must be gone.
+#![cfg(unix)]
+
+use std::process::Output;
+use std::time::Duration;
+
+use computemesh::coordinator::{Coordinator, CoordinatorConfig};
+use computemesh::protocol::NodeInfo;
+use computemesh::worker::{self, WorkerConfig};
+use tokio::process::Command;
+
+async fn cmesh(addr: &str, fp: &str, token: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cmesh"))
+        .args(args)
+        .env("CMESH_COORDINATOR", addr)
+        .env("CMESH_FINGERPRINT", fp)
+        .env("CMESH_ADMIN_TOKEN", token)
+        .env("CMESH_LOG", "off")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_on_a_user_cancelled_job_exits_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = Coordinator::bind("127.0.0.1:0", CoordinatorConfig::new(tmp.path()))
+        .await
+        .unwrap();
+    let (addr, fp, creds) = (
+        c.local_addr().to_string(),
+        c.fingerprint().to_string(),
+        c.credentials().clone(),
+    );
+    let _coord = tokio::spawn(c.run());
+    let info = NodeInfo {
+        name: "w1".into(),
+        os: "test".into(),
+        arch: "test".into(),
+        cpus: 2,
+        slots: 2,
+        mem_mb: 4096,
+        tags: vec![],
+        features: vec![],
+        gpus: vec![],
+    };
+    let mut cfg = WorkerConfig::new(addr.clone(), &fp, &creds.worker_token, info);
+    cfg.heartbeat = Duration::from_millis(100);
+    let _worker = tokio::spawn(worker::run(cfg));
+    let tok = creds.admin_token.as_str();
+
+    // A unique duration, so this test's processes can be told apart.
+    let secs = "6612";
+    let o = cmesh(
+        &addr,
+        &fp,
+        tok,
+        &["submit", "-r", "0:1", "--", "sleep", secs],
+    )
+    .await;
+    assert!(o.status.success(), "{}", text(&o));
+    let out = text(&o);
+    let job = out
+        .split("job ")
+        .nth(1)
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or_else(|| panic!("no job id in {out:?}"))
+        .to_string();
+
+    let running = || {
+        std::process::Command::new("pgrep")
+            .args(["-xf", &format!("sleep {secs}")])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+            .unwrap_or(0)
+    };
+    let mut n = 0;
+    for _ in 0..100 {
+        n = running();
+        if n == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(n, 2, "the job's 2 tasks never ran");
+
+    let o = cmesh(&addr, &fp, tok, &["cancel", &job]).await;
+    assert!(o.status.success(), "cancel: {}", text(&o));
+    let o = tokio::time::timeout(
+        Duration::from_secs(60),
+        cmesh(&addr, &fp, tok, &["wait", &job]),
+    )
+    .await
+    .expect("wait did not return within 60 s");
+    let out = text(&o);
+    assert!(out.contains("2 cancelled"), "{out}");
+    assert_eq!(o.status.code(), Some(2), "wait on a cancelled job: {out}");
+
+    for _ in 0..40 {
+        n = running();
+        if n == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(n, 0, "task processes still running after cancel");
+}

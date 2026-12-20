@@ -176,6 +176,10 @@ stored).
 Jobs that depend on the cancelled job (`--after`, `--inputs-from`) are
 cancelled with it, in the same committed batch (see below).
 
+`cmesh wait` and `submit --wait` exit with status 2 for a cancelled job
+(from 1.2.2; 1.2.1 and earlier exited 0 when a user cancelled it). Exit 0
+means every task succeeded.
+
 ### A dependency fails, is cancelled, or disappears
 
 *(1.2, `cmesh submit --after J` / `--inputs-from J`.)* A dependent

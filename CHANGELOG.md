@@ -8,6 +8,21 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.2.2] - unreleased
+
+Maintenance release. No protocol, database or flag changes; 1.2.1 workers,
+coordinators and databases work unchanged.
+
+### Fixed
+
+- **`cmesh wait` and `submit --wait` exit 2 for a job a user cancelled.**
+  They exited 0, so a script or an evidence recorder counted cancelled work
+  as a success (found by Noetform's Alpha 001 acceptance case
+  `cancelled-workload-released-1.2.1`). Exit 0 now means every task
+  succeeded; a failed task, a `cmesh cancel` and a coordinator cancel
+  (a dependency did not succeed) all exit 2. Scripts that treated exit 0
+  after `cmesh cancel` as normal need to accept 2.
+
 ## [1.2.1] - 2026-12-08
 
 **Security fixes.** No protocol or database changes; 1.2.0 workers, clients

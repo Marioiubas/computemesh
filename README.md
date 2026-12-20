@@ -193,7 +193,7 @@ JOBS  3
   3    echo attempt $CMESH_ATT… [####################]    0/3        0      3      14ms
 
 $ cmesh job 3 --failed --output     # failures with their stderr tail
-$ cmesh wait 3                      # exit code 2 if any task failed
+$ cmesh wait 3                      # exit code 2 if any task failed or was cancelled
 $ cmesh cancel 3                    # drop pending tasks, kill running ones
 ```
 
