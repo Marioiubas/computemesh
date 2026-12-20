@@ -22,8 +22,8 @@ links no ComputeMesh code. It uses only bash and the Python 3 standard library.
 - **The pin:** the harness name is `computemesh tests/differential-rc6`, and
   `scenario.sha256` is taken from the Chronos rc.6 files
   (`~/intelligenceos/chronos/rust/differential/rc6/` by default,
-  `--chronos-scenarios` to override). Until those exist it reads `pending`;
-  `harness.py stamp` fills it in afterwards.
+  `--chronos-scenarios` to override; Chronos `a346710`, ADR-0056). If a file
+  is missing it reads `pending`, and `harness.py stamp` fills it in afterwards.
 - **Smoke mode** (`smoke.sh`, `harness.py run --local-src`): runs against a
   local cargo build to check the harness, without a candidate. It refuses to
   write anywhere but a folder named `_smoke`, writes `NOT-A-CANDIDATE.md`
@@ -137,9 +137,10 @@ A run's status means one of these things:
 
 ## Scenarios
 
-The names match the Chronos rc.5 files under `rust/differential/rc5/`
-(draft Marioiubas/chronos#4), which the rc.6 pin under `rust/differential/rc6/`
-is expected to carry over by name.
+The names match the Chronos rc.6 files under `rust/differential/rc6/`
+(ADR-0056, Chronos commit `a346710` on `proposed/computemesh-1.3.0-rc.5-differential`
+when this was written); they are the rc.5 names, one file each. If the pin
+moves before the campaign, rerun `harness.py stamp`.
 
 ### Batch
 
