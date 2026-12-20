@@ -1,0 +1,94 @@
+# Pre-release verification: builds every release target twice, from two
+# checkouts at different paths, with scripts/build-release.sh, and fails
+# unless both builds are byte-identical. The archives, their buildinfo and a
+# SHA256SUMS manifest are uploaded as workflow artifacts for independent
+# rebuilds to compare against. Nothing is tagged, released or published.
+name: Reproducible build
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "scripts/build-release.sh"
+      - "scripts/package_release.py"
+      - ".github/workflows/reproducible.yml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: reproduce (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: first
+      - uses: actions/checkout@v4
+        with:
+          path: elsewhere/second
+      - name: Build (first checkout)
+        run: sh first/scripts/build-release.sh ${{ matrix.target }} out-first
+      - name: Build (second checkout, another path)
+        run: sh elsewhere/second/scripts/build-release.sh ${{ matrix.target }} out-second
+      - name: Both builds must be byte-identical
+        run: |
+          cd out-first
+          for f in cmesh-*; do
+            a=$(sha256sum "$f" | cut -d' ' -f1)
+            b=$(sha256sum "../out-second/$f" | cut -d' ' -f1)
+            echo "$a  $f (second: $b)"
+            if [ "$a" != "$b" ]; then
+              echo "::error::$f differs between two builds of the same commit"
+              diff "$f" "../out-second/$f" || true
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repro-${{ matrix.target }}
+          path: out-first/*
+          if-no-files-found: error
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: repro-*
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum cmesh-*.tar.gz cmesh-*.zip > SHA256SUMS
+          cat SHA256SUMS
+          echo
+          grep -h '^binary_sha256\|^name\|^commit' *.buildinfo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
