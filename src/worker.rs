@@ -1481,12 +1481,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store =
             BlobStore::open_dir(dir.path().join("artifacts"), StoreConfig::default()).unwrap();
+        // One `tree` lock for both workspaces, as a worker has: the first
+        // one's cleanup removes the empty `task-0`/`job-1` directories, and
+        // without the shared lock that races the second one creating them
+        // (macOS CI saw `EINVAL` from `make_workspace`).
+        let tree: Arc<std::sync::Mutex<()>> = Arc::default();
         for keep in [false, true] {
             let ws = dir
                 .path()
                 .join(format!("workspaces/job-1/task-0/lease-{}", keep as u8));
             let (busy, tree): (Arc<std::sync::Mutex<()>>, Arc<std::sync::Mutex<()>>) =
-                (Arc::default(), Arc::default());
+                (Arc::default(), tree.clone());
             // Not under a changed umask: it is process-wide and would leak
             // into tests running in parallel. Any usual umask (022, 002)
             // gives 0755 or 0775, so 0700 shows the explicit chmod ran.
