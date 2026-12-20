@@ -166,9 +166,9 @@ These are for the owner. Nothing here is decided by this branch.
    - mandatory real Sandbox tests;
    - Linux, macOS and Windows CI;
    - independent verification of the binaries and of acceptance.
-2. **1.2.3**, the patched 1.2 maintenance release: approve its MSRV 1.89
-   (1.2.2 was 1.88), then independent review. If it is not accepted, 1.3
-   supersedes the 1.2 line.
+2. **1.2.3**, the patched 1.2 maintenance release, MSRV 1.89 (approved
+   2026-12-20): independent review, then release authorization. If it is
+   not accepted, 1.3 supersedes the 1.2 line.
 3. **Alpha 001**, through IntelligenceOS and Noetform Assurance, never this
    repository, and only after a replacement release is independently
    accepted:
