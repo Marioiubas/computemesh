@@ -88,4 +88,11 @@ steps against any binary. Expected results:
 | Version | Result |
 |---|---|
 | 1.2.1 | `RESULT: FAIL`: `wait` exits 0 |
-| 1.2.2 and later | `RESULT: PASS`: `wait` exits 2, reports `2 cancelled`, and no task process remains |
+| 1.2.2 candidate, 1.2.3 and later | `RESULT: PASS`: `wait` exits 2, reports `2 cancelled`, and no task process remains |
+
+## Checking a rollback to 1.2.1
+
+`scripts/check-db-rollback.sh <new cmesh> <old cmesh>` checks that a database
+written by the new binary still opens in the old one. It covers finished
+jobs, stored output, pending work and job numbering. For 1.2.3 against 1.2.1
+it must print `RESULT: PASS`, since both use database schema 3.

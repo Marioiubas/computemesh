@@ -3,7 +3,7 @@
 [![CI](https://github.com/Marioiubas/computemesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Marioiubas/computemesh/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/computemesh.svg)](https://crates.io/crates/computemesh)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
+![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)
 
 **Turn the computers you already own into one compute cluster for batch
 jobs.**
@@ -77,7 +77,7 @@ One binary, `cmesh`, for every role. Install it on each machine:
 # checked against the release's SHA-256, installed to ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/Marioiubas/computemesh/main/install.sh | sh
 
-# Any platform with Rust 1.88+
+# Any platform with Rust 1.89+
 cargo install --locked computemesh
 ```
 

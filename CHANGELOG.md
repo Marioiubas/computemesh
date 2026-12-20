@@ -8,36 +8,48 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
-## [1.2.2] - unreleased
+## [1.2.3] - unreleased
 
-Maintenance release. No protocol, database or flag changes; 1.2.1 workers,
-coordinators and databases work unchanged.
+Maintenance and security release, replacing the unpublished 1.2.2
+candidate. No protocol, database or flag changes; 1.2.1 workers,
+coordinators and databases work unchanged, and a 1.2.1 binary can still
+open a database 1.2.3 has used.
+
+### Security
+
+- **RUSTSEC-2026-0459 / CVE-2026-119375: bundled SQLite 3.50.2 → 3.54.1**
+  (rusqlite 0.37 → 0.41.1, libsqlite3-sys 0.35 → 0.39.1).
+  - **The flaw:** SQLite before 3.54.0 can return leftover process memory
+    when it opens a database together with a crafted `-wal` file whose page
+    size differs.
+  - **Exposure before this release:** ComputeMesh opens only its own
+    `state.db` and artifact `index.db`, in state directories it creates
+    `0700`. Exploiting the flaw needed write access to those directories.
+  - **No source changes.** The database schema stays at 3.
 
 ### Fixed
 
 - **`cmesh wait` and `submit --wait` exit 2 for a job a user cancelled.**
-  They exited 0, so a script or an evidence recorder counted cancelled work
-  as a success (found by Noetform's Alpha 001 acceptance case
-  `cancelled-workload-released-1.2.1`). Exit 0 now means every task
-  succeeded; a failed task, a `cmesh cancel` and a coordinator cancel
-  (a dependency did not succeed) all exit 2. Scripts that treated exit 0
-  after `cmesh cancel` as normal need to accept 2.
+  - **Before:** they exited 0, so a script or an evidence recorder counted
+    cancelled work as a success. Found by Noetform's Alpha 001 acceptance
+    case `cancelled-workload-released-1.2.1`.
+  - **Now:** exit 0 means every task succeeded. Each of these exits 2:
+    - a failed task;
+    - a `cmesh cancel`;
+    - a coordinator cancel (a dependency did not succeed).
+  - **Action for scripts:** any that treated exit 0 after `cmesh cancel` as
+    normal need to accept 2.
 
-### Security: known, not fixed in 1.2.2
+### Changed
 
-- **RUSTSEC-2026-0459 / CVE-2026-119375 (bundled SQLite 3.50.2).**
-  - SQLite before 3.54.0 can return leftover process memory when it opens a
-    database together with a crafted `-wal` file whose page size differs.
-  - 1.2.2 still bundles SQLite 3.50.2 (rusqlite 0.37). The only patched
-    bundled build, rusqlite 0.41, requires Rust 1.89, and this maintenance
-    release keeps the 1.88 minimum, so the fix ships in 1.3.
-  - Exposure: ComputeMesh opens only its own `state.db` (coordinator) and
-    artifact `index.db`, in state directories it creates `0700`. It never
-    opens a database or WAL file supplied by a user or a remote peer.
-    Exploiting this needs write access to those directories.
-  - Mitigation until 1.3: keep coordinator and worker state directories
-    private to the service account (the default), and do not copy database
-    files from untrusted sources into them.
+- **Building from source needs Rust 1.89 or newer** (1.88 before). The
+  patched rusqlite requires it. Pre-built binaries are unaffected.
+
+## [1.2.2] - never released
+
+An unpublished candidate with the cancellation exit fix above, but still
+bundling the affected SQLite 3.50.2. It was held back because of
+RUSTSEC-2026-0459 and replaced by 1.2.3.
 
 ## [1.2.1] - 2026-12-08
 
