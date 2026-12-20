@@ -48,7 +48,8 @@ take about three minutes.
 `.github/workflows/differential.yml` runs them once per scenario on Linux, for a pull request that changes the harness,
 `src/`, `Cargo.toml`, `Cargo.lock` or `build.rs`, and on demand (`workflow_dispatch`, with the number of runs as an
 input). A failing test fails the job. Whether the job passes or fails, `ci-bundle.sh` completes a bundle, and it is
-uploaded as the artifact `differential-RUN_ID-ATTEMPT` and kept for 90 days. The bundle holds:
+uploaded as the artifact `differential-RUN_ID-ATTEMPT` and kept for 30 days, or 90 days for a milestone or release
+run (a manual run with `milestone` set), subject to the repository's limit. The bundle holds:
 
 - the observation files, the coordinator and worker logs, and the harness's output;
 - `environment.json`, with commit SHAs, runner, kernel and toolchain;

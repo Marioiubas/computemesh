@@ -19,6 +19,11 @@ on:
         description: "Runs per scenario (CHRONOS_RUNS)"
         required: false
         default: "1"
+      milestone:
+        description: "A milestone or release run: keep the bundle 90 days instead of 30"
+        type: boolean
+        required: false
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -62,5 +67,7 @@ jobs:
         with:
           name: differential-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.harness.outputs.bundle }}
-          retention-days: 90
+          # 30 days by default; 90 for a milestone or release run (a manual run with `milestone` set), subject to the
+          # repository's own limit. Significant counterexamples are archived separately, in Chronos.
+          retention-days: ${{ github.event.inputs.milestone == 'true' && 90 || 30 }}
           if-no-files-found: error
