@@ -113,7 +113,7 @@ the failure semantics only change in backward-compatible ways.
 - Windows workers report their memory (`GlobalMemoryStatusEx`) instead of 0,
   so jobs that reserve memory can run on them without `--memory`.
 
-## [1.2.3] - unreleased
+## [1.2.3] - 2026-12-20
 
 Maintenance and security release on the 1.2 line (branch `release-1.2.3`),
 replacing the unpublished 1.2.2 candidate. It is 1.2.2's fix below plus
