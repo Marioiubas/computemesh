@@ -10,11 +10,16 @@ These are the observations of the full macOS campaign against the frozen candida
 - **Host:** macOS arm64. Linux is pending (no host).
 - **Bundles:** `~/intelligenceos/differential-observations/1.3.0-rc.6/` (outside the repo). `_smoke/` there is a local non-candidate build and is not part of this campaign.
 
+## Chronos verdicts
+
+`chronos compare` at Chronos `b056b64` (recorded in ADR-0056 §9, Chronos `5f41d3d`) gave 910 verdicts over the 39 runs: 362 agree, 6 reproduced (the `h4` orphans, as on rc.5), 4 discrepancies (all in `cancel-then-worker-kill`; see below), 473 not observable, 65 not exercised. Reports: `~/intelligenceos/differential-observations/1.3.0-rc.6/_chronos-compare-b056b64/`.
+
 ## Against rc.5
 
 - **`service-worker-kill-while-committing` (CM13-05):** 3/3 now give `replica_starts` 1, `service_restarts` 0, `unstarted_dispatches` 0, and `s3b-restart-bound` pass. On rc.5 the same runs gave `service_restarts` 1 and `s3b` fail, 3/3.
 - **Every other scenario** gives the same properties and measurements as rc.5.
 - **`h4-no-orphans` fails** in `service-worker-kill` (3/3), `worker-kill` (2/2) and `worker-loss-bound` (1/1), exactly as on rc.5.
+- **`cancel-then-worker-kill` is marked `success` by the harness, but Chronos finds 4 discrepancies there.** In both runs, n3 had no task process when it was killed at tick 61: `cmesh cancel` took about 800 ms to return, and its Aborts had already ended the tasks. The model predicts `h4-no-orphans` fail with 2 orphans; the runs saw 0. This is the known kind 2 harness timing error from rc.4 and rc.5 (ADR-0054 §6a), not a ComputeMesh result. Each run's entry now carries a note saying so.
 - **`service-commit-fails`:** all 3 runs observed the failed commit. None was inconclusive (rc.5's first 3 were, with the 8 s hold).
 
 | Scenario | success | inconclusive | failed |
@@ -46,8 +51,10 @@ These are the observations of the full macOS campaign against the frozen candida
 
 - **run-1** success: outcome `1:CCCCCC`; exit-code=pass, h2-published-matches-record=not_exercised, h3-acknowledged-survives-restart=not_exercised, h4-no-orphans=pass, i4-unique-leases=pass, i6-bounded-counters=pass, i7-no-requeue-after-cancel=pass; orphaned_runs=0, overlapping_tasks=0, reruns=0, restarts=0, runs_started=4, tasks_run=4, wait_exit_code=2
   - `cmesh wait` exit 2 (json-output.md: 2)
+  - note: worker n3 had no task process at its kill (tick 61): the cancel's Aborts landed first, so the model's predicted orphans cannot appear. Chronos's h4-no-orphans/orphaned_runs discrepancy here is the known kind 2 harness timing error (ADR-0054 §6a), not a ComputeMesh result
 - **run-2** success: outcome `1:CCCCCC`; exit-code=pass, h2-published-matches-record=not_exercised, h3-acknowledged-survives-restart=not_exercised, h4-no-orphans=pass, i4-unique-leases=pass, i6-bounded-counters=pass, i7-no-requeue-after-cancel=pass; orphaned_runs=0, overlapping_tasks=0, reruns=0, restarts=0, runs_started=4, tasks_run=4, wait_exit_code=2
   - `cmesh wait` exit 2 (json-output.md: 2)
+  - note: worker n3 had no task process at its kill (tick 61): the cancel's Aborts landed first, so the model's predicted orphans cannot appear. Chronos's h4-no-orphans/orphaned_runs discrepancy here is the known kind 2 harness timing error (ADR-0054 §6a), not a ComputeMesh result
 
 ## `publish-restart`
 
