@@ -294,6 +294,7 @@ mod tests {
             features: vec![],
             gpus: vec![],
             cpu_model: None,
+            broker: None,
         }
     }
 

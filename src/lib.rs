@@ -24,6 +24,7 @@ pub mod doctor;
 pub mod gpu;
 pub mod hardware;
 pub mod hub;
+pub mod isolation;
 pub mod persist;
 pub mod protocol;
 pub mod runtime;

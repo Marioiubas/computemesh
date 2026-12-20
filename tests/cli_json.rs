@@ -44,6 +44,7 @@ async fn mesh_with_worker() -> (Mesh, JoinHandle<anyhow::Result<()>>) {
         features: vec![],
         gpus: vec![],
         cpu_model: Some("Test CPU".into()),
+        broker: None,
     };
     let mut cfg = WorkerConfig::new(m.addr.to_string(), &m.fp, &m.creds.worker_token, info);
     cfg.heartbeat = Duration::from_millis(100);
@@ -100,6 +101,10 @@ async fn json_output_end_to_end() {
     assert_eq!(w["cpu_model"], "Test CPU");
     assert_eq!(w["tags"][0], "llama.cpp");
     assert!(w["token"].is_null());
+    assert!(
+        w["broker"].is_null(),
+        "a worker without --broker offers none"
+    );
     assert_eq!(status["jobs_omitted"], 0);
 
     // submit --wait: one document with the finished job; exit 0.

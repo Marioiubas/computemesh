@@ -995,7 +995,7 @@ impl Drop for PerIpSlot<'_> {
 }
 
 enum Role {
-    Worker(NodeInfo, Credential),
+    Worker(Box<NodeInfo>, Credential),
     Admin,
     /// A data connection; a worker's closes when its token is revoked.
     Data(Principal, Option<watch::Receiver<()>>),
@@ -1114,7 +1114,7 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
                     return Ok(());
                 }
             };
-            (version, Role::Worker(info, cred))
+            (version, Role::Worker(Box::new(info), cred))
         }
         Msg::HelloClient { version, token } => {
             if !token_eq(&token, &shared.creds.admin_token) {
@@ -1178,7 +1178,7 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
     }
 
     match role {
-        Role::Worker(info, cred) => serve_worker(shared, rd, wr, addr, info, cred).await,
+        Role::Worker(info, cred) => serve_worker(shared, rd, wr, addr, *info, cred).await,
         Role::Data(principal, revoked) => {
             let hub = shared.hub.clone();
             let leases: Arc<dyn Leases> = Arc::new(CoordLeases(shared));
@@ -2202,6 +2202,8 @@ mod tests {
             max_output_bytes: None,
             gpus: vec![],
             service: None,
+            isolation: Default::default(),
+            broker: None,
         };
         let mut r = crate::protocol::TaskResult::for_task(&task, "w".repeat(10_000));
         r.stdout_tail = "x".repeat(15 * 1024 * 1024);

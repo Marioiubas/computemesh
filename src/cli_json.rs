@@ -115,6 +115,16 @@ pub struct Worker {
     pub connected_secs: u64,
     /// The per-worker token it connected with; `null` for the shared token.
     pub token: Option<TokenOut>,
+    /// 1.3: the Sandbox broker this worker offers (`--isolation broker`
+    /// jobs whose policy digest matches can run on it); `null`: native
+    /// execution only.
+    pub broker: Option<BrokerOut>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BrokerOut {
+    pub contract: String,
+    pub policy_digest: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -344,6 +354,10 @@ impl From<&WorkerView> for Worker {
             completed: w.completed,
             failed: w.failed,
             connected_secs: w.connected_secs,
+            broker: w.info.broker.as_ref().map(|b| BrokerOut {
+                contract: b.contract.clone(),
+                policy_digest: b.policy_digest.clone(),
+            }),
             token: w.token.as_ref().map(|t| TokenOut {
                 id: t.id.clone(),
                 name: t.name.clone(),
@@ -448,6 +462,7 @@ mod tests {
                 mem_mb: 65536,
                 tags: vec!["cuda".into(), "llama.cpp".into()],
                 features: vec![],
+                broker: None,
                 gpus: vec![GpuInfo {
                     index: 0,
                     name: "RTX 4090".into(),

@@ -86,6 +86,12 @@ pub mod features {
     /// allocates ports, runs health checks and reports `ReplicaStatus`, so
     /// replicas may be placed on it.
     pub const SERVICES: &str = "services";
+    /// 1.3 execution backends: `JobSpec.isolation` / `JobSpec.broker` are
+    /// honoured (a broker job is placed only on a worker whose
+    /// `NodeInfo.broker` serves its policy). A coordinator without it would
+    /// drop the fields and run the job natively, so clients refuse to send
+    /// them to it.
+    pub const ISOLATION: &str = "isolation";
 
     /// Everything this build's coordinator supports.
     pub const ALL: &[&str] = &[
@@ -97,6 +103,7 @@ pub mod features {
         WORKER_TOKENS,
         DEPENDENCIES,
         SERVICES,
+        ISOLATION,
     ];
 }
 
@@ -181,6 +188,10 @@ pub struct NodeInfo {
     /// Absent when unknown and from older workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_model: Option<String>,
+    /// 1.3: the Sandbox broker on this host, as the worker probed it
+    /// (`broker capabilities`). Absent: the worker runs no broker jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<crate::isolation::BrokerInfo>,
 }
 
 impl NodeInfo {
@@ -243,6 +254,10 @@ impl NodeInfo {
         }
         if let Some(m) = &mut self.cpu_model {
             truncate_in_place(m, MAX_CPU_MODEL);
+        }
+        if self.broker.as_ref().is_some_and(|b| !b.usable()) {
+            self.broker = None;
+            changed.push("unusable broker claim dropped".into());
         }
         (!changed.is_empty()).then(|| changed.join(", "))
     }
@@ -381,6 +396,17 @@ pub struct JobSpec {
     /// is cancelled (`cmesh service stop`). Needs the `services` feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<ServiceSpec>,
+    /// 1.3: where tasks run (default `native`). Needs the `isolation`
+    /// feature for anything else.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::isolation::Isolation::is_native"
+    )]
+    pub isolation: crate::isolation::Isolation,
+    /// 1.3: what a `broker` job's tasks may use from the worker host's
+    /// broker policy (required for `broker`, refused otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<crate::isolation::BrokerGrants>,
 }
 
 /// Most replicas one service may have.
@@ -607,12 +633,22 @@ pub struct TaskSpec {
     /// 1.3: this assignment is a replica of a service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<ServiceSpec>,
+    /// 1.3: the job's execution backend.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::isolation::Isolation::is_native"
+    )]
+    pub isolation: crate::isolation::Isolation,
+    /// 1.3: the job's broker grants (for `broker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<crate::isolation::BrokerGrants>,
 }
 
 impl TaskSpec {
-    /// Does this task run in its own workspace (it has inputs or outputs)?
+    /// Does this task run in its own workspace (it has inputs or outputs,
+    /// or runs under the broker, which needs a directory of its own)?
     pub fn uses_workspace(&self) -> bool {
-        self.inputs.is_some() || !self.collect.is_empty()
+        self.inputs.is_some() || !self.collect.is_empty() || !self.isolation.is_native()
     }
 }
 
@@ -1141,6 +1177,7 @@ mod tests {
             features: vec![],
             gpus: vec![],
             cpu_model: None,
+            broker: None,
         };
         let what = n.sanitize_claims(32).expect("changes reported");
         assert!(what.contains("slots"), "{what}");
@@ -1197,6 +1234,8 @@ mod tests {
             after: vec![],
             inputs_from: vec![],
             service: None,
+            isolation: Default::default(),
+            broker: None,
         }
     }
 

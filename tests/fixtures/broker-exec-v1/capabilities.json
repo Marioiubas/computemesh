@@ -1,0 +1,12 @@
+{
+  "version": "broker.exec/v1",
+  "contract_versions": ["broker.exec/v1"],
+  "broker_version": "0.1.0",
+  "backend": "macos-seatbelt",
+  "isolation": ["broker"],
+  "os": "macos",
+  "arch": "aarch64",
+  "layers": [{"name": "seatbelt", "ok": true, "required": true}],
+  "limits": {"wall_secs": "session", "cpu_secs": "per_process", "file_size_bytes": "per_process", "open_files": "per_process", "memory_bytes": "unsupported", "processes": "unsupported", "gpus": "unsupported"},
+  "policy_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

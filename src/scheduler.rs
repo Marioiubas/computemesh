@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::isolation::Isolation;
 use crate::protocol::{
     features, is_reserved_env, Digest, GpuInfo, JobId, JobSpec, JobView, Lease, Msg, NodeInfo,
     Probe, ReplicaState, TaskResult, TaskSpec, TaskStatus, TaskView, WorkerId, MAX_DEPENDENCIES,
@@ -653,6 +654,37 @@ fn validate_new(spec: &JobSpec) -> Result<Vec<i64>, String> {
             }
         }
     }
+    match (spec.isolation, &spec.broker) {
+        (Isolation::Native, Some(_)) => {
+            return Err("broker grants (--broker-*) need --isolation broker".into());
+        }
+        (Isolation::Native, None) => {}
+        (Isolation::Broker, None) => {
+            return Err(
+                "--isolation broker needs --broker-policy (from `broker capabilities`)".into(),
+            );
+        }
+        (Isolation::Broker, Some(g)) => {
+            g.validate()?;
+            if spec.cwd.is_some() {
+                return Err("broker tasks run in their own workspace; --cwd cannot be used".into());
+            }
+            if spec.service.is_some() {
+                // Replicas restart, take ports and are health-checked from
+                // the worker: none of that is defined for `broker exec`
+                // yet. Refused rather than run in a weaker tier.
+                return Err("services cannot run under --isolation broker yet".into());
+            }
+            if spec.gpus > 0 {
+                return Err(
+                    "the broker does not isolate GPUs: a broker job cannot reserve them (--gpus)"
+                        .into(),
+                );
+            }
+            // What Sandbox's broker would refuse on every attempt.
+            crate::isolation::check_request_bounds(&spec.command, &spec.env)?;
+        }
+    }
     validate(spec)
 }
 
@@ -665,6 +697,24 @@ fn node_eligible(n: &NodeInfo, spec: &JobSpec) -> bool {
         && (!spec.uses_artifacts() || n.has_feature(features::ARTIFACTS))
         && (spec.gpus == 0 || gpus_fitting(n, spec) >= spec.gpus as usize)
         && (spec.service.is_none() || n.has_feature(features::SERVICES))
+        && isolation_served(n, spec)
+}
+
+/// The worker runs the job's isolation tier (1.3): any worker runs
+/// `native`; `broker` needs a broker serving the job's policy digest, and
+/// a workspace (the `artifacts` feature). Never a weaker tier.
+fn isolation_served(n: &NodeInfo, spec: &JobSpec) -> bool {
+    match spec.isolation {
+        Isolation::Native => true,
+        Isolation::Broker => {
+            n.has_feature(features::ARTIFACTS)
+                && spec
+                    .broker
+                    .as_ref()
+                    .zip(n.broker.as_ref())
+                    .is_some_and(|(g, b)| b.serves(g))
+        }
+    }
 }
 
 /// Human-readable GPU requirement of `spec`, e.g. `2 gpus with 16000 MiB
@@ -727,6 +777,18 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
     if spec.uses_artifacts() && !workers.iter().any(|n| n.has_feature(features::ARTIFACTS)) {
         reasons.push(NEEDS_ARTIFACTS.into());
     }
+    if !spec.isolation.is_native() && !workers.iter().any(|n| isolation_served(n, spec)) {
+        let digest = spec
+            .broker
+            .as_ref()
+            .map(|g| g.policy_digest.as_str())
+            .unwrap_or("?");
+        reasons.push(format!(
+            "needs {} isolation with broker policy {digest}: no connected worker offers it \
+             (start one with `cmesh worker --broker <path>`; `cmesh workers` shows each policy)",
+            spec.isolation.as_str()
+        ));
+    }
     if spec.gpus > 0 {
         let best = workers
             .iter()
@@ -762,6 +824,9 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
         }
         if spec.gpus > 0 {
             want.push(gpu_want(spec));
+        }
+        if !spec.isolation.is_native() {
+            want.push(format!("{} isolation", spec.isolation.as_str()));
         }
         reasons.push(format!(
             "no single connected worker has all of: {}",
@@ -1517,6 +1582,8 @@ impl Scheduler {
                         max_output_bytes: spec.max_output_bytes,
                         gpus,
                         service: spec.service.clone(),
+                        isolation: spec.isolation,
+                        broker: spec.broker.clone(),
                     },
                 });
             }
@@ -1826,6 +1893,7 @@ mod tests {
             features: vec![],
             gpus: vec![],
             cpu_model: None,
+            broker: None,
         }
     }
 
@@ -1870,6 +1938,8 @@ mod tests {
             after: vec![],
             inputs_from: vec![],
             service: None,
+            isolation: Default::default(),
+            broker: None,
         }
     }
 

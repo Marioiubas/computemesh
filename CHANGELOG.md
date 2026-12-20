@@ -15,6 +15,11 @@ the failure semantics only change in backward-compatible ways.
   succeeded, so scripts and evidence recorders no longer count cancelled
   work as a success. Jobs the coordinator cancelled (a dependency failed)
   already exited 2.
+- **Database schema 4: no downgrade to 1.2.** The schema has no new tables;
+  the version bump makes 1.0-1.2 refuse a 1.3 database instead of replaying
+  broker jobs as native ones. Back up the state directory before upgrading
+  if you may need to roll back.
+- **Task workspaces are created `0700`** whatever the worker's umask.
 
 ### Added
 
@@ -65,6 +70,26 @@ the failure semantics only change in backward-compatible ways.
   - the `TaskView.replica` and `TaskView.endpoint` fields
 
   Older clients, coordinators and workers are unaffected.
+- **Execution backends (`isolation` feature).** `cmesh submit --isolation
+  broker --broker-policy sha256:… [--broker-network ID]...
+  [--broker-credential NAME]... [--broker-mcp NAME]...` runs a job's tasks
+  through Sandbox's `broker exec` (contract `broker.exec/v1`): an OS
+  sandbox whose only way out is the broker's proxy, with credentials
+  injected by the broker, under the worker host's broker policy, which the
+  job names by digest and can only narrow. `cmesh worker --broker PATH`
+  probes the broker at start (refusing to start if it is unusable) and
+  reports its policy digest; `cmesh workers` shows it. A broker job is
+  placed only on a worker serving its digest, waits otherwise, and never
+  runs natively. Broker jobs cannot reserve GPUs, cannot set `--cwd`, and
+  need a 1.3 coordinator (the CLI and the `Client` library both refuse to
+  send one to an older coordinator). A broker job whose request the broker
+  would always refuse (a command over 4096 bytes, more than 124 environment
+  variables, environment names outside `[A-Za-z0-9_]` or that look like
+  secrets) is refused at submit. A broker task without `--timeout` is ended
+  after 24 hours. `--broker` refuses to start when the worker's workspaces
+  directory is group- or world-writable or inside a git repository, and the
+  worker re-probes the broker on every reconnect. See
+  [ADR 0003](docs/decisions/0003-execution-backends.md).
 
 ### Fixed
 

@@ -161,6 +161,7 @@ the checks. Check names and details are for people.
 | `completed`, `failed` | integer | Task attempts finished since it connected |
 | `connected_secs` | integer | |
 | `token` | `{id, name}` \| null | The per-worker token it joined with; null for the shared token |
+| `broker` | `{contract, policy_digest}` \| null | The Sandbox broker the worker offers for `--isolation broker` jobs; null: native execution only |
 
 ### Gpu
 

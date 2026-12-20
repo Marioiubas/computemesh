@@ -269,6 +269,8 @@ mod tests {
             collect: vec![],
             max_output_bytes: None,
             gpus: vec![],
+            isolation: Default::default(),
+            broker: None,
             service: Some(ServiceSpec {
                 port: true,
                 health: None,

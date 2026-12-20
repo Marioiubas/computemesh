@@ -58,6 +58,7 @@ fn node(name: &str, slots: u32, tags: &[&str]) -> NodeInfo {
         features: vec![],
         gpus: vec![],
         cpu_model: None,
+        broker: None,
     }
 }
 
@@ -94,6 +95,8 @@ fn job(command: &str, n: i64) -> JobSpec {
         after: vec![],
         inputs_from: vec![],
         service: None,
+        isolation: Default::default(),
+        broker: None,
     }
 }
 
@@ -1287,6 +1290,45 @@ async fn coordinator_1_1() -> (
         }
     });
     (addr, fp, submits, tmp)
+}
+
+/// C1 (1.3): the library refuses a broker job before sending it to a
+/// coordinator that does not know execution backends, which would drop the
+/// isolation fields and run the tasks natively, as the worker's user.
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_jobs_are_never_sent_to_a_coordinator_without_isolation() {
+    let (addr, fp, submits, _tmp) = coordinator_1_1().await;
+    let mut c = Client::connect(&addr.to_string(), &fp, "token")
+        .await
+        .unwrap();
+    assert!(!c.supports(features::ISOLATION));
+    let mut j = job("true", 1);
+    j.isolation = computemesh::isolation::Isolation::Broker;
+    j.broker = Some(computemesh::isolation::BrokerGrants {
+        policy_digest: format!("sha256:{}", "a".repeat(64)),
+        ..Default::default()
+    });
+    let e = c.submit(j.clone()).await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("does not support execution backends"),
+        "{e:#}"
+    );
+    // Through the idempotent path too.
+    assert!(c.submit_with_id(j, Some("k".into())).await.is_err());
+    // Services likewise: an older coordinator would run each replica once.
+    let mut s = job("true", 1);
+    s.service = Some(computemesh::protocol::ServiceSpec {
+        port: false,
+        health: None,
+        max_backoff_secs: 300,
+    });
+    let e = c.submit(s).await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("does not support services"),
+        "{e:#}"
+    );
+    assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(c.submit(job("true", 1)).await.unwrap(), (7, 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
