@@ -118,8 +118,9 @@ SCENARIOS = {
         kind="service", file="service-commit-fails.json", workers=["n2", "n3"], slots=2, replicas=2,
         held="commit-fails", durable_fsync=True, time_mapping=HELD_TIME_MAPPING,
         fault_text="rc.5's failed commit: workers n2 and n3, two slots each, two replicas; SQLite's write lock is "
-                   "held on state.db while both workers join and the replicas are dispatched, and kept for 8 s, past "
-                   "ComputeMesh's 5 s busy timeout, so the start records' commit fails (and its 1 s retries while "
+                   "held on state.db while both workers join and the replicas are dispatched, and kept for 12 s, past "
+                   "the persister's two 5 s busy waits (the group commit, then the batch alone), so the start records' "
+                   "commit fails (and its 1 s retries while "
                    "the lock is held); the lock is released and the records commit; once both replicas are ready, "
                    "kill -9 of slot 0's replica process, then (once ready again) of slot 1's"),
     "service-worker-kill-while-committing": dict(
@@ -1156,14 +1157,16 @@ def run_held(run, s, mon, svc_args, facts, faults, inconclusive, killed_worker_p
             release()
 
         elif variant == "commit-fails":
-            # Past ComputeMesh's 5 s busy timeout the start records' commit fails; rc.5 then starts nothing, counts
-            # nothing and retries the slot after 1 s.
-            sleep_until(lock_dispatch + 8)
+            # The persister waits 5 s (busy timeout) on the group commit, then retries each batch on its own for
+            # another 5 s; only then does the start records' commit fail. rc.5 then starts nothing, counts nothing
+            # and dispatches the slot again 1 s later. 12 s under the lock covers both waits.
+            sleep_until(lock_dispatch + 12)
             facts["replica_started_under_lock"] = starts_count(run) > 0
             facts["assign_logged_under_lock"] = assign_logged(run, jid)
             log = open(os.path.join(run.work, "coordinator.log"), errors="replace").read()
             failed = ANSI.sub("", log).count("cannot commit replica start records")
             facts["failed_start_record_commits_logged"] = failed
+            facts["failed_group_commits_logged"] = ANSI.sub("", log).count("group commit failed")
             if not failed:
                 inconclusive.append("no start-record commit failed while the lock was held")
             release()
