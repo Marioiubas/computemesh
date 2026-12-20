@@ -43,8 +43,12 @@ fn broker_required() -> bool {
 }
 
 fn node() -> NodeInfo {
+    node_named("sandboxed")
+}
+
+fn node_named(name: &str) -> NodeInfo {
     NodeInfo {
-        name: "sandboxed".into(),
+        name: name.into(),
         os: "test".into(),
         arch: "test".into(),
         cpus: 2,
@@ -84,6 +88,24 @@ async fn wait_done(c: &mut Client, id: JobId) -> JobView {
     }
 }
 
+/// Processes whose command line contains `marker` (the sandboxed command,
+/// its shell and the `broker exec` client all carry it).
+fn procs(marker: &str) -> usize {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", marker])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().count()
+}
+
+async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn last_error(c: &mut Client, id: JobId) -> String {
     let (_, tasks, _) = c.job_tasks(id, false, false, None).await.unwrap();
     tasks[0]
@@ -103,10 +125,19 @@ fn capabilities_digest(bin: &Path) -> String {
     v["policy_digest"].as_str().unwrap().to_string()
 }
 
-/// One test (the broker's home is process-wide): a broker job runs in its
-/// workspace and its outputs are collected; it cannot write outside it;
-/// its environment arrives through the request; a stale policy digest is
-/// never placed; the timeout ends it.
+/// One test (the broker's home is process-wide):
+/// 0. with only a native worker, a broker job waits (never runs natively),
+///    and runs on the broker worker once one joins;
+/// 1. outputs are collected from the sandboxed workspace;
+/// 2. it cannot write outside it;
+/// 3. its environment arrives through the request;
+/// 4. a job authorised against another policy is never placed;
+/// 5. the timeout ends it, leaving no process behind;
+/// 6. cancelling ends it and its whole process tree (a detached grandchild
+///    included), and outputs it wrote before the cancel are never
+///    published (the lease is over);
+/// 7. a broker that breaks after its worker registered makes broker tasks
+///    fail; they never run natively.
 #[tokio::test(flavor = "multi_thread")]
 async fn broker_jobs_run_sandboxed_end_to_end() {
     let Some(bin) = broker_bin() else {
@@ -133,6 +164,41 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
         c.credentials().clone(),
     );
     tokio::spawn(c.run());
+    let mut client = Client::connect(&addr, &fp, &creds.admin_token)
+        .await
+        .unwrap();
+
+    // 0. Isolation unavailable: only a native worker is connected. The
+    //    broker job waits, with a reason, instead of running natively.
+    let ntmp = tempfile::Builder::new()
+        .prefix("cmn.")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut ncfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, node_named("native-only"));
+    ncfg.heartbeat = Duration::from_millis(100);
+    ncfg.state_dir = Some(ntmp.path().to_path_buf());
+    tokio::spawn(worker::run(ncfg));
+    let mut waiting = None;
+    for _ in 0..50 {
+        let (workers, _, _) = client.status().await.unwrap();
+        if !workers.is_empty() {
+            let (id, _) = client.submit(job("true", &digest)).await.unwrap();
+            waiting = Some(id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let waiting = waiting.expect("the native worker never joined");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let v = client.job(waiting).await.unwrap();
+    assert!(!v.finished && v.running == 0, "ran without a broker: {v:?}");
+    assert!(
+        v.blocked_reasons
+            .iter()
+            .any(|r| r.contains("broker isolation")),
+        "{v:?}"
+    );
+
     let wtmp = tempfile::Builder::new()
         .prefix("cmw.")
         .tempdir_in("/tmp")
@@ -142,9 +208,10 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
     cfg.state_dir = Some(wtmp.path().to_path_buf());
     cfg.broker = Some(bin.clone());
     tokio::spawn(worker::run(cfg));
-    let mut client = Client::connect(&addr, &fp, &creds.admin_token)
-        .await
-        .unwrap();
+    let v = wait_done(&mut client, waiting).await;
+    assert_eq!(v.succeeded, 1, "{}", last_error(&mut client, waiting).await);
+    let (_, tasks, _) = client.job_tasks(waiting, false, false, None).await.unwrap();
+    assert_eq!(tasks[0].worker.as_deref(), Some("sandboxed"));
 
     // 1. Outputs are collected from the sandboxed workspace.
     let mut j = job("mkdir out && echo sandboxed > out/x", &digest);
@@ -191,14 +258,108 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
     );
     client.cancel(id).await.unwrap();
 
-    // 5. The timeout ends the sandboxed task.
-    let mut j = job("sleep 60", &digest);
+    // 5. The timeout ends the sandboxed task, and nothing is left running.
+    let marker = format!("sleep 66{}", std::process::id() % 1000 + 1000);
+    let mut j = job(&marker, &digest);
     j.timeout_secs = Some(2);
     let t = Instant::now();
     let (id, _) = client.submit(j).await.unwrap();
     let v = wait_done(&mut client, id).await;
     assert_eq!(v.failed, 1);
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    wait_until("no process outlives the timeout", || procs(&marker) == 0).await;
+
+    // 6. Cancelling a running broker task ends it, leaves no process, and
+    //    the outputs it wrote are never published.
+    let marker = format!("sleep 77{}", std::process::id() % 1000 + 1000);
+    // A tree: a detached grandchild (its parent subshell exits at once), a
+    // background child and a foreground one.
+    let mut j = job(
+        &format!(
+            "mkdir -p out && echo stale > out/r.txt && ({marker} &) ; {marker} & {marker}; wait"
+        ),
+        &digest,
+    );
+    j.collect = vec!["out/*".into()];
+    j.timeout_secs = None;
+    let (id, _) = client.submit(j).await.unwrap();
+    // The three sleeps (plus the shell and broker client naming them).
+    wait_until("the task tree is running in the sandbox", || {
+        procs(&marker) >= 3
+    })
+    .await;
+    client.cancel(id).await.unwrap();
+    let v = wait_done(&mut client, id).await;
+    assert_eq!(v.cancelled, 1, "{v:?}");
+    wait_until("no process outlives the cancel", || procs(&marker) == 0).await;
+    let (_, tasks, _) = client.job_tasks(id, false, false, None).await.unwrap();
+    assert!(
+        tasks[0]
+            .last
+            .as_ref()
+            .and_then(|r| r.outputs.as_ref())
+            .is_none(),
+        "a cancelled lease published outputs: {:?}",
+        tasks[0].last
+    );
+
+    // 7. Isolation becomes unavailable after registration: a worker whose
+    //    broker worked when it joined (it advertised the policy) loses it.
+    //    Its broker tasks fail; none runs natively (a native run could
+    //    create the marker outside any workspace).
+    let fragile_dir = tempfile::Builder::new()
+        .prefix("cmf.")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let real_dir = bin.parent().unwrap();
+    for f in ["broker", "brokerd", "broker-sandbox-shim"] {
+        std::os::unix::fs::symlink(real_dir.join(f), fragile_dir.path().join(f)).unwrap();
+    }
+    let fragile_bin = fragile_dir.path().join("broker");
+    let ftmp = tempfile::Builder::new()
+        .prefix("cmf.")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut fnode = node_named("fragile");
+    fnode.tags = vec!["fragile".into()];
+    let mut fcfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, fnode);
+    fcfg.heartbeat = Duration::from_millis(100);
+    fcfg.state_dir = Some(ftmp.path().to_path_buf());
+    fcfg.broker = Some(fragile_bin.clone());
+    tokio::spawn(worker::run(fcfg));
+    let mut joined = false;
+    for _ in 0..100 {
+        let (workers, _, _) = client.status().await.unwrap();
+        if workers
+            .iter()
+            .any(|w| w.info.name == "fragile" && w.info.broker.is_some())
+        {
+            joined = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(joined, "the fragile worker never advertised its broker");
+    // Now the broker breaks: the binary is replaced by one that fails.
+    std::fs::remove_file(&fragile_bin).unwrap();
+    std::fs::write(&fragile_bin, "#!/bin/sh\necho broken >&2\nexit 70\n").unwrap();
+    std::fs::set_permissions(
+        &fragile_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let native_marker = format!("/tmp/cmesh-native-fallback-{}", std::process::id());
+    let mut j = job(&format!("touch {native_marker}"), &digest);
+    j.require_tags = vec!["fragile".into()];
+    let (id, _) = client.submit(j).await.unwrap();
+    let v = wait_done(&mut client, id).await;
+    assert_eq!(v.failed, 1, "{v:?}");
+    let (_, tasks, _) = client.job_tasks(id, false, false, None).await.unwrap();
+    assert_eq!(tasks[0].worker.as_deref(), Some("fragile"));
+    assert!(
+        !Path::new(&native_marker).exists(),
+        "a broker task ran natively after its broker broke"
+    );
 }
 
 /// A worker told to use a broker that is not there does not start: it never

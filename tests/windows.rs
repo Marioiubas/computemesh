@@ -311,3 +311,37 @@ async fn worker_disconnect_kills_running_process_trees() {
     doomed.abort();
     assert_tree_dead(&files).await;
 }
+
+/// Windows has no broker backend: a worker told to use one refuses to start
+/// rather than run broker work (or anything) without the isolation the
+/// operator asked for. Native execution is never a fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_with_a_broker_refuses_to_start_on_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let broker = tmp.path().join("broker.exe");
+    std::fs::write(&broker, b"not a broker").unwrap();
+    let info = NodeInfo {
+        name: "win-broker".into(),
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        cpus: 1,
+        slots: 1,
+        mem_mb: 0,
+        tags: vec![],
+        features: vec![],
+        gpus: vec![],
+        cpu_model: None,
+        broker: None,
+    };
+    let mut cfg = WorkerConfig::new("127.0.0.1:9", "0".repeat(64), "t".repeat(32), info);
+    cfg.state_dir = Some(tmp.path().join("state"));
+    cfg.broker = Some(broker);
+    let r = tokio::time::timeout(Duration::from_secs(20), worker::run(cfg))
+        .await
+        .expect("the worker must refuse to start, not keep retrying");
+    let e = format!(
+        "{:#}",
+        r.expect_err("a Windows worker started with --broker")
+    );
+    assert!(e.contains("not available on this OS"), "{e}");
+}

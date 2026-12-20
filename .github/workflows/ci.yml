@@ -74,3 +74,63 @@ jobs:
       # Full suite: unit tests plus tests/windows.rs, the end-to-end
       # process-tree (Job Object) tests. tests/mesh.rs is Unix-only.
       - run: cargo test
+
+  # The acceptance runner must never report PASS on a failed or skipped
+  # run. Fault-injection regression tests; no build needed.
+  broker-acceptance-script:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/test-broker-acceptance.sh
+
+  # Mandatory: builds the pinned Sandbox revision and runs the broker
+  # integration tests against its real broker, brokerd and shim in required
+  # mode (a missing component or a skipped test fails the job). Windows has
+  # no broker backend; there tests/windows.rs checks that --broker is refused.
+  broker:
+    name: broker (${{ matrix.os }}, Sandbox ${{ matrix.sandbox }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        # The Sandbox revision ComputeMesh is tested against. Changing it is
+        # a reviewed edit (docs/COMPUTEMESH_MASTER_ROADMAP.md records it).
+        sandbox: [1893840fd026b0ca6aa4eeb0f8e6831f9f090c85]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Marioiubas/sandbox
+          ref: ${{ matrix.sandbox }}
+          path: sandbox
+      - name: Sandbox revision is the pinned one
+        run: test "$(git -C sandbox rev-parse HEAD)" = "${{ matrix.sandbox }}"
+      - name: Install bubblewrap (Linux backend)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap build-essential cmake
+          # Ubuntu 23.10+ gates unprivileged user namespaces behind AppArmor;
+          # grant them to the system bwrap only, as Sandbox's installer does.
+          gate=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -f "$gate" ] && [ "$(cat "$gate")" = "1" ]; then
+            sudo install -m 0644 sandbox/code/packaging/apparmor/broker-bwrap /etc/apparmor.d/broker-bwrap
+            sudo apparmor_parser -r /etc/apparmor.d/broker-bwrap
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            sandbox/code -> target
+      - name: Build Sandbox (its pinned toolchain, rust-toolchain.toml)
+        working-directory: sandbox/code
+        run: cargo build --workspace --bins --locked
+      - name: Sandbox reports a usable backend
+        run: sandbox/code/target/debug/broker capabilities
+      - name: Acceptance runner regression tests
+        run: sh scripts/test-broker-acceptance.sh
+      - name: Broker integration tests (required mode)
+        run: sh scripts/broker-acceptance.sh "$GITHUB_WORKSPACE/sandbox/code/target/debug/broker"

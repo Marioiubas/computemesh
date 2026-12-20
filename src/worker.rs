@@ -280,6 +280,15 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
     // start (fail closed); its policy digest is what broker jobs match on.
     cfg.info.broker = None;
     if let Some(bin) = cfg.broker.clone() {
+        // No broker backend exists off Unix: refuse before running anything
+        // the operator named, rather than discover it later per task.
+        if cfg!(not(unix)) {
+            anyhow::bail!(
+                "--broker {}: broker isolation is not available on this OS; \
+                 broker jobs are never run natively instead",
+                bin.display()
+            );
+        }
         if cfg.state_dir.is_none() {
             anyhow::bail!("--broker needs a state directory for task workspaces");
         }
