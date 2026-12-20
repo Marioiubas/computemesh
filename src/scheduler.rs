@@ -52,6 +52,24 @@ pub const NEEDS_ARTIFACTS: &str =
 /// against a command that reliably crashes the machine running it.
 pub const MAX_LOSSES: u32 = 5;
 
+/// How long a service replica whose start record could not be committed
+/// waits before it is dispatched again (CM13-04).
+pub const UNSTARTED_RETRY: Duration = Duration::from_secs(1);
+
+/// What [`Scheduler::unstarted`] did with a dispatch that was never sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unstarted {
+    /// The job was cancelled meanwhile: the slot is released. `finished`
+    /// is true if that finished the job.
+    Released { finished: bool },
+    /// The replica goes back to pending and is dispatched again after
+    /// [`UNSTARTED_RETRY`].
+    Retry,
+    /// The lease is no longer current (worker lost, slot dispatched again):
+    /// nothing changed.
+    Stale,
+}
+
 /// A service replica that ran at least this long before exiting is
 /// restarted after the shortest wait; shorter runs double the wait.
 pub const STABLE_RUN: Duration = Duration::from_secs(60);
@@ -974,6 +992,71 @@ impl Scheduler {
     /// should run [`Self::schedule`] then.
     pub fn next_restart_due(&self) -> Option<Instant> {
         self.delayed.first().map(|&(at, _, _)| at)
+    }
+
+    /// Undoes the dispatch of a service replica under `lease` on `worker`
+    /// whose `Assign` was never sent (CM13-04): the worker never started it,
+    /// so no counter changes.
+    ///
+    /// - If the job was cancelled meanwhile, the slot is released, as the
+    ///   worker's abort report would have done.
+    /// - Otherwise, if `retry` (its start record could not be committed),
+    ///   the replica goes back to pending behind [`UNSTARTED_RETRY`].
+    ///
+    /// Anything else, including a lease that is no longer current, is
+    /// [`Unstarted::Stale`] and changes nothing.
+    pub fn unstarted(
+        &mut self,
+        worker: WorkerId,
+        job: JobId,
+        slot: usize,
+        lease: Lease,
+        retry: bool,
+    ) -> Unstarted {
+        let key = (job, slot);
+        let Some(w) = self.workers.get_mut(&worker) else {
+            return Unstarted::Stale;
+        };
+        if !w.inflight.get(&key).is_some_and(|f| f.lease == lease) {
+            return Unstarted::Stale;
+        }
+        let Some(j) = self.jobs.get_mut(&job) else {
+            return Unstarted::Stale;
+        };
+        if j.spec.service.is_none() {
+            return Unstarted::Stale;
+        }
+        let Some(t) = j.tasks.get(slot) else {
+            return Unstarted::Stale;
+        };
+        if t.worker != Some(worker) || t.lease != lease {
+            return Unstarted::Stale;
+        }
+        let outcome = match t.status {
+            TaskStatus::Cancelled => {
+                w.release(key);
+                j.unhold(slot);
+                Unstarted::Released {
+                    finished: j.mark_finished_if_done(),
+                }
+            }
+            TaskStatus::Running if retry => {
+                w.release(key);
+                j.unhold(slot);
+                let t = &mut j.tasks[slot];
+                t.replica = None;
+                t.endpoint = None;
+                j.set_status(slot, TaskStatus::Pending);
+                self.delayed
+                    .insert((Instant::now() + UNSTARTED_RETRY, job, slot));
+                Unstarted::Retry
+            }
+            _ => Unstarted::Stale,
+        };
+        if outcome == (Unstarted::Released { finished: true }) {
+            self.settle(job);
+        }
+        outcome
     }
 
     /// Removes a worker, frees everything it held and puts its running tasks
@@ -2060,6 +2143,66 @@ mod tests {
     /// D-1 (Chronos rc.3 campaign): `restarts` counts every restart of a
     /// replica, including after a lost worker and after a coordinator
     /// restart, not only after the replica's own exits.
+    #[test]
+    fn unstarted_dispatches_free_their_slot_and_count_nothing() {
+        // The job is cancelled while the start record commits. Like any
+        // cancelled-but-alive task, the job is finished at once; the
+        // worker's slot is freed when the dispatch is undone.
+        let mut s = Scheduler::new();
+        let (id, _) = s.submit(service(1)).unwrap();
+        s.add_worker(1, service_node("a", 1));
+        let a = s.schedule().pop().unwrap();
+        let (slot, lease) = (a.task.slot, a.task.lease);
+        let aborts = s.cancel(id).unwrap();
+        assert_eq!(aborts.len(), 1, "the worker is told, and ignores it");
+        assert!(s.job(id).unwrap().is_finished());
+        assert_eq!(s.worker(1).unwrap().inflight.len(), 1);
+        assert_eq!(
+            s.unstarted(1, id, slot, lease, false),
+            Unstarted::Released { finished: false }
+        );
+        assert_eq!(s.worker(1).unwrap().inflight.len(), 0);
+        assert_eq!(s.unstarted(1, id, slot, lease, false), Unstarted::Stale);
+
+        // The start record could not be committed: back to pending, retried
+        // later, and no restart is counted.
+        let mut s = Scheduler::new();
+        let (id, _) = s.submit(service(1)).unwrap();
+        s.add_worker(1, service_node("a", 1));
+        let a = s.schedule().pop().unwrap();
+        // Committed, still current: nothing to undo.
+        assert_eq!(s.unstarted(1, id, 0, a.task.lease, false), Unstarted::Stale);
+        assert_eq!(s.unstarted(1, id, 0, a.task.lease, true), Unstarted::Retry);
+        let j = s.job(id).unwrap();
+        assert_eq!(j.tasks[0].status, TaskStatus::Pending);
+        assert_eq!(j.view().restarts, 0);
+        assert!(s.schedule().is_empty(), "retried only after the delay");
+        assert!(s.next_restart_due().is_some());
+        let entry = s.delayed.pop_first().unwrap();
+        s.delayed.insert((Instant::now(), entry.1, entry.2));
+        let again = s.schedule().pop().unwrap();
+        assert!(again.task.lease > a.task.lease, "a new lease");
+        // The old lease is fenced.
+        assert_eq!(s.unstarted(1, id, 0, a.task.lease, true), Unstarted::Stale);
+
+        // A lost worker already requeued the slot: the old lease is stale.
+        assert_eq!(s.remove_worker(1), 1);
+        assert_eq!(
+            s.unstarted(1, id, 0, again.task.lease, true),
+            Unstarted::Stale
+        );
+
+        // Never for batch tasks.
+        let mut s = Scheduler::new();
+        let (id, _) = s.submit(job(1)).unwrap();
+        s.add_worker(1, service_node("a", 1));
+        let a = s.schedule().pop().unwrap();
+        assert_eq!(
+            s.unstarted(1, id, a.task.slot, a.task.lease, true),
+            Unstarted::Stale
+        );
+    }
+
     #[test]
     fn service_restarts_count_lost_workers_and_coordinator_restarts() {
         let mut s = Scheduler::new();

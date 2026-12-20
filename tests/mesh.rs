@@ -1918,3 +1918,218 @@ async fn service_restarts_count_lost_workers_and_coordinator_restarts() {
     w2.abort();
     drop(first);
 }
+
+// ---- CM13-04: a service replica starts only after its start record has
+// committed (docs/design/cm13-04-service-start-durability.md). Storage is
+// held up by holding SQLite's write lock on the coordinator's database.
+
+/// Holds SQLite's write lock on `<dir>/state.db` until dropped.
+struct WriteLock {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn hold_write_lock(dir: &std::path::Path) -> WriteLock {
+    let db = dir.join("state.db");
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let c = rusqlite::Connection::open(db).unwrap();
+        c.busy_timeout(Duration::from_secs(10)).unwrap();
+        c.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        c.execute_batch("ROLLBACK").unwrap();
+    });
+    locked_rx.recv().unwrap();
+    WriteLock {
+        release: Some(release_tx),
+        thread: Some(thread),
+    }
+}
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Lines in `file` (0 if it does not exist): one per replica start.
+fn starts(file: &std::path::Path) -> usize {
+    std::fs::read_to_string(file).map_or(0, |s| s.lines().count())
+}
+
+async fn wait_starts(file: &std::path::Path, n: usize, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while starts(file) < n {
+        assert!(Instant::now() < deadline, "{n} starts never happened");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A one-replica service needing 2 slots, which records each start in
+/// `marker`. Submitted while only a 1-slot worker is connected, it stays
+/// pending until a bigger worker joins.
+fn recorded_service(marker: &std::path::Path) -> JobSpec {
+    JobSpec {
+        cpus: 2,
+        ..service(
+            &format!("echo $$ >> {}; exec sleep 1000", marker.display()),
+            1,
+            None,
+        )
+    }
+}
+
+/// A mesh with a 1-slot worker and a pending [`recorded_service`].
+async fn pending_service(
+    m: &Mesh,
+    marker: &std::path::Path,
+) -> (Client, JobId, JoinHandle<anyhow::Result<()>>) {
+    let w1 = spawn_worker(m, node("small", 1, &[]));
+    let mut c = client(m).await;
+    wait_for_workers(&mut c, 1).await;
+    let (id, _) = c.submit(recorded_service(marker)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(starts(marker), 0);
+    (c, id, w1)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_replica_starts_only_after_its_start_record_commits() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("starts");
+    let (mut c, id, _w1) = pending_service(&m, &marker).await;
+
+    let lock = hold_write_lock(&m.dir);
+    let _w2 = spawn_worker(&m, node("big", 2, &[]));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(starts(&marker), 0, "started before its record committed");
+    drop(lock);
+    wait_starts(&marker, 1, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(starts(&marker), 1, "dispatched twice");
+    assert_eq!(c.job(id).await.unwrap().restarts, 0);
+    c.cancel(id).await.unwrap();
+    wait_done(&mut c, id, Duration::from_secs(10)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_cancelled_while_its_start_record_commits_never_starts() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("starts");
+    let (c, id, _w1) = pending_service(&m, &marker).await;
+
+    let lock = hold_write_lock(&m.dir);
+    let _w2 = spawn_worker(&m, node("big", 2, &[]));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    // The cancel's own reply waits for storage too.
+    let cancel = tokio::spawn(async move {
+        let mut c = c;
+        c.cancel(id).await.unwrap();
+        c
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(lock);
+    let mut c = cancel.await.unwrap();
+    let (v, _) = wait_done(&mut c, id, Duration::from_secs(10)).await;
+    assert!(v.finished, "{v:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(starts(&marker), 0, "a cancelled replica started");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_worker_lost_while_its_start_record_commits() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("starts");
+    let (mut c, id, _w1) = pending_service(&m, &marker).await;
+
+    let lock = hold_write_lock(&m.dir);
+    let w2 = spawn_worker(&m, node("big", 2, &[]));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    w2.abort();
+    let _ = w2.await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _w3 = spawn_worker(&m, node("big2", 2, &[]));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(starts(&marker), 0);
+    drop(lock);
+    wait_starts(&marker, 1, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // The lost worker's lease is never sent; the newer one is, once.
+    assert_eq!(starts(&marker), 1);
+    let (v, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
+    assert_eq!(tasks[0].worker.as_deref(), Some("big2"), "{tasks:?}");
+    // The dispatch to the lost worker is counted although it never started
+    // (the documented bound: restarts >= starts - 1).
+    assert_eq!(v.restarts, 1);
+    c.cancel(id).await.unwrap();
+    wait_done(&mut c, id, Duration::from_secs(10)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_whose_start_record_cannot_commit_is_retried_not_started() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("starts");
+    let (mut c, id, _w1) = pending_service(&m, &marker).await;
+
+    // Longer than the coordinator's 5 s busy timeout: the commit fails.
+    let lock = hold_write_lock(&m.dir);
+    let _w2 = spawn_worker(&m, node("big", 2, &[]));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(starts(&marker), 0, "started without a committed record");
+    drop(lock);
+    wait_starts(&marker, 1, Duration::from_secs(15)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(starts(&marker), 1);
+    assert_eq!(c.job(id).await.unwrap().restarts, 0);
+    c.cancel(id).await.unwrap();
+    wait_done(&mut c, id, Duration::from_secs(10)).await;
+}
+
+/// Batch tasks keep 1.2's semantics: their starts are not persisted, so
+/// they start while storage is held up and leave no task row behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_starts_do_not_wait_for_storage() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("starts");
+    let _w1 = spawn_worker(&m, node("small", 1, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+    let (id, _) = c
+        .submit(JobSpec {
+            cpus: 2,
+            ..job(
+                &format!("echo $$ >> {}; exec sleep 1000", marker.display()),
+                1,
+            )
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let lock = hold_write_lock(&m.dir);
+    let _w2 = spawn_worker(&m, node("big", 2, &[]));
+    wait_starts(&marker, 1, Duration::from_secs(4)).await;
+    drop(lock);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let db = rusqlite::Connection::open(m.dir.join("state.db")).unwrap();
+    let rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE job_id = ?1",
+            [id as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "a batch start was persisted");
+    c.cancel(id).await.unwrap();
+    wait_done(&mut c, id, Duration::from_secs(10)).await;
+}

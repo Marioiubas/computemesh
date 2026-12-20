@@ -62,6 +62,14 @@ the failure semantics only change in backward-compatible ways.
     are still not persisted. For a replica, a task's `attempts` counts its
     exits, whatever the exit code. Found by the Chronos differential campaign
     (D-1, D-2).
+  - A service replica starts only after its start record has committed
+    (CM13-04, found by the independent review of 1.3.0-rc.4). In rc.4 the
+    record was only queued, so a coordinator crash before the commit lost
+    the restart: two starts, `restarts` 0. A replica whose service is
+    stopped, whose worker is lost, or which is dispatched again meanwhile is
+    not started; a failed commit starts nothing and is retried after 1 s.
+    Batch starts are unchanged. See
+    [failure semantics](docs/failure-semantics.md#service-replica-starts-and-restarts-13-services).
   - Replicas use the same placement and resource reservations as tasks:
     `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.
 - **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model

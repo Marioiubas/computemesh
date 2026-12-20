@@ -25,7 +25,7 @@ use crate::protocol::{
     JobSpec, JobView, Lease, Msg, NodeInfo, TaskStatus, WorkerId, WorkerView, MAX_COLLECT_PATTERNS,
     MAX_HELLO_FRAME, MAX_REQUEST_ID, PROTOCOL_VERSION,
 };
-use crate::scheduler::{Completion, DepEvent, InputsPlan, Scheduler};
+use crate::scheduler::{Assignment, Completion, DepEvent, InputsPlan, Scheduler, Unstarted};
 use crate::storage::{Op, OpenOptions, Storage};
 use crate::tokens::{self, Credential, Registry, TokenRef, WorkerRef};
 use crate::transport::{self, ServerIdentity, ServerStream, TlsAcceptor};
@@ -230,6 +230,9 @@ struct State {
     sched: Scheduler,
     /// For writes made while dispatching (service replica starts).
     persister: Persister,
+    /// Service replica assignments waiting for their start records to
+    /// commit (CM13-04); see [`held_dispatches`].
+    held_tx: mpsc::UnboundedSender<HeldDispatch>,
     conns: HashMap<WorkerId, Conn>,
     finished: FinishMarks,
     /// Output bytes stored per job (since this coordinator started).
@@ -262,6 +265,8 @@ struct Shared {
     /// Worker tokens. Lock order: `state` before `tokens` when both are held.
     tokens: Mutex<Registry>,
     persister: Persister,
+    /// Taken by [`Coordinator::run`], which serves it.
+    held_rx: Mutex<Option<mpsc::UnboundedReceiver<HeldDispatch>>>,
     hub: Arc<Hub>,
     acceptor: TlsAcceptor,
     handshakes: Arc<Semaphore>,
@@ -627,6 +632,7 @@ impl Coordinator {
         }
 
         let listener = TcpListener::bind(addr).await?;
+        let (held_tx, held_rx) = mpsc::unbounded_channel();
         Ok(Self {
             listener,
             fingerprint: identity.fingerprint().to_string(),
@@ -638,6 +644,7 @@ impl Coordinator {
                 state: Mutex::new(State {
                     sched,
                     persister: persister.clone(),
+                    held_tx,
                     conns: HashMap::new(),
                     finished,
                     output_bytes: HashMap::new(),
@@ -645,6 +652,7 @@ impl Coordinator {
                 }),
                 tokens: Mutex::new(registry),
                 persister,
+                held_rx: Mutex::new(Some(held_rx)),
                 hub: Arc::new(Hub::new(store, cfg.hub.clone())),
                 handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
                 input_builds: Arc::new(Semaphore::new(MAX_CONCURRENT_INPUT_BUILDS)),
@@ -702,6 +710,15 @@ impl Coordinator {
         let _flush = FlushOnDrop(self.shared.clone());
         let mut tasks = JoinSet::new();
         tasks.spawn(housekeeping(self.shared.clone()));
+        let held = self
+            .shared
+            .held_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(rx) = held {
+            tasks.spawn(held_dispatches(self.shared.clone(), rx));
+        }
         {
             let mut st = self.shared.lock();
             // A restored job can be finished without a finish mark on disk
@@ -923,27 +940,101 @@ async fn housekeeping(shared: Arc<Shared>) {
 /// not: a job can have millions of tasks.
 fn dispatch(st: &mut State) {
     let mut ops = Vec::new();
+    let mut held = Vec::new();
     for a in st.sched.schedule() {
-        if let Some(j) = st.sched.job(a.task.job) {
-            if j.spec.service.is_some() {
+        match st.sched.job(a.task.job) {
+            Some(j) if j.spec.service.is_some() => {
                 ops.push(persist::task_op(j, a.task.slot));
+                held.push(a);
             }
-        }
-        let Some(c) = st.conns.get(&a.worker) else {
-            continue;
-        };
-        debug!(
-            worker = a.worker,
-            job = a.task.job,
-            index = a.task.index,
-            lease = a.task.lease,
-            "assigned"
-        );
-        if c.tx.send(Msg::Assign { task: a.task }).is_err() {
-            c.kill.notify_one();
+            _ => send_assign(st, a),
         }
     }
-    st.persister.send(ops);
+    if !held.is_empty() {
+        let ack = st.persister.send_acked(ops);
+        let n = held.len();
+        if st
+            .held_tx
+            .send(HeldDispatch { ack, assigns: held })
+            .is_err()
+        {
+            // Only when the coordinator is stopping.
+            debug!(replicas = n, "not starting replicas: coordinator stopping");
+        }
+    }
+}
+
+fn send_assign(st: &State, a: Assignment) {
+    let Some(c) = st.conns.get(&a.worker) else {
+        return;
+    };
+    debug!(
+        worker = a.worker,
+        job = a.task.job,
+        index = a.task.index,
+        lease = a.task.lease,
+        "assigned"
+    );
+    if c.tx.send(Msg::Assign { task: a.task }).is_err() {
+        c.kill.notify_one();
+    }
+}
+
+/// Service replica assignments whose start records are being committed.
+struct HeldDispatch {
+    ack: Ack,
+    assigns: Vec<Assignment>,
+}
+
+/// Sends each held service replica assignment once its start record has
+/// committed, if its lease is still current (CM13-04,
+/// `docs/design/cm13-04-service-start-durability.md`). Batches commit in
+/// order and are handled in order; the commit is awaited without the state
+/// lock.
+async fn held_dispatches(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<HeldDispatch>) {
+    while let Some(h) = rx.recv().await {
+        let committed = ack_result(h.ack).await;
+        if let Err(e) = &committed {
+            error!(
+                replicas = h.assigns.len(),
+                "cannot commit replica start records, not starting them: {e}"
+            );
+        }
+        let mut st = shared.lock();
+        let mut ops = Vec::new();
+        let mut done = Vec::new();
+        let mut released = false;
+        for a in h.assigns {
+            let (job, slot, lease) = (a.task.job, a.task.slot, a.task.lease);
+            if committed.is_ok() && st.sched.running_lease(a.worker, lease).is_some() {
+                send_assign(&st, a);
+                continue;
+            }
+            match st
+                .sched
+                .unstarted(a.worker, job, slot, lease, committed.is_err())
+            {
+                Unstarted::Released { .. } => {
+                    released = true;
+                    let State {
+                        sched, finished, ..
+                    } = &mut *st;
+                    if let Some(j) = sched.job(job) {
+                        ops.push(persist::task_op(j, slot));
+                        if finished.check(j, &mut ops) {
+                            done.push(job);
+                        }
+                    }
+                }
+                Unstarted::Retry | Unstarted::Stale => {}
+            }
+        }
+        if released {
+            handle_dep_events(&shared, &mut st, &mut ops, &mut done);
+            persist_ops(&shared, ops, done);
+            dispatch(&mut st);
+        }
+    }
 }
 
 /// One pending handshake from an IP; released on drop.

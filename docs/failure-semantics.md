@@ -369,6 +369,35 @@ Windows the worker clears the job's kill-on-close limit before closing it).
 This keeps the 1.0 behaviour; if you want a clean machine after each task,
 have the task wait for or stop what it started.
 
+### Service replica starts and restarts (1.3 services)
+
+A service replica starts only after its start is committed (since the
+CM13-04 fix, after 1.3.0-rc.4). The coordinator writes the replica's
+`running` record and waits for the commit, honouring `--durable-fsync`,
+before it sends the worker the assignment. A batch task's start is not
+persisted: it starts at once and, after a crash, runs again.
+
+- **`restarts` never undercounts.** For every replica, `restarts` is at
+  least its starts minus one, however often the coordinator or its workers
+  crash. Each start follows a committed record, and the next start of the
+  same replica counts one restart: through its exit (`attempts`), its lost
+  worker, or a coordinator restart that found it `running` (`losses`).
+- **`restarts` can overcount by one** per coordinator crash or lost worker
+  that falls between the commit and the worker starting the process: the
+  dispatch is counted although nothing started. The coordinator cannot tell
+  this apart from a started replica. So `restarts` counts *committed
+  dispatches after the first*.
+- **Cancelled, lost or replaced while committing.** If the service is
+  stopped, the worker is lost, or the replica is dispatched again before the
+  commit lands, the assignment is not sent. A stopped service's replica is
+  released as if the worker had reported it killed.
+- **A failed commit starts nothing.** The replica goes back to pending,
+  counts nothing, and is tried again 1 s later. A coordinator whose storage
+  keeps failing therefore starts no new replicas; the log says
+  `cannot commit replica start records`.
+
+Design and tests: [CM13-04](design/cm13-04-service-start-durability.md).
+
 ### Exec health checks (1.3 services)
 
 An exec health check (`--health exec:<command>`) gets the same treatment
