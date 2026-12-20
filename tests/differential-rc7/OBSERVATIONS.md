@@ -35,6 +35,18 @@ These are the bundles of the full macOS campaign against the frozen candidate `c
   - After the fix: 1 start, `service_restarts` 0, `unstarted_dispatches` 0, and `s3b-restart-bound` pass.
   - The rc.6 verification (F-1) saw 1 start with `restarts` 6 for the same kind of failure.
 
+## Chronos verdicts
+
+Recorded in ADR-0057 §9 (chronos#4 commit `0192178`). The 42 runs were compared at `07cab50` from a clean build, giving
+988 verdicts:
+
+- 392 agree.
+- 6 are reproduced: the `h4-no-orphans` failures, as on rc.4 to rc.6.
+- 4 are discrepancies, all in `cancel-then-worker-kill`. They are the known kind 2 harness timing error (ADR-0054 §6a):
+  the worker kill lands after the cancel has already ended the tasks. This is not a ComputeMesh finding.
+- `service-start-fails` agrees on all 10 compared values in all 3 runs.
+- The 15 scenarios carried over from rc.6 have the same verdict sets as on rc.6.
+
 ## Reading of k
 
 Chronos ADR-0057 §3 takes the harness's reading of the bound's `k`: `unstarted_dispatches` counts sent dispatches that no
