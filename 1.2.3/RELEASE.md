@@ -28,11 +28,11 @@
 | Independent verification | Owner-reported independent review, 2026-12-20. Its record is the reviewer's |
 | **Outstanding** | Linux and Windows source rebuilds outside CI (the reviewer ran the Linux binaries but did not rebuild them) |
 
-## Decision before tagging: the changelog heading
+## Decided: the changelog heading (owner, 2026-12-20: option A)
 
 The frozen revision's `CHANGELOG.md`, which ships inside every archive, reads `## [1.2.3] - unreleased`. 1.2.1 shipped with a dated heading.
 
-- **A. Release the reviewed bytes as they are.**
+- **A. Release the reviewed bytes as they are.** ← **Chosen.**
   - The date goes in the GitHub release notes.
   - `main` gets a dated heading in a later docs-only commit.
   - The independent verification stays valid.
