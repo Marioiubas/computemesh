@@ -119,7 +119,8 @@ Maintenance and security release on the 1.2 line (branch `release-1.2.3`),
 replacing the unpublished 1.2.2 candidate. It is 1.2.2's fix below plus
 bundled SQLite 3.54.1 (RUSTSEC-2026-0459). Its MSRV is 1.89. Schema 3 is
 unchanged, so 1.2.1 can still open its databases. Everything in it is also
-in 1.3.
+in 1.3, which was reconciled with the `v1.2.3` tag (`62fbc19`) in
+1.3.0-rc.2.
 
 ## [1.2.2] - never released
 
