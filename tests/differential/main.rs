@@ -69,6 +69,10 @@ enum Fault {
     Heal,
     /// `cancel` of the job from the admin client.
     Cancel,
+    /// `SIGSTOP` of a worker process: frozen, sockets open, its task processes still running.
+    StopWorker(&'static str),
+    /// `SIGCONT` of a stopped worker process.
+    ContinueWorker(&'static str),
 }
 
 struct Scenario {
@@ -148,6 +152,31 @@ const PUBLISH_RESTART: Scenario = Scenario {
     durable_fsync: true,
     horizon: 1200,
 };
+
+/// The model has no pause, so `worker-stop.json` models the freeze as its nearest fault, a partition of the worker;
+/// a frozen worker, unlike a partitioned one, runs no timer of its own until it resumes.
+const WORKER_STOP: Scenario = Scenario {
+    file: "worker-stop.json",
+    sha256: "f90f9cb5db2ec10550926ad23a818f778f5368c4d060d27846380bc6c8628a29",
+    workers: &["n2", "n3", "n4"],
+    relayed: &[],
+    slots: 2,
+    task_ticks: (80, 120),
+    tasks: 6,
+    submit_at: 5,
+    faults: &[
+        (30, Fault::StopWorker("n3")),
+        (130, Fault::ContinueWorker("n3")),
+    ],
+    durable_fsync: false,
+    horizon: 1200,
+};
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about a minute; run with --ignored (see the module documentation)"]
+async fn worker_stop() {
+    observe(&WORKER_STOP).await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts cmesh processes for about a minute; run with --ignored (see the module documentation)"]
@@ -699,6 +728,17 @@ async fn run_once(s: &Scenario, run: usize) -> Facts {
                     }
                 }
             }
+            Fault::StopWorker(name) | Fault::ContinueWorker(name) => {
+                let signal = if matches!(fault, Fault::StopWorker(_)) {
+                    libc::SIGSTOP
+                } else {
+                    libc::SIGCONT
+                };
+                // SAFETY: the pid is our own live child, and SIGSTOP/SIGCONT only pause and resume it.
+                unsafe {
+                    libc::kill(workers[name].pid() as i32, signal);
+                }
+            }
             Fault::RestartWorker(name) => {
                 workers.insert(
                     name,
@@ -1024,6 +1064,10 @@ fn injected(s: &Scenario) -> Vec<String> {
             ),
             Fault::Heal => format!("the relay forwards again at tick {tick}"),
             Fault::Cancel => format!("cancel of the job from an admin client at tick {tick}"),
+            Fault::StopWorker(n) => format!(
+                "SIGSTOP of the cmesh worker process {n} at tick {tick}; its task processes keep running"
+            ),
+            Fault::ContinueWorker(n) => format!("SIGCONT of the cmesh worker process {n} at tick {tick}"),
         });
     }
     if s.durable_fsync {
@@ -1042,6 +1086,8 @@ impl std::fmt::Debug for Fault {
             Fault::Partition => "partition".into(),
             Fault::Heal => "heal".into(),
             Fault::Cancel => "cancel".into(),
+            Fault::StopWorker(n) => format!("stop-worker {n}"),
+            Fault::ContinueWorker(n) => format!("continue-worker {n}"),
         };
         f.write_str(&s)
     }

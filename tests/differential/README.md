@@ -22,6 +22,7 @@ SHA-256.
 | `cancel_running` | `cancel-running.json` | `cancel` from an admin client while four tasks run |
 | `worker_kill` | `worker-kill.json` | `SIGKILL` of worker process `n3`, then a restart with its name and state directory |
 | `stale_partition` | `stale-partition.json` | a TCP relay in front of `n2` stops forwarding, closing no socket, past the 15 s eviction; then it forwards again |
+| `worker_stop` | `worker-stop.json` | `SIGSTOP` of worker process `n3` past the 15 s eviction, then `SIGCONT`. The model has no pause, so it models this as a partition of the worker; unlike a partitioned worker, a frozen one runs no timer of its own. |
 | `publish_restart` | `publish-restart.json` | `SIGKILL` of the coordinator process (`--durable-fsync`), then a restart on its state directory and port |
 
 The time mapping is 1 tick = 250 ms of wall-clock time, counted from the moment every worker is connected. ComputeMesh
