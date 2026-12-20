@@ -20,6 +20,12 @@ on:
 permissions:
   contents: read
 
+# Build the branch head itself, never the temporary PR merge commit GitHub
+# checks out by default: a reviewer must be able to check out the exact
+# commit the candidate binaries were built from.
+env:
+  CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+
 jobs:
   build:
     name: reproduce (${{ matrix.target }})
@@ -44,10 +50,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.CANDIDATE }}
           path: first
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.CANDIDATE }}
           path: elsewhere/second
+      - name: Building the candidate commit
+        run: test "$(git -C first rev-parse HEAD)" = "$CANDIDATE" && echo "candidate $CANDIDATE"
       - name: Build (first checkout)
         run: sh first/scripts/build-release.sh ${{ matrix.target }} out-first
       - name: Build (second checkout, another path)
@@ -89,6 +99,6 @@ jobs:
           grep -h '^binary_sha256\|^name\|^commit' *.buildinfo
       - uses: actions/upload-artifact@v4
         with:
-          name: release-candidate-${{ github.sha }}
+          name: release-candidate-${{ env.CANDIDATE }}
           path: dist/*
           if-no-files-found: error
