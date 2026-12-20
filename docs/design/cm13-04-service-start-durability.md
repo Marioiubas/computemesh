@@ -1,6 +1,6 @@
 # CM13-04: crash-consistent service restart accounting
 
-Status: **in 1.3.0-rc.5**, authorized by the owner after the rc.4 review. It was proposed in PR #18.
+Status: **in 1.3.0-rc.5**, authorized by the owner after the rc.4 review. It was proposed in PR #18. The CM13-05 correction (PR #20) is in 1.3.0-rc.6.
 
 ## The defect (1.3.0-rc.4)
 
