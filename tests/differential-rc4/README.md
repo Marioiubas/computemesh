@@ -50,6 +50,12 @@ then 1 or 2 runs of each other batch scenario. It stops early if less than
 1 GiB of disk is free. On exit it kills every process whose command line
 names the output folder.
 
+Every number in an observation is an integer, `volatile` included, because
+Chronos reads integers only: wall-clock times are integer milliseconds
+(`*_ms`). `harness.py migrate --out DIR` rewrites files written before this
+rule, which held seconds as floats, and keeps each original as
+`observation.v0.json`.
+
 `harness.py stamp --out DIR` writes `scenario.sha256` into each observation.
 Use it when the observations were written before the Chronos `rc4` scenario
 files existed; until then that field reads `pending`, which Chronos refuses.

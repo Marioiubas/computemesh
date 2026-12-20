@@ -1005,6 +1005,21 @@ def scenario_hash(name, chronos_dir):
         return sha256_file(path), path
     return "pending", path
 
+def ms_fields(x, key=""):
+    """Chronos reads integers only, inside `volatile` too: every field in seconds (a key with an `s` unit, such as
+    `seen_s` or `ended_s_after_tick0`) becomes integer milliseconds under the same key with `ms`, and any other
+    non-integer number is refused."""
+    if isinstance(x, dict):
+        return {(re.sub(r"(^|_)s(_|$)", r"\1ms\2", k) if re.search(r"(^|_)s(_|$)", k) else k):
+                ms_fields(v, k) for k, v in x.items()}
+    if isinstance(x, list):
+        return [ms_fields(v, key) for v in x]
+    if isinstance(x, float):
+        if not re.search(r"(^|_)s(_|$)", key):
+            raise ValueError(f"non-integer {x} under {key}")
+        return int(round(x * 1000))
+    return x
+
 def write_observation(path, name, run_no, facts, sysrev, harnessrev, scen_sha, status, host, binfo):
     s = SCENARIOS[name]
     obs = {
@@ -1020,8 +1035,8 @@ def write_observation(path, name, run_no, facts, sysrev, harnessrev, scen_sha, s
         "injected": facts["injected"],
         "runs": [{"run": 1, "outcome": facts["outcome"], "properties": facts["properties"],
                   "measurements": facts["measurements"]}],
-        "volatile": dict(facts["volatile"], run_status=status, inconclusive_because=facts["inconclusive"],
-                         harness_run=run_no, host=host, binary=binfo, written=now_iso()),
+        "volatile": ms_fields(dict(facts["volatile"], run_status=status, inconclusive_because=facts["inconclusive"],
+                         harness_run=run_no, host=host, binary=binfo, written=now_iso())),
     }
     with open(path, "w") as f:
         json.dump(obs, f, indent=1, sort_keys=True)
@@ -1116,6 +1131,25 @@ def cmd_stamp(a):
         if sha == "pending":
             print(f"{name}: {path} still missing")
 
+def cmd_migrate(a):
+    """Rewrite observation.json files written with seconds as floats; the original is kept as observation.v0.json."""
+    for root, _, files in os.walk(a.out):
+        if "observation.json" not in files:
+            continue
+        p, v0 = os.path.join(root, "observation.json"), os.path.join(root, "observation.v0.json")
+        obs = json.load(open(p))
+        new = dict(obs, volatile=ms_fields(obs["volatile"]))
+        if new == obs:
+            continue
+        if not os.path.exists(v0):
+            shutil.copy2(p, v0)
+        new["volatile"]["converted"] = ("seconds as floats rewritten as integer milliseconds (keys *_s -> *_ms) "
+                                        "by harness.py migrate; the file as first written is observation.v0.json")
+        with open(p, "w") as f:
+            json.dump(new, f, indent=1, sort_keys=True)
+            f.write("\n")
+        print(f"migrated {p}")
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1129,10 +1163,14 @@ def main():
     st = sub.add_parser("stamp")
     st.add_argument("--out", required=True)
     st.add_argument("--chronos-scenarios", default=DEFAULT_CHRONOS)
+    mg = sub.add_parser("migrate")
+    mg.add_argument("--out", required=True)
     sub.add_parser("list")
     a = ap.parse_args()
     if a.cmd == "run":
         cmd_run(a)
+    elif a.cmd == "migrate":
+        cmd_migrate(a)
     elif a.cmd == "stamp":
         cmd_stamp(a)
     else:

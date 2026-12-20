@@ -113,6 +113,24 @@ Nothing else diverged. These were checked and match the documentation:
 - **Worker losses.** A task is marked failed at the 5th lost worker, with
   `attempts` 0 and `losses` 5 (failure-semantics.md).
 
+## Format change: integer milliseconds (kept as observation.v0.json)
+
+The files as first written held wall-clock seconds as floats under `volatile`:
+`seen_s`, `s_after_t0`, `fault_s_after_t0`, `submitted_s_after_tick0` and
+`ended_s_after_tick0`. Chronos's strict reader accepts only integer numbers,
+so `chronos compare` refused every file.
+
+`harness.py migrate` rewrote each `observation.json` from its own contents,
+without re-running ComputeMesh. Each of those fields became integer
+milliseconds under the same name with `ms` (`seen_ms`, `ms_after_t0`, …), and
+a `volatile.converted` note records the change. The original is kept beside it
+as `observation.v0.json`. Only `volatile` changed: `runs`, `outcome`,
+`properties`, `measurements`, `scenario` and the revisions are identical. New
+runs write milliseconds directly.
+
+All 42 files, superseded and smoke runs included, now parse with no
+non-integer number.
+
 ## Harness errors and superseded runs (kept)
 
 - **`worker-loss-bound` run 1** (harness `eb3e33c`) reported
