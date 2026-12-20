@@ -40,7 +40,22 @@ cargo build --release
 CHRONOS_OBSERVATION_DIR=/some/dir cargo test --release --test differential -- --ignored --test-threads 1
 ```
 
-The tests are `#[ignore]`. CI compiles them and runs none of them. Together they take about three minutes.
+The tests are `#[ignore]`, so `cargo test` and the main CI workflow compile them and run none of them. Together they
+take about three minutes.
+
+## In CI
+
+`.github/workflows/differential.yml` runs them once per scenario on Linux, for a pull request that changes the harness,
+`src/`, `Cargo.toml`, `Cargo.lock` or `build.rs`, and on demand (`workflow_dispatch`, with the number of runs as an
+input). A failing test fails the job. Whether the job passes or fails, `ci-bundle.sh` completes a bundle, and it is
+uploaded as the artifact `differential-RUN_ID-ATTEMPT` and kept for 90 days. The bundle holds:
+
+- the observation files, the coordinator and worker logs, and the harness's output;
+- `environment.json`, with commit SHAs, runner, kernel and toolchain;
+- `REPRODUCE.md`;
+- `SHA256SUMS`, over every other file.
+
+Its `README.md` says which items do not apply to a real run. There is no seed, and no regression contract exists yet.
 
 Environment variables:
 
