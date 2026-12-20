@@ -29,10 +29,8 @@ Chronos's (`chronos compare`); this harness records what it saw.
 
 None of these runs was inconclusive, and no harness run failed. The full
 SHA-256 of each Chronos scenario file is in every observation's
-`scenario.sha256`. The files are from Chronos commit `134d2f8` on
-`proposed/computemesh-1.3.0-rc.4-differential`, or the working tree for the
-two `service-coordinator-kill-*` files, which were not yet committed at run
-time. If those change, re-stamp with `harness.py stamp`.
+`scenario.sha256`. All 11 match the files at Chronos commit `5e05a11` on
+`proposed/computemesh-1.3.0-rc.4-differential`, `rust/differential/rc4/`.
 
 ## What was seen, per run
 
