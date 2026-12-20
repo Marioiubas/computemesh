@@ -172,7 +172,8 @@ pub struct Job {
     pub cancel_reason: Option<String>,
     /// Services: `host:port` of each ready replica.
     pub endpoints: Vec<String>,
-    /// Services: replica restarts so far.
+    /// Services: replica restarts so far: exits, lost workers and
+    /// coordinator restarts.
     pub restarts: u32,
 }
 

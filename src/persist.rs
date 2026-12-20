@@ -47,6 +47,7 @@ struct Batch {
     ack: Option<oneshot::Sender<Result<(), String>>>,
 }
 
+#[derive(Clone)]
 pub struct Persister {
     tx: std_mpsc::Sender<Batch>,
 }
@@ -139,9 +140,12 @@ pub fn from_stored(s: StoredStatus) -> TaskStatus {
 /// Row describing one task's current durable state.
 pub fn task_op(job: &Job, slot: usize) -> Op {
     let t = &job.tasks[slot];
-    // A running task is persisted as pending: on restart it must run again.
+    // A running batch task is persisted as pending: on restart it must run
+    // again. A running service replica is persisted as running, so a
+    // coordinator restart can count the restart it causes (see
+    // `Scheduler::restore_job`).
     let status = match t.status {
-        TaskStatus::Running => StoredStatus::Pending,
+        TaskStatus::Running if job.spec.service.is_none() => StoredStatus::Pending,
         s => to_stored(s),
     };
     Op::UpsertTask {

@@ -41,7 +41,8 @@ cmesh service stop 2        # kill the replicas; they are not restarted
   disconnected. A replica that ran for 60 s or more restarts after 1 s. Quick
   exits double the wait each time, up to `--max-backoff` (300 s). Services are
   never abandoned, however often a replica fails. The *RESTARTS* column shows
-  the total, and `cmesh job <id> -o` shows the last exit of each replica.
+  the total: every exit, every lost worker and every coordinator restart while
+  a replica ran. `cmesh job <id> -o` shows the last exit of each replica.
 - **Stopping.** `cmesh service stop` kills every replica's process tree and
   releases its resources.
 
@@ -102,6 +103,13 @@ Services need a 1.3 coordinator and 1.3 workers (the `services` feature):
   the affected replicas**, the same as for tasks. Keeping replicas running
   through these (reattach) is planned for 1.4. Until then, plan for a short
   outage whenever the coordinator is upgraded.
+- **A replica on a worker that dies abruptly may keep running.** This
+  happens, for example, when the worker is killed with SIGKILL on Unix:
+  nothing is left to end the replica's process tree, so it keeps serving on
+  its old port. The coordinator drops that endpoint as soon as it notices the
+  worker is gone, and starts the replica elsewhere, but the old process
+  stays until it is stopped by hand or the machine restarts. On Windows the
+  kernel closes the replica's Job Object and ends it.
 - **There is no load balancer yet** (planned for 1.5). Clients pick an
   endpoint from `cmesh service list`.
 - **Ports are open to anyone who can reach the worker.** Run services only on

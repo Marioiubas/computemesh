@@ -1873,3 +1873,48 @@ async fn health_check_processes_do_not_outlive_their_check() {
     let _ = w.await;
     assert_all_gone(&p5, Duration::from_secs(3), "worker shut down").await;
 }
+
+/// D-1 (Chronos rc.3 campaign) end to end: a replica restarted because its
+/// worker was lost, or because the coordinator restarted, counts in the
+/// service's `restarts`, not only its own exits.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_restarts_count_lost_workers_and_coordinator_restarts() {
+    let first = coordinator(Duration::from_secs(2)).await;
+    let (dir, addr) = (first.dir.clone(), first.addr);
+    let w1 = spawn_worker(&first, node("w1", 2, &[]));
+    let mut c = Client::connect(&addr.to_string(), &first.fp, &first.creds.admin_token)
+        .await
+        .unwrap();
+    wait_for_workers(&mut c, 1).await;
+    let (id, _) = c.submit(service("exec sleep 1000", 1, None)).await.unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| {
+        v.endpoints.len() == 1
+    })
+    .await;
+    assert_eq!(c.job(id).await.unwrap().restarts, 0);
+
+    // The worker goes away; the replica starts again on another worker.
+    w1.abort();
+    let _ = w1.await;
+    let w2 = spawn_worker(&first, node("w2", 2, &[]));
+    wait_until(&mut c, id, Duration::from_secs(15), |v| {
+        v.restarts == 1 && v.endpoints.len() == 1
+    })
+    .await;
+
+    // The coordinator restarts while the replica runs.
+    first.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = start(dir, &addr.to_string(), Duration::from_secs(2)).await;
+    let mut c = client(&second).await;
+    wait_until(&mut c, id, Duration::from_secs(20), |v| {
+        v.restarts == 2 && v.endpoints.len() == 1
+    })
+    .await;
+
+    c.cancel(id).await.unwrap();
+    wait_done(&mut c, id, Duration::from_secs(10)).await;
+    w2.abort();
+    drop(first);
+}

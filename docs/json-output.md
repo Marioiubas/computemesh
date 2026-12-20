@@ -189,7 +189,7 @@ the checks. Check names and details are for people.
 | `depends_on` | integer[] | Jobs it waits for (`--after`, `--inputs-from`) |
 | `cancel_reason` | string \| null | Set when the coordinator cancelled it (a dependency failed); null when a user cancelled it |
 | `endpoints` | string[] | Services: `host:port` of each ready replica |
-| `restarts` | integer | Services: replica restarts so far |
+| `restarts` | integer | Services: replica restarts so far. This counts every exit of a replica, every lost worker, and every coordinator restart while a replica ran. |
 
 `state` is one word for where the job stands:
 
@@ -212,7 +212,7 @@ tell whether it serves.
 | `slot` | integer | Position in the job, from 0 |
 | `index` | integer | The `{i}` value |
 | `status` | string | `pending`, `running`, `succeeded`, `failed`, `cancelled` |
-| `attempts` | integer | Failed attempts so far |
+| `attempts` | integer | Batch tasks: failed attempts so far. Service replicas: exits so far, whatever the exit code. Restarts after a lost worker or a coordinator restart are not counted here; they appear only in the service's `restarts`. |
 | `worker` | string \| null | Worker of the current or last attempt |
 | `exit_code` | integer \| null | Of the last finished attempt; null if it never exited (spawn failure, timeout, killed) |
 | `duration_ms` | integer \| null | Of the last finished attempt |

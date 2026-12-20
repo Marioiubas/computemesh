@@ -92,9 +92,11 @@ fn status_idx(s: TaskStatus) -> usize {
 pub struct Task {
     pub index: i64,
     pub status: TaskStatus,
-    /// Attempts that ran to completion with a failure.
+    /// Attempts that ran to completion with a failure. For a service
+    /// replica: every exit, whatever its exit code.
     pub attempts: u32,
-    /// Times the task was lost because its worker disconnected.
+    /// Times the task was lost because its worker disconnected. For a
+    /// service replica also every coordinator restart while it ran.
     pub losses: u32,
     /// Worker currently holding resources for this task: set while the task
     /// is `Running`, and while a `Cancelled` task's process is still alive
@@ -274,10 +276,12 @@ impl Job {
                 })
                 .filter_map(|t| t.endpoint.clone())
                 .collect(),
+            // Every restart of a replica: its own exits (`attempts`), lost
+            // workers and coordinator restarts (`losses`).
             restarts: if self.spec.service.is_some() {
                 self.tasks
                     .iter()
-                    .map(|t| t.attempts)
+                    .map(|t| t.attempts.saturating_add(t.losses))
                     .fold(0, u32::saturating_add)
             } else {
                 0
@@ -1634,7 +1638,9 @@ impl Scheduler {
     /// Re-creates a job from storage. `tasks` lists only tasks that left the
     /// initial state; every other task starts `Pending` with its index from
     /// `spec`. Restored `Running` tasks become `Pending` (their worker is
-    /// gone; this does not count as a loss), and in a cancelled job every
+    /// gone). For a batch task this does not count as a loss; a service
+    /// replica counts it, so the service's `restarts` include it. In a
+    /// cancelled job every
     /// unfinished task becomes `Cancelled`. Bumps the next job id and next
     /// lease past anything restored. A job that is already finished gets
     /// "now" as its finish time; use [`Self::set_finished_unix_ms`] to
@@ -1692,6 +1698,10 @@ impl Scheduler {
             };
             t.attempts = rt.attempts;
             t.losses = rt.losses;
+            if rt.status == TaskStatus::Running && !cancelled && spec.service.is_some() {
+                // The replica is started again: a restart, like a lost worker.
+                t.losses = t.losses.saturating_add(1);
+            }
             if let Some(r) = &rt.last {
                 max_lease = max_lease.max(r.lease);
             }
@@ -2044,6 +2054,45 @@ mod tests {
             assert_eq!(s.remove_worker(i), 1, "loss {i} requeues the replica");
         }
         assert_eq!(s.job(id).unwrap().view().pending, 1);
+        check_invariants(&s);
+    }
+
+    /// D-1 (Chronos rc.3 campaign): `restarts` counts every restart of a
+    /// replica, including after a lost worker and after a coordinator
+    /// restart, not only after the replica's own exits.
+    #[test]
+    fn service_restarts_count_lost_workers_and_coordinator_restarts() {
+        let mut s = Scheduler::new();
+        let (id, _) = s.submit(service(1)).unwrap();
+        s.add_worker(1, service_node("a", 1));
+        assert_eq!(s.schedule().len(), 1);
+        assert_eq!(s.job(id).unwrap().view().restarts, 0);
+        assert_eq!(s.remove_worker(1), 1);
+        assert_eq!(s.job(id).unwrap().view().restarts, 1, "lost worker");
+
+        // A replica running when the coordinator stopped is started again.
+        let mut s = Scheduler::new();
+        let running = RestoredTask {
+            slot: 0,
+            status: TaskStatus::Running,
+            attempts: 2,
+            losses: 1,
+            last: None,
+        };
+        s.restore_job(5, service(1), now_unix_ms(), false, vec![running.clone()])
+            .unwrap();
+        let j = s.job(5).unwrap();
+        assert_eq!((j.tasks[0].attempts, j.tasks[0].losses), (2, 2));
+        assert_eq!(
+            j.view().restarts,
+            4,
+            "2 exits + 1 lost worker + 1 coordinator restart"
+        );
+
+        // A batch task restored from Running still does not count a loss.
+        s.restore_job(6, job(1), now_unix_ms(), false, vec![running])
+            .unwrap();
+        assert_eq!(s.job(6).unwrap().tasks[0].losses, 1);
         check_invariants(&s);
     }
 

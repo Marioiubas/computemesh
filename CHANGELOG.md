@@ -55,6 +55,13 @@ the failure semantics only change in backward-compatible ways.
     check's shell was killed, so processes it started kept running (CM13-01).
     This is process-tree cleanup, not isolation; see
     [failure semantics](docs/failure-semantics.md#exec-health-checks-13-services).
+  - A service's `restarts` counts every restart of its replicas: every exit,
+    every lost worker, and every coordinator restart while a replica ran. Up
+    to 1.3.0-rc.3 it counted only the replicas' own exits. A replica's start
+    is now persisted, so a coordinator restart can be counted; batch starts
+    are still not persisted. For a replica, a task's `attempts` counts its
+    exits, whatever the exit code. Found by the Chronos differential campaign
+    (D-1, D-2).
   - Replicas use the same placement and resource reservations as tasks:
     `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.
 - **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model

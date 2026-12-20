@@ -228,6 +228,8 @@ struct Conn {
 
 struct State {
     sched: Scheduler,
+    /// For writes made while dispatching (service replica starts).
+    persister: Persister,
     conns: HashMap<WorkerId, Conn>,
     finished: FinishMarks,
     /// Output bytes stored per job (since this coordinator started).
@@ -635,6 +637,7 @@ impl Coordinator {
                 acceptor: identity.acceptor(),
                 state: Mutex::new(State {
                     sched,
+                    persister: persister.clone(),
                     conns: HashMap::new(),
                     finished,
                     output_bytes: HashMap::new(),
@@ -914,8 +917,18 @@ async fn housekeeping(shared: Arc<Shared>) {
 /// Runs the scheduler and ships assignments. If a worker's channel is closed
 /// its connection task is told to shut down; that task's cleanup requeues the
 /// work, so removal still happens in exactly one place.
+///
+/// A service replica's start is persisted (as `running`), so that after a
+/// coordinator restart the replica's restart is counted. Batch starts are
+/// not: a job can have millions of tasks.
 fn dispatch(st: &mut State) {
+    let mut ops = Vec::new();
     for a in st.sched.schedule() {
+        if let Some(j) = st.sched.job(a.task.job) {
+            if j.spec.service.is_some() {
+                ops.push(persist::task_op(j, a.task.slot));
+            }
+        }
         let Some(c) = st.conns.get(&a.worker) else {
             continue;
         };
@@ -930,6 +943,7 @@ fn dispatch(st: &mut State) {
             c.kill.notify_one();
         }
     }
+    st.persister.send(ops);
 }
 
 /// One pending handshake from an IP; released on drop.
