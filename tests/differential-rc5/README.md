@@ -1,16 +1,44 @@
-# Differential harness for ComputeMesh 1.3.0-rc.4 (Chronos)
+# Differential harness for ComputeMesh 1.3.0-rc.5 (Chronos)
 
 This harness runs Chronos scenarios against a **checksummed release candidate
-binary** of ComputeMesh 1.3.0-rc.4 (`0ed3df1a42be0f71a21c2c16446e9127dac5c575`).
+binary** of ComputeMesh 1.3.0-rc.5 (`7dfe920a9c07eb8a6747f9e0a356aeb78317a27b`).
 For each run it writes what it saw as a `chronos-observation/1` file. Chronos
 predicts the intended contract on its own (`chronos predict`), and
 `chronos compare` gives the verdicts. The harness only records what happened.
 
-It is a port of the 1.2.1 harness (`tests/differential/`, Rust, draft PR #16)
-with two changes. First, it drives the `cmesh` binary from outside and links
-no ComputeMesh code, so it can run against a released binary instead of a
-fresh build. Second, it adds service scenarios. It uses only bash and the
-Python 3 standard library.
+It is a port of the rc.4 harness (`tests/differential-rc4/`, draft PR #19),
+itself a port of the 1.2.1 harness (`tests/differential/`, draft PR #16). It
+drives the `cmesh` binary from outside and links no ComputeMesh code, so it
+runs against the released binary. It uses only bash and the Python 3
+standard library.
+
+## What changed from rc.4
+
+- **Both rc.4 campaign fixes are kept:** every number is an integer (times
+  in whole milliseconds), and the i3 proxy skips a task with no stored
+  result (a task failed by its 5th lost worker has none).
+- **The candidate is checked before every run,** not once per invocation:
+  the archive against `SHA256SUMS`, then the unpacked binary against the
+  buildinfo. `volatile.binary` records the archive, `SHA256SUMS`, buildinfo
+  and binary hashes and when they were checked.
+- **`s3b-restart-bound` replaces `s3-restart-accounting`.** rc.5's
+  documented contract for `restarts` is the owner's bound,
+  `starts − 1 ≤ restarts ≤ starts − 1 + k` per replica. As rc.4 did for
+  `s3`, each service run reports the observed status (`pass`/`fail`). It
+  takes `starts` from the replica processes' own markers and `k` from the
+  logged events below, never from the coordinator's counters. Chronos
+  gives the verdict.
+- **The coordinator and workers log at debug level**
+  (`CMESH_LOG=info,computemesh=debug`). The coordinator then logs each
+  `Assign` it sends (`assigned`, with the lease), and a worker each one it
+  starts (`running task`). rc.5 sends a replica's `Assign` only after its
+  start record commits.
+- **CM13-04's before-commit run** is now inconclusive only if the replica
+  was not dispatched while the lock was held. rc.4 also required a replica
+  to *start* under the lock; rc.5's fix is meant to prevent exactly that,
+  so the run records `replica_started_under_lock` instead.
+- **Three held-commit scenarios** probe the window the fix leaves open
+  (below).
 
 ## What it reads
 
@@ -32,22 +60,24 @@ artifact store. Tokens are redacted in the kept logs.
 ## Running
 
 ```sh
-tests/differential-rc4/run.sh ~/intelligenceos/candidates/1.3.0-rc.4-0ed3df1 \
-    ~/intelligenceos/differential-observations/1.3.0-rc.4 [SCENARIO[:RUNS] ...]
+tests/differential-rc5/run.sh ~/intelligenceos/candidates/1.3.0-rc.5-7dfe920 \
+    ~/intelligenceos/differential-observations/1.3.0-rc.5 [SCENARIO[:RUNS] ...]
 ```
 
 `run.sh` takes these steps in order:
 
 1. It picks the tarball for this host.
 2. It checks the tarball against `SHA256SUMS` and unpacks it.
-3. `harness.py` checks that the unpacked binary's SHA-256 equals the
+3. Before **every** run, `harness.py` checks the tarball against
+   `SHA256SUMS` again, and the unpacked binary's SHA-256 against the
    buildinfo's `binary_sha256`.
 4. The buildinfo's `commit` becomes `system.revision`.
 
 If any check fails, nothing runs. With no scenarios named, `run.sh` runs the
-whole campaign: 3 runs of each service scenario and of `publish-restart`,
-then 1 or 2 runs of each other batch scenario. It stops early if less than
-1 GiB of disk is free. On exit it kills every process whose command line
+whole campaign: 3 runs of each service scenario (5 of
+`service-coordinator-kill-before-start`) and of `publish-restart`, then 1 or
+2 runs of each other batch scenario. It stops early if less than 256 MiB of
+disk is free (a whole campaign writes about 20 MB). On exit it kills every process whose command line
 names the output folder.
 
 Every number in an observation is an integer, `volatile` included, because
@@ -57,8 +87,11 @@ from their own contents (seconds as floats become integer milliseconds; batch
 runs gain `exit-code` and `wait_exit_code` from `volatile.wait`). Before a file
 is rewritten it is kept as the first free `observation.vN.json`.
 
+`harness.py migrate` also adds `s3b-restart-bound` to service observations
+written before the harness reported it, from their own measurements.
+
 `harness.py stamp --out DIR` writes `scenario.sha256` into each observation.
-Use it when the observations were written before the Chronos `rc4` scenario
+Use it when the observations were written before the Chronos `rc5` scenario
 files existed; until then that field reads `pending`, which Chronos refuses.
 
 ## Bundles
@@ -90,8 +123,11 @@ A run's status means one of these things:
 
 ## Scenarios
 
-The names match the Chronos files under `rust/differential/rc4/` on the
-Chronos branch `proposed/computemesh-1.3.0-rc.4-differential`.
+The names match the Chronos files under `rust/differential/rc5/` on the
+Chronos branch `proposed/computemesh-1.3.0-rc.5-differential` (draft
+Marioiubas/chronos#4). `service-coordinator-kill-before-start` had no Chronos
+file when these runs were made, so its `scenario.sha256` reads `pending`
+until `harness.py stamp`.
 
 ### Batch
 
@@ -128,63 +164,89 @@ The measurements are `runs_started`, `tasks_run`, `reruns`,
 
 ### Services
 
-These follow the Chronos `rc4` service files (ADR-0054 F2/F3). Each replica
-writes `PID PPID` to `markers/starts`, then runs
-`exec python3 -m http.server {port}`, with `--port --health tcp`. The ticks
-are 250 ms long, counted from the moment every worker is connected. The
-service is submitted at tick 5.
+These follow the Chronos `rc5` service files (ADR-0054 F2/F3, ADR-0055). Each
+replica writes `PID PPID` to `markers/starts`, then runs
+`exec python3 -m http.server {port}`, with `--port --health tcp`.
+
+**Timed scenarios.** A tick is 250 ms, counted from the moment every worker
+is connected, and the service is submitted at tick 5.
 
 | Scenario | Workers × slots, replicas | Real faults |
 |---|---|---|
 | `service-replica-exit` | 2×2, 2 | `kill -9` of slot 0's replica process at ticks 60 and 120. The process is found by its port. |
 | `service-worker-kill` | 2×1, 1 | SIGKILL of n2, the worker running the replica, at tick 60. It is not restarted. |
-| `service-coordinator-kill-before-commit` | 1×2, 1 | CM13-04, using the technique of `scripts/repro-cm13-04.sh` (branch `fix/cm13-04`), with `--durable-fsync` and `--heartbeat-timeout 4`. See below. |
-| `service-coordinator-kill-after-commit` | 1×2, 1 | The control: SIGKILL of the coordinator (`--durable-fsync`) at tick 80, after a copy of `state.db` shows the replica's row `running`. A restart at tick 90. |
+| `service-coordinator-kill-after-commit` | 1×2, 1 | The CM13-04 control: SIGKILL of the coordinator (`--durable-fsync`) at tick 80, after a copy of `state.db` shows the replica's row `running`. A restart at tick 90. |
 
-The CM13-04 run is event-driven, not timed in ticks. Its steps are:
+**Held-commit scenarios.** These use the technique of
+`scripts/repro-cm13-04.sh`. The service is submitted with no worker
+connected, so it stays pending. A separate process then takes SQLite's
+write lock on `state.db`, and worker n2 joins. The replica is dispatched to
+n2 in the coordinator's memory, but its `running` row waits on the lock,
+and so does its `Assign` (CM13-04's fix). Each scenario then places one
+fault relative to the commit and the `Assign`. The lock is released well
+within ComputeMesh's 5 s busy timeout, so the commit does not fail, except in
+`service-commit-fails`, which holds it past that on purpose. These
+runs follow events, not ticks.
 
-1. The service is submitted with no worker connected, so it stays pending.
-2. A separate process takes SQLite's write lock on `state.db`.
-3. Worker n2 joins. The replica starts while its `running` row waits on the
-   lock.
-4. The coordinator is SIGKILLed.
-5. The lock is released, and the coordinator is started again on its state
-   directory and port.
+| Scenario | Workers × slots | The fault |
+|---|---|---|
+| `service-coordinator-kill-before-commit` | 1×2 | CM13-04. After 2 s under the lock, SIGKILL of the coordinator (`--durable-fsync`). Then the lock is released, and the coordinator starts again on its state directory and port. |
+| `service-coordinator-kill-before-start` | 1×2, n2 through a TCP relay | The window the fix leaves open: the coordinator is killed after the start record commits and before the worker starts the replica. The relay stops forwarding and the lock is released. Once the row reads `running` and the coordinator has logged the `Assign`, the coordinator is SIGKILLed. The relay drops the bytes it held, that `Assign` included, and closes n2's connection, so that dispatch never starts. Then the coordinator starts again. |
+| `service-worker-kill-before-start` | 2×1, n2 through a TCP relay | The same window for a lost worker. n3 joins after the dispatch to n2. Once the row commits and the `Assign` to n2 is logged, n2 is SIGKILLed; the relay held that `Assign`, so n2 never read it. n2 is not restarted. |
+| `service-commit-fails` | 2×2, 2 replicas | rc.5's failed commit: the lock is held for 8 s after the dispatch, past the 5 s busy timeout, so the start records' commit fails, as do its 1 s retries while the lock is held. Then the lock is released. Once both replicas are ready, `kill -9` of slot 0's replica, then of slot 1's. Inconclusive if the coordinator logged no failed commit. |
+| `service-worker-kill-while-committing` | 2×1 | n3 joins after the dispatch to n2. n2 is SIGKILLed while the row still waits on the lock, and then the lock is released. n2 is not restarted. |
 
-The Chronos file's 5 s commit window stands in for the lock. The run is
-inconclusive in either of these cases:
+A held-commit run is inconclusive in any of these cases:
 
-- no replica started while the lock was held;
-- the copy taken before the kill already holds a `running` row.
+- the replica was not dispatched while the lock was held;
+- the row was already committed before a before-commit or while-committing
+  fault;
+- in a before-start scenario, the row did not commit, or the `Assign` was
+  not logged before the fault, or the replica had already started, or the
+  relay held no bytes.
 
-A service run ends at quiescence, the point where the model judges s3: the
-coordinator is up, every replica is ready, and no new start has come for 3 s.
+A service run ends at quiescence, the point where the model judges the
+restarts contract: the coordinator is up, every replica is ready, and no new
+start has come for 3 s.
 
-The run reports only names that the rc.4 model knows, because
-`chronos compare` refuses any other:
+The run reports only names that the rc.5 model knows, because
+`chronos compare` refuses any other.
 
 | Name | Meaning here |
 |---|---|
-| `s3-restart-accounting` | `pass` when `service restarts == replica starts − replicas`, else `fail`. The contract from rc.4's docs is that it `holds`. |
+| `s3b-restart-bound` | `pass` when `replica_starts − replicas ≤ service_restarts ≤ replica_starts − replicas + unstarted_dispatches`, judged once at quiescence over the service, else `fail`; `not_observable` if a number is missing. |
 | `h4-no-orphans` | Only when a worker was killed: no replica process of that worker is alive afterwards. |
 | `h3-acknowledged-survives-restart` | Only after a coordinator restart: the service is still listed, and the epoch rose. |
-| `replica_starts` | The lines in `markers/starts`. |
+| `replica_starts` | The lines in `markers/starts`: the replica processes themselves, never the coordinator's counters. |
 | `service_restarts` | `restarts` from `cmesh service list --json`. |
+| `unstarted_dispatches` | `Assign`s the coordinator logged for the service that no worker logged starting (the trace's `AssignSent` without `TaskStarted`). |
 | `restarts` | Coordinator restarts. |
 | `orphaned_runs` | Live replica processes that are not the replica the coordinator now lists. They are matched by port. |
 
-Under `volatile`, each run also keeps the following:
+Under `volatile`, each service run also keeps the following:
 
-- the endpoints;
-- each orphan's port, and whether it still serves;
-- the stored rows before and after the kill;
-- `reading`, which holds `starts`, `restarts` and `expected_restarts_by_docs`.
+- `dispatches`: each `Assign` the coordinator logged for the service, with
+  its lease, worker, wall time, and whether, where and when a worker
+  started it. Lease numbers carry the coordinator's epoch, so they differ
+  across restarts.
+- `commit_to_spawn`: each coordinator crash and worker loss, its wall time,
+  the stored rows just before it, the dispatches sent but not yet started
+  at that moment, and `in_window`, which is true if it fell between a
+  dispatch's commit and its spawn. These are the events the owner's `k`
+  counts.
+- `faults`, each with `wall_ms`, so that they line up with the log times;
+  `t0_wall_ms` for held-commit runs;
+- the stored rows before and after a kill, and at the end;
+- the endpoints, and each orphan's port and whether it still serves;
+- `reading`: `starts`, `restarts`, `lower_bound` (starts − replicas), the
+  crashes and losses in the window, and the committed dispatches never
+  started.
 
 ## Platforms
 
 The harness supports macOS (`ps`) and Linux (`/proc`). The campaign
 committed here ran on macOS arm64 with
-`cmesh-v1.3.0-rc.4-aarch64-apple-darwin`. The Linux runs (x86_64 or aarch64
+`cmesh-v1.3.0-rc.5-aarch64-apple-darwin`. The Linux runs (x86_64 or aarch64
 `linux-gnu` tarballs) are **pending**: no Linux host was available. Linux is
 the platform the 1.2.1 observations (EXP-0048..0051) came from.
 
