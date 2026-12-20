@@ -89,4 +89,21 @@ steps against any binary. Expected results:
 | Version | Result |
 |---|---|
 | 1.2.1 | `RESULT: FAIL`: `wait` exits 0 |
-| 1.2.2 and later | `RESULT: PASS`: `wait` exits 2, reports `2 cancelled`, and no task process remains |
+| 1.2.2 candidate, 1.2.3 and later | `RESULT: PASS`: `wait` exits 2, reports `2 cancelled`, and no task process remains |
+
+## Checking database hand-over between versions
+
+`scripts/check-db-rollback.sh <writer cmesh> <reader cmesh>` writes a
+database with the first binary, then opens it with the second. The check
+covers:
+
+- finished jobs;
+- stored output;
+- pending work;
+- job numbering.
+
+| Writer → reader | Expected |
+|---|---|
+| 1.2.3 → 1.2.1 | `RESULT: PASS` (both schema 3: a 1.2.3 rollback is safe) |
+| 1.2.3 → 1.3 | `RESULT: PASS` (1.3 migrates the database to schema 4) |
+| 1.3 → 1.2.x | Refused by design. 1.2.x stops with "schema version 4 is newer than this build supports". Back up the state directory before upgrading to 1.3. |
