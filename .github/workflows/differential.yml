@@ -1,0 +1,73 @@
+name: Differential harness
+
+# Runs tests/differential (real coordinator and worker processes, Linux only) and keeps a complete artifact bundle,
+# on success and on failure. A failure is reported as a failure; the bundle is uploaded either way. See
+# tests/differential/README.md and tests/differential/ci-bundle.sh.
+
+on:
+  pull_request:
+    paths:
+      - "tests/differential/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - ".github/workflows/differential.yml"
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Runs per scenario (CHRONOS_RUNS)"
+        required: false
+        default: "1"
+      milestone:
+        description: "A milestone or release run: keep the bundle 90 days instead of 30"
+        type: boolean
+        required: false
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CHRONOS_RUNS: ${{ github.event.inputs.runs || '1' }}
+      CHRONOS_KEEP_LOGS: "1"
+    steps:
+      # The pull request's own head, not the merge commit, so the recorded harness revision is a real commit; full
+      # history, so the harness can tell whether src/ still equals the pinned 1.3.0-rc.3 revision.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --all-targets
+      - name: Run the differential harness
+        id: harness
+        run: |
+          bundle="$RUNNER_TEMP/differential"
+          mkdir -p "$bundle/observations"
+          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+          set +e
+          CHRONOS_OBSERVATION_DIR="$bundle/observations" \
+            cargo test --release --test differential -- --ignored --test-threads 1 2>&1 | tee "$bundle/test-output.txt"
+          status=${PIPESTATUS[0]}
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+        shell: bash
+      - name: Complete the artifact bundle
+        if: always() && steps.harness.outputs.bundle != ''
+        run: sh tests/differential/ci-bundle.sh "${{ steps.harness.outputs.bundle }}" "${{ steps.harness.outputs.status || 1 }}"
+      - name: Upload the artifact bundle
+        if: always() && steps.harness.outputs.bundle != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.harness.outputs.bundle }}
+          # 30 days by default; 90 for a milestone or release run (a manual run with `milestone` set), subject to the
+          # repository's own limit. Significant counterexamples are archived separately, in Chronos.
+          retention-days: ${{ github.event.inputs.milestone == 'true' && 90 || 30 }}
+          if-no-files-found: error
