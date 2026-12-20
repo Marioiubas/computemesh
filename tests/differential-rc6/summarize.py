@@ -33,6 +33,16 @@ for sc in sorted(os.listdir(out)):
             e["reading"] = v["reading"]
         if "wait" in v:
             e["wait"] = v["wait"]
+        # A worker killed with no task process on it. The harness lets this pass in cancel-then-worker-kill (the
+        # cancel's Aborts may land first), but the model still kills it while its tasks run (ADR-0054 §6a), so
+        # Chronos reports h4-no-orphans/orphaned_runs as a discrepancy that is the harness's timing, not ComputeMesh.
+        empty = [f for f in v.get("faults", []) if f.get("fault") == "kill-worker"
+                 and f.get("task_processes_on_worker") == 0]
+        if empty and not e["inconclusive"]:
+            e["notes"] = [f"worker {f.get('target')} had no task process at its kill (tick {f.get('tick')}): the "
+                          "cancel's Aborts landed first, so the model's predicted orphans cannot appear. Chronos's "
+                          "h4-no-orphans/orphaned_runs discrepancy here is the known kind 2 harness timing error "
+                          "(ADR-0054 §6a), not a ComputeMesh result" for f in empty]
         entries.append(e)
     summary[sc] = dict(counts=dict(counts), runs=entries,
                        system_revision=o["system"]["revision"] if entries else None,
@@ -59,5 +69,7 @@ for sc, s in summary.items():
             lines.append(f"  - `cmesh wait` exit {e['wait']['exit']} (json-output.md: {e['wait']['expected_by_json_output_md']})")
         for why in e["inconclusive"]:
             lines.append(f"  - inconclusive: {why}")
+        for why in e.get("notes", []):
+            lines.append(f"  - note: {why}")
 open(os.path.join(out, "SUMMARY.md"), "w").write("\n".join(lines) + "\n")
 print("\n".join(lines))
