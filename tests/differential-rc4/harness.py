@@ -708,7 +708,10 @@ def run_batch(run, s):
                 overlapping_tasks=overlapping, orphaned_runs=len(orphans), restarts=restarts)
 
     state_word = final["job"]["state"] if final else None
-    wait_expected = 0 if state_word == "succeeded" else 2
+    wait_expected = WAIT_EXIT_BY_STATE.get(state_word)
+    props["exit-code"], wait_code = exit_code_verdict(state_word, wait_rc)
+    if wait_code is not None:
+        meas["wait_exit_code"] = wait_code
     volatile = dict(
         join_order=join_order, job=jid, epochs=run.epochs, durable=final["job"]["durable"] if final else None,
         finished=final["job"]["finished"] if final else None, state=state_word,
@@ -1005,6 +1008,15 @@ def scenario_hash(name, chronos_dir):
         return sha256_file(path), path
     return "pending", path
 
+WAIT_EXIT_BY_STATE = {"succeeded": 0, "failed": 2, "cancelled": 2}  # json-output.md, `cmesh wait --json`
+
+def exit_code_verdict(state, rc):
+    """Chronos `exit-code`: did `cmesh wait --json` exit with the code json-output.md gives the job's final state?
+    Returns (property value, wait_exit_code or None)."""
+    if rc is None or state not in WAIT_EXIT_BY_STATE:
+        return "not_observable", rc
+    return ("pass" if rc == WAIT_EXIT_BY_STATE[state] else "fail"), rc
+
 def ms_fields(x, key=""):
     """Chronos reads integers only, inside `volatile` too: every field in seconds (a key with an `s` unit, such as
     `seen_s` or `ended_s_after_tick0`) becomes integer milliseconds under the same key with `ms`, and any other
@@ -1131,24 +1143,56 @@ def cmd_stamp(a):
         if sha == "pending":
             print(f"{name}: {path} still missing")
 
+def migrate_exit_code(obs):
+    """Batch observations only: put the `wait` result already kept under volatile into runs[] as the Chronos F4
+    property `exit-code` and measurement `wait_exit_code`."""
+    v = obs["volatile"]
+    if not isinstance(v.get("wait"), dict):
+        return obs
+    verdict, code = exit_code_verdict(v.get("state"), v["wait"].get("exit"))
+    runs = []
+    for r in obs["runs"]:
+        r = dict(r, properties=dict(r["properties"], **{"exit-code": verdict}))
+        if code is not None:
+            r["measurements"] = dict(r["measurements"], wait_exit_code=code)
+        runs.append(r)
+    return dict(obs, runs=runs)
+
+MIGRATIONS = [
+    ("seconds as floats rewritten as integer milliseconds (keys *_s -> *_ms)",
+     lambda o: dict(o, volatile=ms_fields(o["volatile"]))),
+    ("`exit-code` and `wait_exit_code` added to runs[] from volatile.wait (Chronos F4)", migrate_exit_code),
+]
+
 def cmd_migrate(a):
-    """Rewrite observation.json files written with seconds as floats; the original is kept as observation.v0.json."""
+    """Bring kept observation.json files up to the current format from their own contents, without re-running
+    ComputeMesh. Before a file is rewritten it is kept as the first free observation.vN.json."""
     for root, _, files in os.walk(a.out):
         if "observation.json" not in files:
             continue
-        p, v0 = os.path.join(root, "observation.json"), os.path.join(root, "observation.v0.json")
+        p = os.path.join(root, "observation.json")
         obs = json.load(open(p))
-        new = dict(obs, volatile=ms_fields(obs["volatile"]))
-        if new == obs:
+        new, done = obs, []
+        for what, step in MIGRATIONS:
+            nxt = step(new)
+            if nxt != new:
+                done.append(what)
+            new = nxt
+        if not done:
             continue
-        if not os.path.exists(v0):
-            shutil.copy2(p, v0)
-        new["volatile"]["converted"] = ("seconds as floats rewritten as integer milliseconds (keys *_s -> *_ms) "
-                                        "by harness.py migrate; the file as first written is observation.v0.json")
+        n = 0
+        while os.path.exists(os.path.join(root, f"observation.v{n}.json")):
+            n += 1
+        keep = f"observation.v{n}.json"
+        shutil.copy2(p, os.path.join(root, keep))
+        prior = new["volatile"].get("converted")
+        notes = prior if isinstance(prior, list) else [prior] if prior else []
+        new["volatile"]["converted"] = notes + [f"{w} by harness.py migrate; the file before this is {keep}"
+                                                for w in done]
         with open(p, "w") as f:
             json.dump(new, f, indent=1, sort_keys=True)
             f.write("\n")
-        print(f"migrated {p}")
+        print(f"migrated {p} (kept {keep})")
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

@@ -20,7 +20,7 @@ instrumented.
 | Source | Used for |
 |---|---|
 | `computemesh.cli/v1` JSON from `cmesh status`, `job`, `wait`, `service list` (`--json`) | job and task statuses, outcome letters, service `restarts`, `ready`, `endpoints` |
-| the exit code of `cmesh wait --json` | checked against json-output.md (0 if `succeeded`, else 2); kept under `volatile.wait` |
+| the exit code of `cmesh wait --json` | batch runs: property `exit-code` (pass if it is the code json-output.md gives the final state: 0 for `succeeded`, 2 for `failed` or `cancelled`; not_observable if wait did not finish) and measurement `wait_exit_code`; also under `volatile.wait` |
 | a copy of the coordinator's state directory (its SQLite `state.db`) | each task's stored `attempts`, `losses`, and last result (`attempt`, `lease`) |
 | the process table: `ps` on macOS, `/proc` on Linux | which task or replica processes are alive, sampled every 100 ms |
 | marker files that the task and replica commands write | the pid, worker pid and `CMESH_ATTEMPT` of each task process; one line per replica start |
@@ -52,9 +52,10 @@ names the output folder.
 
 Every number in an observation is an integer, `volatile` included, because
 Chronos reads integers only: wall-clock times are integer milliseconds
-(`*_ms`). `harness.py migrate --out DIR` rewrites files written before this
-rule, which held seconds as floats, and keeps each original as
-`observation.v0.json`.
+(`*_ms`). `harness.py migrate --out DIR` brings kept files up to the current format
+from their own contents (seconds as floats become integer milliseconds; batch
+runs gain `exit-code` and `wait_exit_code` from `volatile.wait`). Before a file
+is rewritten it is kept as the first free `observation.vN.json`.
 
 `harness.py stamp --out DIR` writes `scenario.sha256` into each observation.
 Use it when the observations were written before the Chronos `rc4` scenario
@@ -119,9 +120,11 @@ These are the batch properties:
 | `h2-published-matches-record` | Each succeeded task's fetched `out.txt` is `"<index> <stored attempt>"`. |
 | `h3-acknowledged-survives-restart` | After the restart, the job is still there and whole, and the epoch rose. If the job was durable before the kill, its task statuses are kept. |
 | `h4-no-orphans` | No task process of a killed worker is alive 500 ms after the kill. |
+| `exit-code` | `cmesh wait --json` exits 0 for a `succeeded` job and 2 for a `failed` or `cancelled` one (json-output.md). |
 
 The measurements are `runs_started`, `tasks_run`, `reruns`,
-`overlapping_tasks`, `orphaned_runs` and `restarts`, as in 1.2.1.
+`overlapping_tasks`, `orphaned_runs` and `restarts`, as in 1.2.1, plus
+`wait_exit_code` (Chronos F4) when `cmesh wait --json` finished.
 
 ### Services
 

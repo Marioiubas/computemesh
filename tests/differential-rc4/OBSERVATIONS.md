@@ -131,6 +131,37 @@ runs write milliseconds directly.
 All 42 files, superseded and smoke runs included, now parse with no
 non-integer number.
 
+## Format change: `exit-code` and `wait_exit_code` (kept as observation.v1.json)
+
+Chronos F4 (2b9afec) added the invariant `exit-code` and the measurement
+`wait_exit_code` to the rc.4 predictions. The harness had recorded the exit
+code of `cmesh wait --json` only under `volatile.wait`, so `compare` showed
+both as not_observable.
+
+`harness.py migrate` rebuilt the 16 batch files (14 main runs and 2 smoke
+runs) from `volatile.wait.exit` and `volatile.state`, without re-running
+ComputeMesh. Each file before this change is kept beside it as
+`observation.v1.json`. The verdict is pass if wait exited with the code
+json-output.md gives the job's final state (0 for `succeeded`, 2 for `failed`
+or `cancelled`), fail for any other code, and not_observable if wait did not
+finish. Nothing else in `runs` changed; `volatile.converted` lists both
+conversions. Service files have neither field and were not touched. New runs
+write both directly.
+
+| Scenario | Runs | Final state | `wait_exit_code` | `exit-code` |
+|---|---|---|---|---|
+| publish-restart | 3 | succeeded | 0 | pass |
+| worker-kill | 2 | succeeded | 0 | pass |
+| worker-stop | 2 | succeeded | 0 | pass |
+| stale-partition | 1 | succeeded | 0 | pass |
+| cancel-running | 2 | cancelled | 2 | pass |
+| cancel-then-worker-kill | 2 | cancelled | 2 | pass |
+| worker-loss-bound | 2 | failed | 2 | pass |
+
+No property is checked by the harness alone, so the files carry no
+`harness_only` array: every property they report is one the Chronos rc.4
+model names.
+
 ## Harness errors and superseded runs (kept)
 
 - **`worker-loss-bound` run 1** (harness `eb3e33c`) reported
