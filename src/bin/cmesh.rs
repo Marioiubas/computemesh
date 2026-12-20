@@ -1702,8 +1702,8 @@ async fn shutdown_signal() {
 
 /// Exit code of `cmesh wait` / `submit --wait` for a finished job: 0 only
 /// if every task succeeded. A failed task, a job the coordinator cancelled
-/// (a dependency failed) and, from 1.3, a job a user cancelled (or a
-/// stopped service) give 2, so neither a pipeline script nor an evidence
+/// (a dependency failed) and, from 1.2.2, a job a user cancelled (or, from
+/// 1.3, a stopped service) give 2, so neither a pipeline script nor an evidence
 /// recorder mistakes unfinished work for success.
 fn exit_code(job: &JobView) -> i32 {
     if out::job_state(job) == "succeeded" {
@@ -1978,6 +1978,30 @@ fn readable_coordinator_credentials(worker_dir: &std::path::Path) -> Option<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn finished(succeeded: usize, failed: usize, cancelled: usize) -> JobView {
+        let mut j: JobView = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "j", "total": succeeded + failed + cancelled,
+            "pending": 0, "running": 0, "succeeded": succeeded, "failed": failed,
+            "cancelled": cancelled, "elapsed_ms": 1, "finished": true
+        }))
+        .unwrap();
+        j.durable = true;
+        j
+    }
+
+    /// 1.2.2: exit 0 only when no task failed or was cancelled.
+    #[test]
+    fn wait_exits_nonzero_unless_every_task_succeeded() {
+        assert_eq!(exit_code(&finished(3, 0, 0)), 0);
+        assert_eq!(exit_code(&finished(2, 1, 0)), 2);
+        // A user cancel (no cancel_reason) used to exit 0.
+        assert_eq!(exit_code(&finished(0, 0, 2)), 2);
+        assert_eq!(exit_code(&finished(1, 0, 1)), 2);
+        let mut dep = finished(0, 0, 1);
+        dep.cancel_reason = Some("dependency failed".into());
+        assert_eq!(exit_code(&dep), 2);
+    }
 
     #[test]
     fn quoting_warning_only_for_split_arguments() {

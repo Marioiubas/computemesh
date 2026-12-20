@@ -14,7 +14,7 @@ the failure semantics only change in backward-compatible ways.
   (and for a stopped service), not 0. Exit 0 now means every task
   succeeded, so scripts and evidence recorders no longer count cancelled
   work as a success. Jobs the coordinator cancelled (a dependency failed)
-  already exited 2.
+  already exited 2. (Also in 1.2.2.)
 - **Database schema 4: no downgrade to 1.2.** The schema has no new tables;
   the version bump makes 1.0-1.2 refuse a 1.3 database instead of replaying
   broker jobs as native ones. Back up the state directory before upgrading
@@ -95,6 +95,21 @@ the failure semantics only change in backward-compatible ways.
 
 - Windows workers report their memory (`GlobalMemoryStatusEx`) instead of 0,
   so jobs that reserve memory can run on them without `--memory`.
+
+## [1.2.2] - unreleased
+
+Maintenance release. No protocol, database or flag changes; 1.2.1 workers,
+coordinators and databases work unchanged.
+
+### Fixed
+
+- **`cmesh wait` and `submit --wait` exit 2 for a job a user cancelled.**
+  They exited 0, so a script or an evidence recorder counted cancelled work
+  as a success (found by Noetform's Alpha 001 acceptance case
+  `cancelled-workload-released-1.2.1`). Exit 0 now means every task
+  succeeded; a failed task, a `cmesh cancel` and a coordinator cancel
+  (a dependency did not succeed) all exit 2. Scripts that treated exit 0
+  after `cmesh cancel` as normal need to accept 2.
 
 ## [1.2.1] - 2026-12-08
 
