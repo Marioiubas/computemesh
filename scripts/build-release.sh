@@ -19,9 +19,10 @@ TOOLCHAIN=1.96.0
 target=${1:?usage: $0 <target> <out-dir>}
 out=${2:?usage: $0 <target> <out-dir>}
 root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$root"
+# <out-dir> is relative to where the script was started, not the checkout.
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+cd "$root"
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
     echo "error: the checkout has uncommitted changes; a release is built from a commit" >&2
@@ -47,7 +48,9 @@ us=$(printf '\037')
 # rustc sees native paths: on Windows (Git Bash) /d/a/x is D:\a\x.
 native() { if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
 flags="--remap-path-prefix=$(native "$root")=/build/computemesh$us--remap-path-prefix=$(native "$cargo_home")=/cargo"
-case $target in *-windows-msvc) flags="$flags$us-Clink-arg=/Brepro" ;; esac
+brepro=
+case $target in *-windows-msvc) brepro=" -C link-arg=/Brepro" ;; esac
+[ -z "$brepro" ] || flags="$flags$us-Clink-arg=/Brepro"
 export CARGO_ENCODED_RUSTFLAGS="$flags"
 # A target dir of its own, so a developer's cached artifacts cannot leak in.
 export CARGO_TARGET_DIR="$root/target/release-build"
@@ -68,7 +71,7 @@ bin="$CARGO_TARGET_DIR/$target/release/$exe"
     echo "target: $target"
     echo "source_date_epoch: $SOURCE_DATE_EPOCH"
     echo "cargo_lock_sha256: $("$python" -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' Cargo.lock)"
-    echo "rustflags: --remap-path-prefix=<checkout>=/build/computemesh --remap-path-prefix=<cargo-home>=/cargo$(case $target in *-windows-msvc) echo ' -C link-arg=/Brepro';; esac)"
+    echo "rustflags: --remap-path-prefix=<checkout>=/build/computemesh --remap-path-prefix=<cargo-home>=/cargo$brepro"
     echo "binary_sha256: $("$python" -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$bin")"
     echo "rustc:"
     rustc "+$TOOLCHAIN" -vV | sed 's/^/  /'
