@@ -76,5 +76,20 @@ bin="$CARGO_TARGET_DIR/$target/release/$exe"
     echo "rustc:"
     rustc "+$TOOLCHAIN" -vV | sed 's/^/  /'
     echo "cargo: $(cargo "+$TOOLCHAIN" -V)"
+    # The build environment: a rebuild on another OS family, C library,
+    # SDK or linker can legitimately produce different bytes.
+    echo "host: $(uname -srm)"
+    echo "runner_image: ${ImageOS:-none} ${ImageVersion:-}"
+    case $(uname -s) in
+    Linux)
+        echo "libc: $(ldd --version 2>&1 | head -n1)"
+        echo "cc: $(cc --version 2>&1 | head -n1)"
+        ;;
+    Darwin)
+        echo "macos_sdk: $(xcrun --show-sdk-version 2>&1)"
+        echo "xcode: $(xcodebuild -version 2>&1 | head -n1)"
+        echo "ld: $(ld -v 2>&1 | head -n1)"
+        ;;
+    esac
 } > "$out/$name.buildinfo"
 cat "$out/$name.buildinfo"
