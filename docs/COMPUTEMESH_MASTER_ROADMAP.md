@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-20, branch `rc/1.3` (version `1.3.0-rc.4`).
+Status as of 2026-12-20, branch `rc/1.3` (version `1.3.0-rc.5`).
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -22,7 +22,7 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.2.1 | Security release | Published (tag `v1.2.1`, crates.io) |
 | 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | **Held by the owner** (affected SQLite). Kept unpublished as the historical candidate: `release-1.2.2` at `278c45e`, PR #12. |
 | 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | **Released 2026-12-20.** Built from `62fbc19`; the GitHub release, `main` and crates.io all match the reviewed candidate. PR #13 merged. |
-| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **rc.4** on `rc/1.3`. It contains rc.3 (the CM13-01 health-check fix, plus `main` merged) and the Chronos findings D-1 and D-2 (service `restarts` accounting). It needs fresh CI and independent verification. rc.3 (`101532e`), rc.2 and rc.1 are frozen unchanged as `candidate/1.3.0-rc.N`, and none of their acceptance carries over. Draft PR #11. Not tagged, merged or published. |
+| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **rc.5** on `rc/1.3`: rc.4 plus the CM13-04 fix (a service replica starts only after its start record commits), authorized by the owner after the rc.4 review (HOLD). It needs fresh CI and independent verification. rc.4 (`0ed3df1`), rc.3, rc.2 and rc.1 are frozen unchanged as `candidate/1.3.0-rc.N`, and none of their acceptance carries over. Draft PR #11. Not tagged, merged or published. |
 | 1.4–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
@@ -115,7 +115,7 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 - **The client refuses services on an old coordinator.** `submit_with_id` now refuses services when the coordinator lacks the `services` feature. An older coordinator would run each replica once, as a task.
 - **The JSON output shows each worker's broker.** In `cmesh status --json`, each worker gains `broker: {contract, policy_digest} | null`. This is a compatible addition within `computemesh.cli/v1`.
 
-## Compatibility matrix (1.3.0-rc.4)
+## Compatibility matrix (1.3.0-rc.5)
 
 | Combination | Behaviour |
 |---|---|
@@ -146,7 +146,7 @@ refused, and which limits are enforced versus only reserved. In short:
   request. macOS cannot enforce memory or process counts, and nothing
   claims it does.
 
-## Known limitations (1.3.0-rc.4)
+## Known limitations (1.3.0-rc.5)
 
 - **Services cannot run under broker isolation.** They are refused at submit.
 - **The broker does not isolate GPUs.** Broker jobs cannot reserve GPUs.
@@ -172,7 +172,8 @@ These are for the owner. Nothing here is decided by this branch.
    - **CM13-03**, the IntelligenceOS adapter: pushed separately for its own review.
    - **Chronos differential campaign:** planned in Chronos ADR-0053, draft PR `Marioiubas/chronos#1`.
      - Its first findings, D-1 (`restarts` undercounted) and D-2 (replica `attempts` documented wrongly), are fixed in rc.4.
-     - Running the comparison against rc.4 waits on owner decisions: pin the candidate as a Chronos model, port the harness, and model services.
+     - The rc.4 review asked Chronos to run its comparison against rc.4 with a model pinned to that exact commit, including the CM13-04 crash-consistency defect. That campaign is under way.
+   - **rc.4 independent review: HOLD.** It found CM13-04 (a replica could start before its start record committed; a coordinator crash then hid a restart). Fixed in rc.5, see `docs/design/cm13-04-service-start-durability.md`.
    - New Sandbox authority, obligation and restrictive-composition contracts are a separately reviewed milestone. The pinned Sandbox integration stays as it is.
 3. **Alpha 001: postponed entirely by the owner.** Its pins, acceptance
    contracts, isolation-case requirements and verdicts stay untouched until

@@ -1,6 +1,6 @@
 # CM13-04: crash-consistent service restart accounting
 
-Status: **proposal**, on branch `fix/cm13-04`. It is not part of any candidate. A successor candidate needs owner authorization.
+Status: **in 1.3.0-rc.5**, authorized by the owner after the rc.4 review. It was proposed in PR #18.
 
 ## The defect (1.3.0-rc.4)
 
