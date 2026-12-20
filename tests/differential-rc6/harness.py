@@ -56,8 +56,8 @@ DEFAULT_CHRONOS = os.path.expanduser("~/intelligenceos/chronos/rust/differential
 
 # ---------------------------------------------------------------------------
 # Scenarios. Names match the Chronos files under rust/differential/rc6/ (the
-# rc.6 pin; until it exists, scenario.sha256 reads `pending` and `harness.py
-# stamp` fills it in). They are the rc5 files, every scenario kept.
+# rc.6 pin, ADR-0056; a missing file gives scenario.sha256 `pending`, and
+# `harness.py stamp` fills it in). They are rc.5's names, every scenario kept.
 # ---------------------------------------------------------------------------
 
 def batch(file, workers, slots, ticks, tasks, faults, horizon, durable=False, relayed=()):
