@@ -403,7 +403,9 @@ persisted: it starts at once and, after a crash, runs again.
   before it starts. `restarts` is therefore at least the real restarts and
   never more than one ahead of them, apart from the *k* allowance. With
   workers older than 1.3.0-rc.7, each attempt that never started also counts
-  one, on top of *k* (see the next bullets).
+  one, on top of *k* (see the next bullets). A service's `restarts` is the
+  sum over its replicas, so these allowances add up: a service stopped while
+  two replicas wait out their backoff is two ahead.
 - **Cancelled, lost or replaced while committing.** If the service is
   stopped, the worker is lost, or the replica is dispatched again before the
   commit lands, the assignment is not sent. A stopped service's replica is

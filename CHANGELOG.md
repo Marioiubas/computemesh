@@ -57,7 +57,8 @@ the failure semantics only change in backward-compatible ways.
     [failure semantics](docs/failure-semantics.md#exec-health-checks-13-services).
   - A service's `restarts` counts every restart of its replicas: every exit,
     every lost worker, and every coordinator restart that finds a replica
-    running (since CM13-04, every committed start after the first). Up
+    running, each counted when it becomes due (see the CM13-04 entries below
+    and failure semantics). Up
     to 1.3.0-rc.3 it counted only the replicas' own exits. A replica's start
     is now persisted, so a coordinator restart can be counted; batch starts
     are still not persisted. For a replica, a task's `attempts` counts its
@@ -84,8 +85,8 @@ the failure semantics only change in backward-compatible ways.
   - The `restarts` docs now say when a restart is counted: when it becomes
     due (an exit, a lost worker, a coordinator restart), not when the
     replica starts again. While a replica waits for its next start, or if
-    the service is stopped before it, `restarts` is one more than its starts
-    minus one (found by the independent verification of 1.3.0-rc.7; the
+    the service is stopped before it, that replica counts one more than its
+    starts minus one; a service's total is the sum over its replicas (found by the independent verification of 1.3.0-rc.7; the
     behaviour is unchanged since 1.3.0-rc.4).
   - Replicas use the same placement and resource reservations as tasks:
     `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.

@@ -49,8 +49,9 @@ cmesh service stop 2        # kill the replicas; they are not restarted
   spawn) is not counted (1.3.0-rc.7 and later workers). A replica starts
   only once its start is on disk, so a crash never hides a restart. A crash or
   a lost worker just after that write can count a start whose process never
-  ran. *RESTARTS* is therefore at least the real restarts, at most one ahead
-  of them, plus one per such crash (see
+  ran. *RESTARTS* is the sum over the service's replicas. It is therefore at
+  least the real restarts, at most one ahead of them per replica (one for each
+  replica waiting to start again), plus one per such crash (see
   [failure semantics](failure-semantics.md#service-replica-starts-and-restarts-13-services)).
   `cmesh job <id> -o` shows the last exit of each replica.
 - **Stopping.** `cmesh service stop` kills every replica's process tree and
