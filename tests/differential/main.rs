@@ -739,6 +739,31 @@ fn started(pid: i32) -> Option<String> {
     ps_table().get(&pid).map(|p| p.started.clone())
 }
 
+/// A process as `ppid P pgid G state S: COMMAND`, for the notes: from `/proc`, or from `ps` without one.
+fn describe(pid: i32) -> Option<String> {
+    let (ppid, pgid, state) = if procfs() {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest: Vec<String> = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .take(3)
+            .map(str::to_string)
+            .collect();
+        if rest.len() < 3 {
+            return None;
+        }
+        (rest[1].clone(), rest[2].clone(), rest[0].clone())
+    } else {
+        let p = ps_table().get(&pid)?.clone();
+        (p.ppid, p.pgid, p.state)
+    };
+    Some(format!(
+        "ppid {ppid} pgid {pgid} state {state}: {}",
+        command_line(pid).unwrap_or_default()
+    ))
+}
+
 /// A process's command line, its arguments joined by single spaces: from `/proc`, or from `ps` without one.
 fn command_line(pid: i32) -> Option<String> {
     if procfs() {
@@ -767,22 +792,24 @@ fn ps_table() -> PsTable {
     }
     let mut table = BTreeMap::new();
     if let Ok(out) = Command::new("ps")
-        .args(["-A", "-ww", "-o", "pid=,stat=,lstart=,command="])
+        .args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command="])
         .output()
     {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            // pid, state, the five words of `lstart` (as in `Mon Dec 21 10:00:00 2026`), then the command.
-            if fields.len() < 7 {
+            // pid, ppid, pgid, state, the five words of `lstart` (as in `Mon Dec 21 10:00:00 2026`), then the command.
+            if fields.len() < 9 {
                 continue;
             }
             if let Ok(pid) = fields[0].parse::<i32>() {
                 table.insert(
                     pid,
                     PsEntry {
-                        state: fields[1].to_string(),
-                        started: fields[2..7].join(" "),
-                        command: fields[7..].join(" "),
+                        ppid: fields[1].to_string(),
+                        pgid: fields[2].to_string(),
+                        state: fields[3].to_string(),
+                        started: fields[4..9].join(" "),
+                        command: fields[9..].join(" "),
                     },
                 );
             }
@@ -795,6 +822,8 @@ fn ps_table() -> PsTable {
 /// One process in the `ps` table.
 #[derive(Clone, Debug)]
 struct PsEntry {
+    ppid: String,
+    pgid: String,
     state: String,
     started: String,
     command: String,
@@ -859,7 +888,12 @@ struct CheckChild {
     identity: Option<String>,
     /// Set once the pid named another process (it was reused after the child ended).
     reused: bool,
+    /// The process as [`describe`] saw it at its latest sample past [`CHECK_CHILD_BOUND`] (for the notes).
+    late: Option<String>,
 }
+
+/// s7's bound: how long after it was first seen a check child may still be alive.
+const CHECK_CHILD_BOUND: Duration = Duration::from_secs(2);
 
 impl CheckChild {
     /// Samples the child: alive only while its pid still names the process first seen with it.
@@ -877,6 +911,9 @@ impl CheckChild {
             Some(_) => {}
         }
         self.last_alive = Some(now);
+        if now.saturating_duration_since(self.first_seen) > CHECK_CHILD_BOUND {
+            self.late = describe(pid).or(self.late.take());
+        }
     }
 }
 
@@ -890,6 +927,7 @@ fn read_check_pids(markers: &Path, checks: &mut BTreeMap<i32, CheckChild>, now: 
             last_alive: None,
             identity: None,
             reused: false,
+            late: None,
         });
     }
 }
@@ -2397,7 +2435,7 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
         let observed = if children.is_empty() {
             "not_exercised"
         } else {
-            verdict(longest <= Duration::from_secs(2))
+            verdict(longest <= CHECK_CHILD_BOUND)
         };
         harness_only.insert(
             "s7-exec-check-tree",
@@ -2415,6 +2453,15 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
             ms(longest),
             children.values().filter(|c| c.reused).count()
         ));
+        for (pid, c) in children.iter().filter(|(_, c)| c.late.is_some()).take(5) {
+            notes.push(format!(
+                "s7: pid {pid} alive {} ms after first seen; last seen as {}",
+                ms(c.last_alive
+                    .map(|l| l.saturating_duration_since(c.first_seen))
+                    .unwrap_or_default()),
+                c.late.as_deref().unwrap_or("")
+            ));
+        }
     } else {
         notes.push("s5 is not reported: without a health check a replica is ready at once, which 250 ms samples cannot confirm".into());
     }
