@@ -38,7 +38,7 @@ That is two real starts and `restarts` 0. Reproduced 3 of 3 on the rc.4 binary, 
 
    A worker lost while the commit is still pending, or before `Assign` was sent, counts nothing (CM13-05). The scheduler marks each held replica's reservation `unsent` until `Assign` goes out. rc.5 counted that loss as well, which the Chronos rc.5 model found: a restart outside the bound.
 
-   The coordinator cannot tell these cases apart from a started replica without a durable record on the worker. So `restarts` counts *committed dispatches after the first*. Each is a start or a start that was cut short.
+   The coordinator cannot tell these cases apart from a started replica without a durable record on the worker. So `restarts` counts *committed dispatches after the first*. Each is a start or a start that was cut short. (Precisely: each restart is counted when it becomes due, at the exit or loss, so `restarts` runs one ahead while a replica waits for its next start. See failure-semantics.md; clarified in 1.3.0-rc.8.)
 4. **The record must still be current when the commit lands.** If anything changed while the commit was pending, `Assign` is not sent:
    - **The job was cancelled.** The slot is released as if the worker had reported the abort, and the job can finish.
    - **The worker was lost.** It was already requeued; its old lease is fenced.

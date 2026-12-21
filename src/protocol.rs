@@ -786,7 +786,8 @@ pub struct JobView {
     /// 1.3: endpoints of a service's ready replicas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
-    /// 1.3: replica restarts so far (a service's exits, of any kind).
+    /// 1.3: replica restarts so far, counted when due: a replica's exits,
+    /// lost workers and coordinator restarts (docs/failure-semantics.md).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub restarts: u32,
 }

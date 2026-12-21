@@ -189,7 +189,7 @@ the checks. Check names and details are for people.
 | `depends_on` | integer[] | Jobs it waits for (`--after`, `--inputs-from`) |
 | `cancel_reason` | string \| null | Set when the coordinator cancelled it (a dependency failed); null when a user cancelled it |
 | `endpoints` | string[] | Services: `host:port` of each ready replica |
-| `restarts` | integer | Services: replica restarts so far, counted as every committed start of a replica after its first. A replica is started again after it exits, after its worker is lost, and after a coordinator restart that finds it running. It is never less than a replica's actual starts minus one. It can be one more per coordinator crash or lost worker that falls between a start being committed and the worker starting the process. See [failure semantics](failure-semantics.md#service-replica-starts-and-restarts-13-services). |
+| `restarts` | integer | Services: replica restarts so far. A restart is counted when it becomes due: when a replica exits, when its worker is lost, and when a coordinator restart finds it running. An attempt whose process never started is not counted (1.3.0-rc.7 and later workers). It is never less than a replica's actual starts minus one. It is one more than that while a replica waits for its next start (restart backoff, or no worker free), and stays so if the service is stopped in that gap. It can also be one more per coordinator crash or lost worker that falls between a start being committed and the worker starting the process. See [failure semantics](failure-semantics.md#service-replica-starts-and-restarts-13-services). |
 
 `state` is one word for where the job stands:
 

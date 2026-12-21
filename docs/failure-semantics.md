@@ -377,17 +377,33 @@ CM13-04 fix, after 1.3.0-rc.4). The coordinator writes the replica's
 before it sends the worker the assignment. A batch task's start is not
 persisted: it starts at once and, after a crash, runs again.
 
+- **A restart is counted when it becomes due, not when it starts.** A
+  replica's restart is counted at the event that makes it due: its exit
+  (`attempts`), the loss of its worker, or a coordinator restart that found
+  it `running` (`losses`). The next start comes later: after the restart
+  backoff, once a worker can take the replica, or never, if the service is
+  stopped first. So while a replica waits to start again, `restarts` already
+  includes that restart, and it keeps it if the service is stopped in the
+  gap. Example: a replica that starts 3 times, exits a 3rd time and is
+  stopped during the backoff shows `restarts` 3.
 - **`restarts` never undercounts.** For every replica, `restarts` is at
   least its starts minus one, however often the coordinator or its workers
-  crash. Each start follows a committed record, and the next start of the
-  same replica counts one restart: through its exit (`attempts`), its lost
-  worker, or a coordinator restart that found it `running` (`losses`).
-- **`restarts` can overcount by one** per coordinator crash that falls
-  between the commit and the worker starting the process, or per lost worker
-  that had already been sent the assignment but had not started it: the
-  dispatch is counted although nothing started. The coordinator cannot tell
-  this apart from a started replica. So `restarts` counts *committed
-  dispatches after the first*.
+  crash. Each start follows a committed record, and every start but the
+  first is preceded by the event that counted it.
+- **`restarts` can overcount** by one per coordinator crash that falls
+  between the commit and the worker starting the process, and by one per
+  lost worker that had already been sent the assignment but had not started
+  it: the dispatch is counted although nothing started. The coordinator
+  cannot tell this apart from a started replica.
+- **The bound.** For each replica, with *k* such crashes and losses:
+  `starts − 1 ≤ restarts ≤ starts + k`. While the replica's latest start is
+  still running, or the service was stopped while it ran, `restarts` is at
+  most `starts − 1 + k`. The extra one above that appears only while a
+  restart is due but not yet started, and stays if the service is stopped
+  before it starts. `restarts` is therefore at least the real restarts and
+  never more than one ahead of them, apart from the *k* allowance. With
+  workers older than 1.3.0-rc.7, each attempt that never started also counts
+  one, on top of *k* (see the next bullets).
 - **Cancelled, lost or replaced while committing.** If the service is
   stopped, the worker is lost, or the replica is dispatched again before the
   commit lands, the assignment is not sent. A stopped service's replica is
@@ -402,7 +418,10 @@ persisted: it starts at once and, after a crash, runs again.
   start the replica's process (no free port, its workspace or inputs cannot
   be prepared, the spawn fails, or the broker refuses it), the replica waits
   out its restart backoff and is tried again, but `restarts` and `attempts`
-  do not change. The task's last result shows why (`failed to start: …`).
+  do not change. The task's last result shows why: usually
+  `failed to start: …`, or for inputs `timed out after Ns (fetching
+  inputs)`, `this worker has no artifact store …` or `the coordinator does
+  not support artifacts …`.
   This needs a 1.3.0-rc.7 or later worker: an older one does not say whether
   the process started, so its failed attempts count as before (CM13-06,
   fixed after 1.3.0-rc.6). A broker result in state `error` counts, since

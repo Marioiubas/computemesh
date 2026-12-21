@@ -391,7 +391,7 @@ failed).
 | `cancel_reason` | string? *opt* | 1.2 | Set only when the **coordinator** cancelled the job (a dependency failed). Null when a user cancelled it |
 | `service` | bool *opt* | 1.3u | |
 | `endpoints` | [string] *opt* | 1.3u | `host:port` of the replicas that are `Running` and `ready`. IPv6 hosts are **not** bracketed |
-| `restarts` | u32 *opt* | 1.3u | The sum of replica `attempts`, i.e. exits reported by results. Restarts caused by worker loss are **not** counted (§11) |
+| `restarts` | u32 *opt* | 1.3u | Replica restarts, counted when due (exits, lost workers, coordinator restarts). This snapshot originally said worker losses were not counted (§11); that was resolved before 1.3.0. See [json-output.md](json-output.md) for the current definition |
 
 **`TaskView`**
 
@@ -1179,7 +1179,8 @@ The server's side of the contract:
    which only grows on a reported result. A worker loss increments the
    internal `losses` counter instead, so those restarts are **not
    counted**. They are also immediate (front of the queue), not subject to
-   backoff.
+   backoff. *Resolved in the 1.3 release candidates: worker losses are now
+   counted; see [failure semantics](failure-semantics.md#service-replica-starts-and-restarts-13-services).*
 4. **`CMESH_PORT` is missing from `docs/security-model.md`.** Its list of
    the only `CMESH_*` variables a task sees omits `CMESH_PORT` (and the
    non-prefixed `PORT`), which services set (`worker.rs apply_task_env`,

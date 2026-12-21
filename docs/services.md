@@ -41,12 +41,16 @@ cmesh service stop 2        # kill the replicas; they are not restarted
   disconnected. A replica that ran for 60 s or more restarts after 1 s. Quick
   exits double the wait each time, up to `--max-backoff` (300 s). Services are
   never abandoned, however often a replica fails. The *RESTARTS* column shows
-  the total: every committed start of a replica after its first, whether it
-  followed an exit, a lost worker or a coordinator restart. A replica starts
+  the total. A restart is counted when it becomes due: at a replica's exit,
+  its lost worker, or a coordinator restart. So while a replica waits out its
+  backoff, or waits for a worker, the restart it is waiting for is already
+  counted, and it stays counted if the service is stopped first. An attempt
+  whose process never started (no free port, workspace or inputs, failed
+  spawn) is not counted (1.3.0-rc.7 and later workers). A replica starts
   only once its start is on disk, so a crash never hides a restart. A crash or
   a lost worker just after that write can count a start whose process never
-  ran: *RESTARTS* is at least the real restarts, and at most one more per
-  such crash (see
+  ran. *RESTARTS* is therefore at least the real restarts, at most one ahead
+  of them, plus one per such crash (see
   [failure semantics](failure-semantics.md#service-replica-starts-and-restarts-13-services)).
   `cmesh job <id> -o` shows the last exit of each replica.
 - **Stopping.** `cmesh service stop` kills every replica's process tree and

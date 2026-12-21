@@ -81,6 +81,12 @@ the failure semantics only change in backward-compatible ways.
     independent verification of 1.3.0-rc.6). Workers report it in the new
     optional `TaskResult.started` field; results without it (older
     workers) count as before.
+  - The `restarts` docs now say when a restart is counted: when it becomes
+    due (an exit, a lost worker, a coordinator restart), not when the
+    replica starts again. While a replica waits for its next start, or if
+    the service is stopped before it, `restarts` is one more than its starts
+    minus one (found by the independent verification of 1.3.0-rc.7; the
+    behaviour is unchanged since 1.3.0-rc.4).
   - Replicas use the same placement and resource reservations as tasks:
     `--cpus`, `--mem`, `--gpus`, `--vram`, `--require` and `--input`.
 - **Runtime adapters:** `--runtime llama.cpp --model FILE.gguf` serves a model
