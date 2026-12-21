@@ -135,7 +135,7 @@ exit.
 
 | Property | How the harness decides it |
 |---|---|
-| `s1-replicas-stay-up` | No `job --json` sample shows a replica `succeeded` or `failed`, or `cancelled` before the stop, and no replica stays `pending` longer than `--max-backoff` + 3.75 s + 3 s while the coordinator answers. |
+| `s1-replicas-stay-up` | No `job --json` sample shows a replica `succeeded` or `failed`, or `cancelled` before the stop, and no replica stays `pending` longer than `--max-backoff` + 3.75 s + 3 s while the coordinator answers. It is `not_exercised` unless a replica process ended during the run, a replica was placed again (a killed worker's replicas can outlive it), or the coordinator was restarted, as in the model (Chronos ADR-0054). |
 | `s2-restart-backoff` | For each pair of consecutive runs of a replica whose first run ended by an exit: the second run's pid file is written no sooner than the backoff − 0.3 s after the first run's last sample, and no later than the backoff + 3.75 s (the restart sweep) + 1.5 s. The backoff follows `docs/services.md` and `scheduler.rs`: 1 s after a run of 60 s or more or a first quick exit, then doubling, up to `--max-backoff`; a loss leaves the streak alone. A replica's pairs after one that meets a loss window are not judged until a run of 60 s or more resets the streak, because an exit inside the window still counts for the coordinator. `not_exercised` when no pair qualifies. |
 | `s3-endpoints-ready` | In every `job --json` sample the job's `endpoints` are exactly the `endpoint`s of its `running` replicas whose `replica` is `ready`, and in every `service list --json` sample `ready` equals the number of `endpoints`. |
 | `s4-fenced-reports` | **Not observable**: leases are not exposed. |

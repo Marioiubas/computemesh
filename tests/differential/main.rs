@@ -2237,16 +2237,25 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
             ms(pending_bound)
         ));
     }
+    // s1 is exercised only when a replica stopped and had to run again or end with its service, as in the model
+    // (Chronos ADR-0054): a replica process that ended during the run, a replica placed again (a second run of one
+    // index; a killed worker's replicas can outlive it as orphans), or a coordinator restart.
+    let stopped_runs = runs
+        .iter()
+        .filter(|r| !alive_at_end.contains(&r.pid))
+        .count();
+    let placed_again: usize = by_index.values().map(|l| l.len().saturating_sub(1)).sum();
     properties.insert(
         "s1-replicas-stay-up",
-        if samples == 0 {
+        if samples == 0 || (stopped_runs == 0 && placed_again == 0 && coordinator_restarts == 0) {
             "not_exercised"
         } else {
             verdict(s1_bad.is_empty())
         },
     );
     notes.push(format!(
-        "s1 from {samples} samples of job --json every 250 ms: no replica succeeded or failed, none was cancelled \
+        "s1 from {samples} samples of job --json every 250 ms, exercised by {stopped_runs} replica runs that ended, \
+         {placed_again} placed again and {coordinator_restarts} coordinator restarts: no replica succeeded or failed, none was cancelled \
          before the stop, none waited pending longer than --max-backoff + 3.75 s + 3 s"
     ));
 
