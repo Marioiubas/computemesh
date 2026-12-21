@@ -888,6 +888,10 @@ struct CheckChild {
     identity: Option<String>,
     /// Set once the pid named another process (it was reused after the child ended).
     reused: bool,
+    /// Set once the child has been sampled (its identity is taken then, or never).
+    sampled: bool,
+    /// Set when the child was already gone at its first sample: it is never counted alive.
+    gone: bool,
     /// The process as [`describe`] saw it at its latest sample past [`CHECK_CHILD_BOUND`] (for the notes).
     late: Option<String>,
 }
@@ -898,12 +902,26 @@ const CHECK_CHILD_BOUND: Duration = Duration::from_secs(2);
 impl CheckChild {
     /// Samples the child: alive only while its pid still names the process first seen with it.
     fn sample(&mut self, pid: i32, now: Instant) {
-        if self.reused || !alive(pid) {
+        // The identity is taken at the first sample after the pid was read, or never: a child already gone then was
+        // never seen alive, and a later process with its pid (after the pids wrap) is not it.
+        let first = !self.sampled;
+        self.sampled = true;
+        if self.reused || self.gone {
             return;
         }
-        let Some(start) = started(pid) else { return };
+        let start = if alive(pid) { started(pid) } else { None };
+        let Some(start) = start else {
+            if first {
+                self.gone = true;
+            }
+            return;
+        };
         match &self.identity {
-            None => self.identity = Some(start),
+            None if first => self.identity = Some(start),
+            None => {
+                self.gone = true;
+                return;
+            }
             Some(first) if *first != start => {
                 self.reused = true;
                 return;
@@ -927,6 +945,8 @@ fn read_check_pids(markers: &Path, checks: &mut BTreeMap<i32, CheckChild>, now: 
             last_alive: None,
             identity: None,
             reused: false,
+            sampled: false,
+            gone: false,
             late: None,
         });
     }
