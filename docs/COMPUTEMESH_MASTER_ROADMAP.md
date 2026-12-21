@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-21, branch `rc/1.3` (version `1.3.0-rc.8`).
+Status as of 2026-12-21, branch `rc/1.3` (version `1.3.0-rc.9`).
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -22,7 +22,7 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.2.1 | Security release | Published (tag `v1.2.1`, crates.io) |
 | 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | **Held by the owner** (affected SQLite). Kept unpublished as the historical candidate: `release-1.2.2` at `278c45e`, PR #12. |
 | 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | **Released 2026-12-20.** Built from `62fbc19`; the GitHub release, `main` and crates.io all match the reviewed candidate. PR #13 merged. |
-| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **rc.8** on `rc/1.3`: rc.7 plus documentation only. The `restarts` docs now say a restart is counted when it becomes due, so `restarts` is one ahead while a replica waits for its next start (F-2 and F-3 of the rc.7 verification; behaviour unchanged since rc.4). Authorized by the owner, who chose the docs fix. rc.7 (`aceac04`) added the CM13-06 fix. It needs fresh CI and independent verification. rc.7, rc.6 (`f5f01e2`), rc.5, rc.4, rc.3, rc.2 and rc.1 are frozen unchanged as `candidate/1.3.0-rc.N`, and none of their acceptance carries over. Draft PR #11. Not tagged, merged or published. |
+| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **rc.9** on `rc/1.3`: rc.8 plus documentation only: the `restarts` allowance is per replica, so a service's total can be one ahead per waiting replica (F-4 and F-5 of the rc.8 verification). rc.8 (`6e7f32d`) was rc.7 plus documentation only. The `restarts` docs now say a restart is counted when it becomes due, so `restarts` is one ahead while a replica waits for its next start (F-2 and F-3 of the rc.7 verification; behaviour unchanged since rc.4). Authorized by the owner, who chose the docs fix. rc.7 (`aceac04`) added the CM13-06 fix. It needs fresh CI and independent verification. rc.8, rc.7, rc.6 (`f5f01e2`), rc.5, rc.4, rc.3, rc.2 and rc.1 are frozen unchanged as `candidate/1.3.0-rc.N`, and none of their acceptance carries over. Draft PR #11. Not tagged, merged or published. |
 | 1.4–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
@@ -115,7 +115,7 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 - **The client refuses services on an old coordinator.** `submit_with_id` now refuses services when the coordinator lacks the `services` feature. An older coordinator would run each replica once, as a task.
 - **The JSON output shows each worker's broker.** In `cmesh status --json`, each worker gains `broker: {contract, policy_digest} | null`. This is a compatible addition within `computemesh.cli/v1`.
 
-## Compatibility matrix (1.3.0-rc.8)
+## Compatibility matrix (1.3.0-rc.9)
 
 | Combination | Behaviour |
 |---|---|
@@ -146,7 +146,7 @@ refused, and which limits are enforced versus only reserved. In short:
   request. macOS cannot enforce memory or process counts, and nothing
   claims it does.
 
-## Known limitations (1.3.0-rc.8)
+## Known limitations (1.3.0-rc.9)
 
 - **Services cannot run under broker isolation.** They are refused at submit.
 - **The broker does not isolate GPUs.** Broker jobs cannot reserve GPUs.
@@ -177,6 +177,7 @@ These are for the owner. Nothing here is decided by this branch.
    - **CM13-05**, found by the Chronos rc.5 model (`Marioiubas/chronos#4`): rc.5 counted a restart when a worker was lost before a replica's start was sent to it, outside the `restarts` bound. Fixed in rc.6 (PR #20).
    - **rc.6 independent verification: HOLD** on F-1 (CM13-06): a service replica attempt that failed before its process started was counted as a restart (1 start, `restarts` 6, with no crash). CM13-04 and CM13-05 verified fixed. Fixed in rc.7 (PR #24).
    - **rc.7 independent verification: HOLD** on F-2 (Low, docs): `restarts` counts a restart when it becomes due, so it is one ahead of starts while a replica waits to start again, and stays so if the service is stopped then (3 starts, `restarts` 3). Behaviour unchanged since rc.4; CM13-04/05/06 verified. The owner chose to fix the docs; done in rc.8 with F-3 (PR #26).
+   - **rc.8 independent verification: HOLD** on F-4 (Low, docs): two docs said the service total is at most one ahead, but the allowance is per replica (2 replicas stopped in backoff: 6 starts, `restarts` 6). Code verified byte-identical to rc.7. Fixed in rc.9 with the F-5 CHANGELOG nit (PR #27).
    - New Sandbox authority, obligation and restrictive-composition contracts are a separately reviewed milestone. The pinned Sandbox integration stays as it is.
 3. **Alpha 001: postponed entirely by the owner.** Its pins, acceptance
    contracts, isolation-case requirements and verdicts stay untouched until
