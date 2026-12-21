@@ -702,6 +702,8 @@ struct Run {
     created: SystemTime,
     first_seen: Option<Instant>,
     last_seen: Option<Instant>,
+    /// The first sample that found the process gone.
+    gone_at: Option<Instant>,
 }
 
 fn alive(pid: i32) -> bool {
@@ -715,9 +717,26 @@ fn alive(pid: i32) -> bool {
         // No procfs (macOS): the process table from `ps`, where a zombie has exited too.
         Err(_) => ps_table()
             .get(&pid)
-            .map(|(state, _)| !state.starts_with('Z'))
+            .map(|p| !p.state.starts_with('Z'))
             .unwrap_or(false),
     }
+}
+
+/// When a process started, as a token that two processes with the same pid do not share: the start time in clock
+/// ticks from `/proc/PID/stat`, or `ps`'s start time (to the second) without procfs. A pid that names a process
+/// started later than the one first seen with it was reused.
+fn started(pid: i32) -> Option<String> {
+    if procfs() {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Fields after the command name start at field 3 (the state); the start time is field 22.
+        return stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(19)
+            .map(str::to_string);
+    }
+    ps_table().get(&pid).map(|p| p.started.clone())
 }
 
 /// A process's command line, its arguments joined by single spaces: from `/proc`, or from `ps` without one.
@@ -729,7 +748,7 @@ fn command_line(pid: i32) -> Option<String> {
                 .replace('\0', " ")
         });
     }
-    ps_table().get(&pid).map(|(_, command)| command.clone())
+    ps_table().get(&pid).map(|p| p.command.clone())
 }
 
 fn procfs() -> bool {
@@ -748,16 +767,24 @@ fn ps_table() -> PsTable {
     }
     let mut table = BTreeMap::new();
     if let Ok(out) = Command::new("ps")
-        .args(["-A", "-ww", "-o", "pid=,stat=,command="])
+        .args(["-A", "-ww", "-o", "pid=,stat=,lstart=,command="])
         .output()
     {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut fields = line.split_whitespace();
-            if let (Some(pid), Some(state)) = (fields.next(), fields.next()) {
-                if let Ok(pid) = pid.parse::<i32>() {
-                    let command = fields.collect::<Vec<_>>().join(" ");
-                    table.insert(pid, (state.to_string(), command));
-                }
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // pid, state, the five words of `lstart` (as in `Mon Dec 21 10:00:00 2026`), then the command.
+            if fields.len() < 7 {
+                continue;
+            }
+            if let Ok(pid) = fields[0].parse::<i32>() {
+                table.insert(
+                    pid,
+                    PsEntry {
+                        state: fields[1].to_string(),
+                        started: fields[2..7].join(" "),
+                        command: fields[7..].join(" "),
+                    },
+                );
             }
         }
     }
@@ -765,8 +792,16 @@ fn ps_table() -> PsTable {
     table
 }
 
-/// Each process's `ps` state and command line, by pid.
-type PsTable = BTreeMap<i32, (String, String)>;
+/// One process in the `ps` table.
+#[derive(Clone, Debug)]
+struct PsEntry {
+    state: String,
+    started: String,
+    command: String,
+}
+
+/// Each process's `ps` state, start time and command line, by pid.
+type PsTable = BTreeMap<i32, PsEntry>;
 
 /// How long one `ps` table answers `alive` and `command_line` without procfs.
 const PS_FRESH: Duration = Duration::from_millis(20);
@@ -808,6 +843,7 @@ fn read_runs(markers: &Path, runs: &mut BTreeMap<String, Run>) {
                 created: entry.metadata().and_then(|m| m.modified()).unwrap(),
                 first_seen: None,
                 last_seen: None,
+                gone_at: None,
             },
         );
     }
@@ -815,10 +851,33 @@ fn read_runs(markers: &Path, runs: &mut BTreeMap<String, Run>) {
 
 /// A process a service's exec health check started in the background. The harness's check writes that process's pid
 /// to `check-pids`, tests its file and exits; CM13-01 (CHANGELOG, 1.3.0) says nothing it started may outlive it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct CheckChild {
     first_seen: Instant,
     last_alive: Option<Instant>,
+    /// The start time of the process first seen with this pid ([`started`]); a later process with the pid is not it.
+    identity: Option<String>,
+    /// Set once the pid named another process (it was reused after the child ended).
+    reused: bool,
+}
+
+impl CheckChild {
+    /// Samples the child: alive only while its pid still names the process first seen with it.
+    fn sample(&mut self, pid: i32, now: Instant) {
+        if self.reused || !alive(pid) {
+            return;
+        }
+        let Some(start) = started(pid) else { return };
+        match &self.identity {
+            None => self.identity = Some(start),
+            Some(first) if *first != start => {
+                self.reused = true;
+                return;
+            }
+            Some(_) => {}
+        }
+        self.last_alive = Some(now);
+    }
 }
 
 fn read_check_pids(markers: &Path, checks: &mut BTreeMap<i32, CheckChild>, now: Instant) {
@@ -829,6 +888,8 @@ fn read_check_pids(markers: &Path, checks: &mut BTreeMap<i32, CheckChild>, now: 
         checks.entry(pid).or_insert(CheckChild {
             first_seen: now,
             last_alive: None,
+            identity: None,
+            reused: false,
         });
     }
 }
@@ -857,6 +918,8 @@ impl Monitor {
                         if alive(run.pid) {
                             run.first_seen.get_or_insert(now);
                             run.last_seen = Some(now);
+                        } else {
+                            run.gone_at.get_or_insert(now);
                         }
                     }
                 }
@@ -865,9 +928,7 @@ impl Monitor {
                     let now = Instant::now();
                     read_check_pids(&markers, &mut checks, now);
                     for (pid, child) in checks.iter_mut() {
-                        if alive(*pid) {
-                            child.last_alive = Some(now);
-                        }
+                        child.sample(*pid, now);
                     }
                 }
                 std::thread::sleep(SAMPLE);
@@ -1807,6 +1868,8 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
     // What the faults did.
     let mut injected_at: Vec<Value> = Vec::new();
     let mut stop_acked: Option<(Instant, SystemTime)> = None;
+    // When the harness asked for the stop (it then waits for the acknowledgement).
+    let mut stop_requested: Option<Instant> = None;
     let mut stop_exit: Option<i32> = None;
     let mut killed_worker_pids: BTreeSet<i32> = BTreeSet::new();
     let mut orphans_seen: BTreeSet<i32> = BTreeSet::new();
@@ -1845,6 +1908,7 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
                 let now = Instant::now();
                 match fault {
                     Fault::Cancel => {
+                        stop_requested = Some(Instant::now());
                         let reply = client.service_stop(id).await.unwrap();
                         stop_acked = Some((Instant::now(), SystemTime::now()));
                         stop_exit = Some(reply.code);
@@ -2094,7 +2158,15 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
             Some(r.last_seen.unwrap_or_else(|| created(r)) + SAMPLE / 2)
         }
     };
-    let stopped_at = stop_acked.map(|(i, _)| i);
+    // Did a run end before the stop? Only if a sample taken before the stop was asked for already found it gone: its
+    // last sighting alone cannot tell, since a sample is 100 ms apart and the stop can end a run in between.
+    let ended_before_stop = |r: &Run| -> bool {
+        !alive_at_end.contains(&r.pid)
+            && match stop_requested {
+                None => true,
+                Some(stop) => r.gone_at.is_some_and(|g| g < stop),
+            }
+    };
     let killed_by_harness = |r: &Run| killed_replicas.iter().any(|(pid, _)| *pid == r.pid);
 
     // s1: no replica ever Succeeded or Failed, none Cancelled before the stop, and none waited `pending` longer than
@@ -2215,9 +2287,7 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
                 if meets(&loss_windows, begin, end.unwrap_or(ended)) {
                     continue;
                 }
-                if stopped_at.is_some_and(|stop| end.is_none_or(|e| e >= stop))
-                    || killed_by_harness(r)
-                {
+                if (stop_requested.is_some() && !ended_before_stop(r)) || killed_by_harness(r) {
                     continue;
                 }
                 match end {
@@ -2339,9 +2409,11 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
         );
         notes.push(format!(
             "s7: {} background processes started by exec checks; the longest seen alive {} ms after it was first \
-             seen (the bound is 2000 ms)",
+             seen (the bound is 2000 ms); a child counts as alive only while its pid names the process first seen \
+             with it (the same start time), and {} pids were seen naming a later process",
             children.len(),
-            ms(longest)
+            ms(longest),
+            children.values().filter(|c| c.reused).count()
         ));
     } else {
         notes.push("s5 is not reported: without a health check a replica is ready at once, which 250 ms samples cannot confirm".into());
@@ -2383,7 +2455,7 @@ async fn run_service_once(s: &Scenario, run: usize) -> Facts {
         .values()
         .map(|list| {
             let last = list.last().expect("a run");
-            let last_ended = end_of(last).is_some_and(|e| stopped_at.is_none_or(|stop| e < stop));
+            let last_ended = end_of(last).is_some() && ended_before_stop(last);
             (list.len() as u64 - 1) + u64::from(last_ended)
         })
         .sum();
