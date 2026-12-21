@@ -25,6 +25,42 @@ digest. It never runs natively instead:
   fail on it. They are not run natively.
 - **A worker whose `--broker` is missing or does not work refuses to start.**
   On Windows it refuses before running the named binary.
+- **Broker grants without a policy are refused** (1.3.0-rc.10).
+  `cmesh submit` refuses `--broker-network`, `--broker-credential` and
+  `--broker-mcp` unless `--broker-policy` is given, and the coordinator
+  refuses grants on a native job. Up to rc.9 the CLI dropped those flags
+  without a policy and ran the job natively.
+
+### What the broker sandbox does not do
+
+Found by the independent broker acceptance of 1.3.0-rc.9 (Sandbox
+`1893840`, `macos-seatbelt`). They are properties of the sandbox and of how
+a worker is deployed, not fallbacks to native execution.
+
+- **Reads are not confined to the workspace.** The sandbox blocks writes
+  outside the workspace and network access outside the policy's grants, but
+  a sandboxed task can read whatever the worker's user can read, apart from
+  the paths in Sandbox's own deny list. That includes the worker's artifact
+  cache, which holds other jobs' inputs, and, if the coordinator runs as the
+  same user, the coordinator's state directory and its admin token.
+  - Run broker workers as a dedicated user that owns nothing else.
+  - Never run a broker worker as the coordinator's user.
+  - Add the worker's and the coordinator's state directories to
+    `filesystem.deny_read` in `broker.toml`.
+- **The environment is the job's plus Sandbox's baseline.** Only the job's
+  `--env` variables are passed from ComputeMesh, but Sandbox adds its own
+  baseline (`HOME`, `PATH`, proxy variables for brokered egress).
+- **If `brokerd` dies mid-task, the sandboxed processes keep running.**
+  The task's timeout and cancel are reported as done, but the processes
+  outlive them until they exit. They stay inside the sandbox, so nothing
+  escapes; restart the broker service and, if needed, end them by hand. This
+  is Sandbox's behaviour at `1893840`.
+- **`broker capabilities` does not validate `broker.toml` fully.** A worker
+  can advertise a policy its broker then refuses for every job; those tasks
+  fail and use up attempts. Check a new policy with a test job.
+- **A worker whose broker breaks keeps receiving broker tasks** until it
+  reconnects. They fail (never run natively) and use up attempts; restart
+  the worker after fixing the broker.
 
 ## Reservations are not limits
 

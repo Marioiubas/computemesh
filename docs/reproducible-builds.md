@@ -17,6 +17,7 @@ byte-identical archives.
 | Source | One commit. A dirty checkout is refused. |
 | Dependencies | `Cargo.lock`, built `--locked`. Its SHA-256 is recorded in the buildinfo. |
 | Compiler | Rust **1.96.0**, pinned in the script (`TOOLCHAIN`). This is unrelated to the MSRV. |
+| C compiler | **Not pinned.** The bundled SQLite is compiled by the build machine's `cc`, recorded in the buildinfo's `cc:` line. On Linux a different gcc package build gives a different binary (1.3.0-rc.9: `11.4.0-1ubuntu1~22.04.5` instead of CI's `~22.04.4` changed the aarch64 binary). |
 | Paths | `--remap-path-prefix` maps the checkout to `/build/computemesh` and `CARGO_HOME` to `/cargo`. |
 | Time | `SOURCE_DATE_EPOCH` is the commit time. |
 | Windows linker | `/Brepro`, which writes no timestamp. |
@@ -77,9 +78,30 @@ linker as recorded in the target's `.buildinfo`. The `host`,
 4. Compare the binaries inside the archives as well. The buildinfo's
    `binary_sha256` gives the expected hash.
 
+On Linux, match the gcc package version too, not only the distribution:
+install the exact version named in the buildinfo's `cc:` line. Ubuntu's
+archive keeps only the newest build, but Launchpad serves older ones by
+version (`https://launchpad.net/ubuntu/+archive/primary/+files/<package>_<version>_<arch>.deb`),
+for every package built from the `gcc-11` source. With that, both Linux
+targets of 1.3.0-rc.9 rebuilt byte-identical in an `ubuntu:22.04`
+container.
+
 If a hash differs, run `diffoscope` on the two archives to see what
 differs. Then compare the two buildinfo files: a different SDK or linker
 explains it, a different commit or toolchain is an error.
+
+## Before publishing a tag
+
+`release.yml` rebuilds every target on the tag, on whatever runner image
+GitHub serves that day. Its draft release is only the reviewed build if its
+bytes match. Before publishing the draft:
+
+1. Compare the draft's `SHA256SUMS` with the `release-candidate-<commit>`
+   manifest that was verified for the same commit.
+2. If a target differs, compare the two buildinfo files. A different `cc:`
+   line (Linux) or SDK/`ld` (macOS) explains it; the verified build should
+   then be attached instead, or the difference reviewed. Any other
+   difference is an error: do not publish.
 
 ## Checking the 1.2.2 cancellation fix
 

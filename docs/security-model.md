@@ -372,7 +372,11 @@ ComputeMesh 1.x deliberately does **not** provide:
   isolation instead: its tasks run under Sandbox's `broker` (an OS sandbox
   with brokered egress and credentials) on workers that offer it, and
   never natively ([ADR 0003](decisions/0003-execution-backends.md)). That
-  sandbox shares the host kernel and does not isolate GPUs.
+  sandbox shares the host kernel and does not isolate GPUs. It confines
+  writes and network, not reads: a broker task can read what the worker's
+  user can read, so run broker workers as a dedicated user, never as the
+  coordinator's, and deny reads of state directories in `broker.toml`
+  ([platforms](platforms.md#what-the-broker-sandbox-does-not-do)).
 * **Multi-tenant isolation.** All admins share one namespace: anyone with
   the admin token can see, and cancel, every job and its output.
 * **Resource enforcement.** `--mem` and `--cpus` are scheduling

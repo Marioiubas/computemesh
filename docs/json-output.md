@@ -228,7 +228,7 @@ tell whether it serves.
 | `id`, `name` | | |
 | `state` | string | `pending`, `blocked` or `running` (as for Job) |
 | `replicas` | integer | Replicas asked for |
-| `ready` | integer | Replicas whose health check passes |
+| `ready` | integer | Replicas whose health check passes (or that have started, for a service without `--health`), with or without an endpoint. Up to 1.3.0-rc.9 this counted endpoints only, so a service without `--port` showed 0 |
 | `restarts` | integer | |
 | `endpoints` | string[] | `host:port` of the ready replicas |
 | `blocked_reasons` | string[] | |

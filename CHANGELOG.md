@@ -101,6 +101,12 @@ the failure semantics only change in backward-compatible ways.
   `succeeded`, `failed`, `cancelled`). Failures print a `kind: "error"`
   document and exit 1; `wait`/`submit --wait` keep exit code 2 for a failed
   job.
+
+  - **IntelligenceOS** reads this format only from its `cmesh-json-v1`
+    adapter (IntelligenceOS PR #16), which refuses the unversioned JSON of
+    1.2.x. The two land together: upgrade ComputeMesh to 1.3.0 first or at
+    the same time. The adapter also changes `intelos mesh` exit codes; see
+    its migration notes.
 - **`cmesh doctor`** checks a machine's setup: CPU, memory, GPUs, model
   runtimes on the `PATH`, the worker state directory's permissions and
   whether a worker's tasks could read a coordinator's credentials. With
@@ -148,6 +154,22 @@ the failure semantics only change in backward-compatible ways.
   [ADR 0003](docs/decisions/0003-execution-backends.md).
 
 ### Fixed
+
+- **Broker grants without a policy no longer run the job natively.**
+  `cmesh submit --broker-network/--broker-credential/--broker-mcp` without
+  `--broker-policy` dropped the grants and ran the job natively with the
+  worker user's rights. The CLI now refuses them (exit 2). Found by the
+  independent broker acceptance of 1.3.0-rc.9 (F-1).
+- **`cmesh service list` counts ready replicas, not endpoints.** A service
+  without `--port` showed `ready: 0` while serving. `JobView` gains a
+  compatible `ready` count; against an older coordinator the client falls
+  back to the endpoints (O-1 of the rc.9 Windows verification).
+- A blocked broker job's reason pointed to `cmesh workers`, which does not
+  exist; it now points to `cmesh status`.
+- Documented what the broker sandbox does not confine (reads outside the
+  workspace, Sandbox's environment baseline, processes outliving a killed
+  `brokerd`): see [platforms](docs/platforms.md#what-the-broker-sandbox-does-not-do)
+  (F-2 to F-5 of the same acceptance).
 
 - Windows workers report their memory (`GlobalMemoryStatusEx`) instead of 0,
   so jobs that reserve memory can run on them without `--memory`.
