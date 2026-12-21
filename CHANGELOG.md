@@ -8,6 +8,8 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-21
+
 ### Security
 
 - **SQLite 3.54.1 (RUSTSEC-2026-0459 / CVE-2026-119375).**
@@ -101,6 +103,12 @@ the failure semantics only change in backward-compatible ways.
   `succeeded`, `failed`, `cancelled`). Failures print a `kind: "error"`
   document and exit 1; `wait`/`submit --wait` keep exit code 2 for a failed
   job.
+
+  - **IntelligenceOS** reads this format only from its `cmesh-json-v1`
+    adapter (IntelligenceOS PR #16), which refuses the unversioned JSON of
+    1.2.x. The two land together: upgrade ComputeMesh to 1.3.0 first or at
+    the same time. The adapter also changes `intelos mesh` exit codes; see
+    its migration notes.
 - **`cmesh doctor`** checks a machine's setup: CPU, memory, GPUs, model
   runtimes on the `PATH`, the worker state directory's permissions and
   whether a worker's tasks could read a coordinator's credentials. With
