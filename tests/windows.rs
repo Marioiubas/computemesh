@@ -346,22 +346,35 @@ async fn a_worker_with_a_broker_refuses_to_start_on_windows() {
     assert!(e.contains("not available on this OS"), "{e}");
 }
 
-/// A PowerShell `Start-Process` line that starts a grandchild rewriting
-/// `file` every 200 ms forever (see [`heartbeat_tree`]).
-fn start_heartbeat(file: &Path) -> String {
-    let grandchild = format!(
-        "while ($true) {{ Set-Content -LiteralPath {} -Value (Get-Date).Ticks \
-         -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}",
-        ps_quote(file)
-    );
-    let utf16: Vec<u8> = grandchild
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
+/// Writes `body` to `<dir>/<name>.ps1` and returns a short command running it.
+/// Health checks are limited to 1024 bytes, too little for encoded scripts.
+/// The temporary directory has no spaces on the CI runners.
+fn ps_file(dir: &Path, name: &str, body: &str) -> String {
+    let path = dir.join(format!("{name}.ps1"));
+    std::fs::write(&path, body).unwrap();
+    format!(
+        "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {}",
+        path.display()
+    )
+}
+
+/// A PowerShell `Start-Process` line that starts a grandchild (a script
+/// file) rewriting `file` every 200 ms forever (see [`heartbeat_tree`]).
+fn start_heartbeat(dir: &Path, name: &str, file: &Path) -> String {
+    let script = dir.join(format!("{name}.ps1"));
+    std::fs::write(
+        &script,
+        format!(
+            "while ($true) {{ Set-Content -LiteralPath {} -Value (Get-Date).Ticks \
+             -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}",
+            ps_quote(file)
+        ),
+    )
+    .unwrap();
     format!(
         "Start-Process -NoNewWindow -FilePath powershell -ArgumentList \
-         '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{}'",
-        base64(&utf16)
+         '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',{}",
+        ps_quote(&script)
     )
 }
 
@@ -392,26 +405,41 @@ async fn health_check_processes_do_not_outlive_their_check() {
     let _w = spawn_worker(&m, node("w", 4));
     let mut c = client(&m).await;
     wait_for_workers(&mut c, 1).await;
+    let d = m.dir.as_path();
 
     // A check that starts a grandchild once, waits for it to run, and exits 0.
-    let once = m.dir.join("once");
-    let hb1 = m.dir.join("hb-check-exited");
-    let check = powershell(&format!(
-        "if (Test-Path -LiteralPath {o}) {{ exit 0 }}; \
-         New-Item -ItemType File -Path {o} | Out-Null; {start}; Start-Sleep -Seconds 4; exit 0",
-        o = ps_quote(&once),
-        start = start_heartbeat(&hb1)
-    ));
+    let once = d.join("once");
+    let hb1 = d.join("hb-check-exited");
+    let exited = d.join("check-exited");
+    let check = ps_file(
+        d,
+        "check-exits",
+        &format!(
+            "if (Test-Path -LiteralPath {o}) {{ exit 0 }}\n\
+             New-Item -ItemType File -Path {o} | Out-Null\n{start}\nStart-Sleep -Seconds 4\n\
+             New-Item -ItemType File -Path {e} | Out-Null\nexit 0\n",
+            o = ps_quote(&once),
+            e = ps_quote(&exited),
+            start = start_heartbeat(d, "hb1", &hb1)
+        ),
+    );
     let (s1, _) = c.submit(exec_service(check, 60)).await.unwrap();
     wait_for_files(std::slice::from_ref(&hb1), Duration::from_secs(30)).await;
+    // The grandchild may run until the check itself exits; only then must
+    // it be gone.
+    wait_for_files(std::slice::from_ref(&exited), Duration::from_secs(30)).await;
     assert_tree_dead(std::slice::from_ref(&hb1)).await;
 
     // A check still running when the service is stopped.
-    let hb2 = m.dir.join("hb-service-stopped");
-    let check = powershell(&format!(
-        "{}; Start-Sleep -Seconds 300",
-        start_heartbeat(&hb2)
-    ));
+    let hb2 = d.join("hb-service-stopped");
+    let check = ps_file(
+        d,
+        "check-runs",
+        &format!(
+            "{}\nStart-Sleep -Seconds 300\n",
+            start_heartbeat(d, "hb2", &hb2)
+        ),
+    );
     let (s2, _) = c.submit(exec_service(check, 600)).await.unwrap();
     wait_for_files(std::slice::from_ref(&hb2), Duration::from_secs(30)).await;
     c.cancel(s2).await.unwrap();
