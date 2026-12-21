@@ -33,6 +33,7 @@ SHA-256.
 | `worker_stop` | `worker-stop.json` | `SIGSTOP` of worker process `n3` past the 15 s eviction, then `SIGCONT`. The model has no pause, so it models this as a partition of the worker; unlike a partitioned worker, a frozen one runs no timer of its own. |
 | `publish_restart` | `publish-restart.json` | `SIGKILL` of the coordinator process (`--durable-fsync`), then a restart on its state directory and port |
 | `cancel_then_worker_kill` | `cancel-then-worker-kill.json` | new for 1.3: `cancel` while four tasks run, then one tick later `SIGKILL` of worker `n3`, and a restart |
+| `cancel_then_late_worker_kill` | `cancel-then-late-worker-kill.json` | the guard of E6-1 (Chronos ADR-0055): the same `cancel`, then `SIGKILL` of worker `n3` ten ticks (2.5 s) later, and a restart; h4 stays strict here |
 | `worker_loss_bound` | `worker-loss-bound.json` | new for 1.3: the only worker is killed five times while it runs the one task, and restarted each time |
 | `replica_crash` | `replica-crash.json` | services (E5): two replicas; `SIGKILL` of replica 0's process group at tick 100 |
 | `replica_crash_loop` | `replica-crash-loop.json` | services: one replica whose command exits 1 after 0.5 s, `--max-backoff 30` |

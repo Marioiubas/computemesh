@@ -225,6 +225,28 @@ const CANCEL_THEN_WORKER_KILL: Scenario = Scenario {
     service: None,
 };
 
+/// Chronos ADR-0055 D3, the guard of E6-1: the same cancel, but the worker is killed ten ticks (2.5 s) later, well
+/// after the abort has reached it, so no task process may be left to orphan. `cancel_then_worker_kill` keeps the race
+/// one tick after the cancel; Chronos sweeps that kill by one tick, and this scenario keeps h4 strict.
+const CANCEL_THEN_LATE_WORKER_KILL: Scenario = Scenario {
+    file: "cancel-then-late-worker-kill.json",
+    sha256: "b64e6e93678467982b26d442fa76516783c22fefdd9050ec79fd90206c80d98c",
+    workers: &["n2", "n3"],
+    relayed: &[],
+    slots: 2,
+    task_ticks: (80, 120),
+    tasks: 6,
+    submit_at: 5,
+    faults: &[
+        (60, Fault::Cancel),
+        (70, Fault::KillWorker("n3")),
+        (80, Fault::RestartWorker("n3")),
+    ],
+    durable_fsync: false,
+    horizon: 600,
+    service: None,
+};
+
 /// New for 1.3 (ADR-0053 §4.2): the only worker is killed five times while it runs the one task.
 const WORKER_LOSS_BOUND: Scenario = Scenario {
     file: "worker-loss-bound.json",
@@ -443,6 +465,12 @@ async fn service_stop() {
 #[ignore = "starts cmesh processes for about a minute; run with --ignored (see the module documentation)"]
 async fn cancel_then_worker_kill() {
     observe(&CANCEL_THEN_WORKER_KILL).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts cmesh processes for about a minute; run with --ignored (see the module documentation)"]
+async fn cancel_then_late_worker_kill() {
+    observe(&CANCEL_THEN_LATE_WORKER_KILL).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

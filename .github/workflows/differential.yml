@@ -45,6 +45,7 @@ jobs:
           - worker_stop
           - publish_restart
           - cancel_then_worker_kill
+          - cancel_then_late_worker_kill
           - worker_loss_bound
           - replica_crash
           - replica_crash_loop
