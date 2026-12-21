@@ -74,6 +74,10 @@ jobs:
       # Full suite: unit tests plus tests/windows.rs, the end-to-end
       # process-tree (Job Object) tests. tests/mesh.rs is Unix-only.
       - run: cargo test
+      # Diagnostic branch only (Chronos EXP-0061): the Windows tests again,
+      # with the ignored diagnostic, under the same load, printing DIAG lines.
+      - if: success() || failure()
+        run: cargo test --test windows -- --include-ignored --nocapture
 
   # Known vulnerabilities in the locked dependency graph (RustSec). A
   # failure here is a release blocker until fixed or explicitly accepted.

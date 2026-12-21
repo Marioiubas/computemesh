@@ -449,3 +449,140 @@ async fn health_check_processes_do_not_outlive_their_check() {
 
     c.cancel(s1).await.unwrap();
 }
+
+/// Diagnostic only (Chronos EXP-0061, ADR-0059 §7), not a fix and not part of
+/// the release: `health_check_processes_do_not_outlive_their_check` fails at
+/// times in its first case. This measures, for many checks that exit, how
+/// long after the check's `exited` marker the check's PowerShell process and
+/// its grandchild end, and whether the grandchild is in a job at all. A
+/// grandchild that is still alive 60 s after the marker fails this test.
+/// Run with `--include-ignored --nocapture` to see the `DIAG` lines.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "diagnostic; run explicitly"]
+async fn diag_health_check_tree_end_latency() {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+
+    const TRIALS: usize = 30;
+    fn read_pid(p: &Path) -> u32 {
+        let s = std::fs::read(p).unwrap();
+        let s: String = String::from_utf8_lossy(&s)
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        s.parse()
+            .unwrap_or_else(|_| panic!("no pid in {}", p.display()))
+    }
+    fn open(pid: u32) -> HANDLE {
+        // SAFETY: OpenProcess only returns a handle (or null); checked below.
+        unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        }
+    }
+    fn ended(h: HANDLE) -> bool {
+        // SAFETY: `h` is a live process handle opened with SYNCHRONIZE.
+        h.is_null() || unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0
+    }
+
+    let m = coordinator().await;
+    let _w = spawn_worker(&m, node("w", 4));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+    let d = m.dir.as_path();
+    let (mut late, mut leaked) = (0, 0);
+    for i in 0..TRIALS {
+        let once = d.join(format!("diag-once-{i}"));
+        let exited = d.join(format!("diag-exited-{i}"));
+        let check_pid = d.join(format!("diag-check-pid-{i}"));
+        let hb_pid = d.join(format!("diag-hb-pid-{i}"));
+        let hb = d.join(format!("diag-hb-{i}"));
+        let hb_script = d.join(format!("diag-hb-{i}.ps1"));
+        std::fs::write(
+            &hb_script,
+            format!(
+                "Set-Content -LiteralPath {p} -Value $PID\n\
+                 while ($true) {{ Set-Content -LiteralPath {f} -Value (Get-Date).Ticks \
+                 -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n",
+                p = ps_quote(&hb_pid),
+                f = ps_quote(&hb)
+            ),
+        )
+        .unwrap();
+        let check = ps_file(
+            d,
+            &format!("diag-check-{i}"),
+            &format!(
+                "if (Test-Path -LiteralPath {o}) {{ exit 0 }}\n\
+                 New-Item -ItemType File -Path {o} | Out-Null\n\
+                 Set-Content -LiteralPath {cp} -Value $PID\n\
+                 Start-Process -NoNewWindow -FilePath powershell -ArgumentList \
+                 '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',{hs}\n\
+                 Start-Sleep -Seconds 4\n\
+                 New-Item -ItemType File -Path {e} | Out-Null\nexit 0\n",
+                o = ps_quote(&once),
+                cp = ps_quote(&check_pid),
+                hs = ps_quote(&hb_script),
+                e = ps_quote(&exited)
+            ),
+        );
+        let (s, _) = c.submit(exec_service(check, 60)).await.unwrap();
+        wait_for_files(
+            &[check_pid.clone(), hb_pid.clone()],
+            Duration::from_secs(30),
+        )
+        .await;
+        // The pid files can be seen before PowerShell has flushed them.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (ch, hh) = (open(read_pid(&check_pid)), open(read_pid(&hb_pid)));
+        let mut in_job = 0;
+        // SAFETY: a null job handle asks about any job; `in_job` is a valid out pointer.
+        let asked =
+            !hh.is_null() && unsafe { IsProcessInJob(hh, std::ptr::null_mut(), &mut in_job) } != 0;
+        wait_for_files(std::slice::from_ref(&exited), Duration::from_secs(30)).await;
+        let t0 = Instant::now();
+        let (mut check_end, mut hb_end) = (None, None);
+        while t0.elapsed() < Duration::from_secs(60) && (check_end.is_none() || hb_end.is_none()) {
+            if check_end.is_none() && ended(ch) {
+                check_end = Some(t0.elapsed().as_millis());
+            }
+            if hb_end.is_none() && ended(hh) {
+                hb_end = Some(t0.elapsed().as_millis());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        println!(
+            "DIAG trial={i} hb_opened={} hb_in_job={} check_exit_ms={} grandchild_exit_ms={}",
+            !hh.is_null(),
+            if asked {
+                (in_job != 0).to_string()
+            } else {
+                "unknown".into()
+            },
+            check_end.map_or("none".into(), |v| v.to_string()),
+            hb_end.map_or("none".into(), |v| v.to_string()),
+        );
+        match hb_end {
+            None => leaked += 1,
+            Some(ms) if ms > 2000 => late += 1,
+            _ => {}
+        }
+        for h in [ch, hh] {
+            if !h.is_null() {
+                // SAFETY: each handle was opened above and is closed once.
+                unsafe { CloseHandle(h) };
+            }
+        }
+        c.cancel(s).await.unwrap();
+        let (v, _) = wait_done(&mut c, s, Duration::from_secs(20)).await;
+        assert!(v.finished, "{v:?}");
+    }
+    println!("DIAG summary trials={TRIALS} grandchild_after_2s={late} grandchild_alive_after_60s={leaked}");
+    assert_eq!(leaked, 0, "a check's grandchild outlived its check by 60 s");
+}
