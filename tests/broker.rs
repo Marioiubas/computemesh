@@ -115,14 +115,26 @@ async fn last_error(c: &mut Client, id: JobId) -> String {
         .unwrap_or_default()
 }
 
-fn capabilities_digest(bin: &Path) -> String {
+fn capabilities(bin: &Path) -> serde_json::Value {
     let out = std::process::Command::new(bin)
         .args(["capabilities", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    v["policy_digest"].as_str().unwrap().to_string()
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn capabilities_digest(bin: &Path) -> String {
+    capabilities(bin)["policy_digest"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn advertises(bin: &Path, feature: &str) -> bool {
+    capabilities(bin)["features"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|f| f.as_str() == Some(feature)))
 }
 
 /// One test (the broker's home is process-wide):
@@ -137,7 +149,10 @@ fn capabilities_digest(bin: &Path) -> String {
 ///    included), and outputs it wrote before the cancel are never
 ///    published (the lease is over);
 /// 7. a broker that breaks after its worker registered makes broker tasks
-///    fail; they never run natively.
+///    fail; they never run natively;
+/// 8. (proposal, Sandbox ADR-071) with a broker that advertises
+///    `leases/v1`, a task that runs longer than one lease keeps running:
+///    the worker renews its lease while it hears from the coordinator.
 #[tokio::test(flavor = "multi_thread")]
 async fn broker_jobs_run_sandboxed_end_to_end() {
     let Some(bin) = broker_bin() else {
@@ -302,6 +317,22 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
         "a cancelled lease published outputs: {:?}",
         tasks[0].last
     );
+
+    // 8. A leased attempt outlives its first lease (8 s) because the worker
+    //    renews it on each coordinator ping. Without renewals the broker
+    //    would end it with `lease_expired`. Only with a broker that
+    //    advertises leases; an older one gets no lease and is not tested.
+    if advertises(&bin, "leases/v1") {
+        let marker = format!("sleep 13.{}", std::process::id() % 1000 + 1000);
+        let (id, _) = client
+            .submit(job(&format!("{marker} && echo done"), &digest))
+            .await
+            .unwrap();
+        let v = wait_done(&mut client, id).await;
+        assert_eq!(v.succeeded, 1, "{}", last_error(&mut client, id).await);
+    } else {
+        eprintln!("NOTE: this broker does not advertise leases/v1; step 8 not exercised");
+    }
 
     // 7. Isolation becomes unavailable after registration: a worker whose
     //    broker worked when it joined (it advertised the policy) loses it.

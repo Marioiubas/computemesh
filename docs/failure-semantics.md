@@ -38,6 +38,7 @@ So treat an outcome you saw before `durable` as provisional.
 | Coordinator evicts a silent worker after | 15 s | `cmesh coordinator --heartbeat-timeout` |
 | Coordinator ping to each worker every | `heartbeat_timeout / 3`, clamped to 50 ms..5 s | derived |
 | Worker drops a silent coordinator after | 20 s | (library only) |
+| Lease of a brokered attempt (proposal, broker with `leases/v1`) | 8 s after the worker last heard the coordinator, renewed on each message from it | fixed (`isolation::lease`) |
 | Worker reconnect backoff | 0.5 s doubling to 10 s | |
 | Frame write deadline | 30 s | |
 | Failed attempts before a task fails | 3 | `cmesh submit --attempts` |
@@ -106,6 +107,13 @@ the coordinator evicts it exactly as if it had disconnected: tasks are
 requeued, a later result is stale. If the worker wakes up it finds its
 connection closed, kills its tasks and reconnects.
 
+*Proposal (not in 1.3.0).* Brokered tasks on a broker that advertises
+`leases/v1` do not wait for the worker to wake: the broker daemon is a
+separate process and ends each attempt when its lease lapses, 8 s after
+the worker last heard the coordinator (see the next section). If the whole
+machine is suspended, the broker ends them as soon as it runs again (it
+checks leases against the wall clock).
+
 ### Half-open connection (network partition)
 
 Neither side gets an error, but nothing arrives. The coordinator evicts the
@@ -113,6 +121,68 @@ worker after 15 s and requeues its tasks. The worker notices after 20 s
 without hearing the coordinator's pings, kills its running tasks and
 reconnects. **In the window between the two, the same task can be running
 on two machines.** This is the main reason delivery is at-least-once.
+
+#### Brokered tasks with fencing and leases (proposal, not in 1.3.0)
+
+This part describes a proposed change (decision record
+[0004](decisions/0004-fenced-and-leased-broker-attempts.md), status
+*proposed*). It applies only to `--isolation broker` tasks on a worker whose
+Sandbox broker advertises `fencing/v1` and `leases/v1` in `broker
+capabilities --json`; an older broker is sent neither field and nothing
+here changes for it, nor for native tasks.
+
+* **Fence.** Each brokered attempt carries its lease number as the broker's
+  fencing token. The broker refuses an equal or lower one for the same task
+  on that host (`superseded`) and ends an older attempt still running
+  there. A lease above 2^53 (coordinator restart epoch 8192 or later), or a
+  task timeout longer than 7 days, is sent without a fence, with a warning
+  in the worker's log.
+* **Lease.** The attempt's broker lease lapses 8 s after the worker last
+  heard from the coordinator. The worker renews it with `broker renew` on
+  every message from the coordinator (pings come at least every 5 s) and
+  retries a refused renewal every second, always anchored at that last
+  message. When the coordinator falls silent nothing is renewed, and the
+  broker ends the attempt (`expired` / `lease_expired`, a failed attempt
+  with no outputs) without waiting for the worker's 20 s.
+* **The budget.** With the defaults the old attempt is gone before the
+  coordinator requeues the task: the coordinator last heard the worker at
+  most one worker heartbeat (3 s) before the worker last heard it, and
+  waits 15 s; the lease (8 s), how late a renewal may land (1 s, the
+  renewal timeout), an allowance for the host's clock stepping back (1 s)
+  and for the broker's teardown (2 s) fit in what is left: 3 + 1 + 8 + 1 +
+  2 = 15. A test checks these numbers against the real defaults. The
+  budget is tight on purpose; it has no other slack, though the
+  coordinator's eviction check runs only every 3.75 s and the requeued task
+  still has to be placed and started elsewhere.
+
+What this does not cover, stated plainly:
+
+* **One-way loss.** The worker only sees the coordinator-to-worker
+  direction. If its own messages stop arriving but the coordinator's pings
+  still reach it, it keeps renewing until the coordinator evicts it and
+  stops pinging. The overlap is then up to about 9 s plus teardown
+  (instead of up to 20 s), not zero.
+* **A shorter `--heartbeat-timeout`.** The worker cannot see the
+  coordinator's setting. Below 15 s the overlap is bounded by the
+  shortfall; above it, the budget only gets slack. A worker `heartbeat`
+  longer than 3 s (library only) eats into it the same way.
+* **Clocks.** The broker sets and checks leases on the worker host's wall
+  clock (the coordinator's clock never enters, so skew between machines
+  does not matter). A backward step larger than 1 s during a lease extends
+  it by the excess.
+* **Late renewals.** A renewal still sitting in the broker daemon after the
+  worker gave up on it (1 s) extends the lease by however late it is
+  applied.
+* **Effects in flight.** A lease limits when an attempt runs, not what it
+  already sent. A request the old attempt made just before it ended can
+  still land. Only one set of results is accepted (the lease check above),
+  but external systems that a task writes to must check fences themselves.
+* **False expiries.** A healthy worker whose coordinator's pings are
+  delayed by more than about 2 s (a coordinator or network under heavy
+  load) can have a lease lapse. The attempt then fails with
+  `lease_expired` and is retried like any failed attempt.
+* **Older brokers.** Without `leases/v1` (or without `fencing/v1`) the
+  window above is unchanged.
 
 A peer that is connected but stops *reading* is caught by the 30 s write
 deadline and dropped.

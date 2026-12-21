@@ -33,6 +33,7 @@ fn node(name: &str, broker: Option<&str>) -> NodeInfo {
         broker: broker.map(|d| BrokerInfo {
             contract: BROKER_CONTRACT.into(),
             policy_digest: d.into(),
+            features: BrokerFeatures::default(),
         }),
     }
 }
@@ -160,7 +161,7 @@ fn unusable_broker_claims_are_dropped() {
 fn the_request_matches_the_contract_fixture() {
     let t = task();
     let ws = std::path::Path::new("/var/cmesh/workspaces/job-1/task-0/lease-1");
-    let req = request(&t, &grants(), ws, "worker one");
+    let req = request(&t, &grants(), ws, "worker one", now(), Fencing::default());
     let fixture: serde_json::Value = serde_json::from_str(REQUEST).unwrap();
     let keys = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
         v.as_object().unwrap().keys().cloned().collect()
@@ -193,6 +194,36 @@ fn the_request_matches_the_contract_fixture() {
         req.get("limits").is_none(),
         "no timeout, no wall clock limit"
     );
+}
+
+/// Proposal (Sandbox ADR-068/071): `fence` and `lease_expires_at` are
+/// added only when decided by [`lease::fencing`], i.e. only when the broker
+/// advertised them; an unfenced request is exactly the 1.3 shape.
+#[test]
+fn fence_and_lease_are_added_only_when_decided() {
+    let t = task();
+    let ws = std::path::Path::new("/var/cmesh/workspaces/job-1/task-0/lease-1");
+    let now = 1_800_000_000;
+    let plain = request(&t, &grants(), ws, "w", now, Fencing::default());
+    assert!(plain.get("fence").is_none() && plain.get("lease_expires_at").is_none());
+    let both = BrokerFeatures {
+        fencing: true,
+        leases: true,
+    };
+    let (f, _) = lease::fencing(t.lease, both, now, not_after(&t, now), Some(8)).unwrap();
+    let fenced = request(&t, &grants(), ws, "w", now, f);
+    assert_eq!(fenced["fence"], t.lease);
+    assert_eq!(fenced["lease_expires_at"], now + 8);
+    assert_eq!(fenced["not_after"], now + UNTIMED_WINDOW_SECS as i64 + 300);
+    let mut extra: Vec<_> = fenced
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| plain.get(k.as_str()).is_none())
+        .cloned()
+        .collect();
+    extra.sort();
+    assert_eq!(extra, ["fence", "lease_expires_at"]);
 }
 
 /// Results map onto task results; the broker's verdict wins.
@@ -237,6 +268,34 @@ fn results_map_onto_task_results() {
             "a mismatched result was accepted"
         );
     }
+    // Proposal (ADR-071): a lapsed lease and a superseded attempt are not
+    // successes, and say why.
+    for (state, reason, want) in [
+        ("expired", "lease_expired", "did not renew"),
+        ("cancelled", "superseded", "newer attempt"),
+        ("refused", "superseded", "newer attempt"),
+    ] {
+        std::fs::write(
+            &f,
+            OK.replace(
+                "\"state\": \"succeeded\"",
+                &format!("\"state\": \"{state}\""),
+            )
+            .replace(
+                "\"failure\": null",
+                &format!("\"failure\": {{\"reason\": \"{reason}\", \"message\": \"m\"}}"),
+            ),
+        )
+        .unwrap();
+        let mut r = TaskResult::for_task(&t, "w".into());
+        r.success = true;
+        apply_result(&mut r, &f);
+        let e = r.error.unwrap();
+        assert!(!r.success, "{state}/{reason} counted as success");
+        assert!(e.contains(reason) && e.contains(want), "{e}");
+        assert!(!e.contains("24 hours"), "{e}");
+        assert_eq!(r.started == Some(false), state == "refused");
+    }
     // A workload killed by a signal says so.
     std::fs::write(
         &f,
@@ -269,6 +328,37 @@ fn the_probe_reads_capabilities_and_fails_closed() {
     };
     let info = probe(&fake("ok", CAPS)).unwrap();
     assert_eq!(info.policy_digest, DIGEST);
+    // The published fixture advertises no features: nothing new is sent.
+    assert_eq!(info.features, BrokerFeatures::default());
+    let with = |features: &str| {
+        CAPS.replace(
+            "\"policy_digest\"",
+            &format!("\"features\": [{features}],\n  \"policy_digest\""),
+        )
+    };
+    let both = probe(&fake(
+        "both",
+        &with("\"console/v1\", \"fencing/v1\", \"leases/v1\""),
+    ))
+    .unwrap();
+    assert_eq!(
+        both.features,
+        BrokerFeatures {
+            fencing: true,
+            leases: true
+        }
+    );
+    let fence_only = probe(&fake("fence", &with("\"fencing/v1\""))).unwrap();
+    assert!(fence_only.features.fencing && !fence_only.features.leases);
+    let lease_only = probe(&fake("lease", &with("\"leases/v1\""))).unwrap();
+    assert_eq!(
+        lease_only.features,
+        BrokerFeatures::default(),
+        "a lease needs a fence"
+    );
+    // Features are local to the worker: never on the wire.
+    let wire = serde_json::to_value(&both).unwrap();
+    assert!(wire.get("features").is_none(), "{wire}");
     let none = CAPS.replace("\"isolation\": [\"broker\"]", "\"isolation\": []");
     assert!(probe(&fake("missing-layer", &none))
         .unwrap_err()
