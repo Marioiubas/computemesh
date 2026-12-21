@@ -120,3 +120,32 @@ async fn wait_on_a_user_cancelled_job_exits_2() {
     }
     assert_eq!(n, 0, "task processes still running after cancel");
 }
+
+/// Broker acceptance F-1 (rc.9): `--broker-network`, `--broker-credential`
+/// and `--broker-mcp` without `--broker-policy` were dropped by the CLI and
+/// the job ran natively with the worker user's rights. They are refused
+/// before anything is sent; no coordinator is needed to show it.
+#[test]
+fn broker_grants_without_a_policy_are_refused() {
+    for flag in ["--broker-network", "--broker-credential", "--broker-mcp"] {
+        for isolation in [None, Some("native"), Some("broker")] {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cmesh"));
+            cmd.args(["submit", "-r", "0:1"]);
+            if let Some(i) = isolation {
+                cmd.args(["--isolation", i]);
+            }
+            cmd.args([flag, "x", "--", "echo", "hi"])
+                // Unreachable on purpose: the CLI must refuse before connecting.
+                .env("CMESH_COORDINATOR", "127.0.0.1:1")
+                .env("CMESH_FINGERPRINT", "sha256:00")
+                .env("CMESH_ADMIN_TOKEN", "x");
+            let out = cmd.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{flag} {isolation:?}: {err}");
+            assert!(
+                err.contains("--broker-policy"),
+                "{flag} {isolation:?}: {err}"
+            );
+        }
+    }
+}

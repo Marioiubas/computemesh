@@ -278,7 +278,7 @@ impl From<&JobView> for Service {
             name: j.name.clone(),
             state: job_state(j),
             replicas: j.total,
-            ready: j.endpoints.len(),
+            ready: j.ready_replicas(),
             restarts: j.restarts,
             endpoints: j.endpoints.clone(),
             blocked_reasons: blocked_reasons(j),
@@ -404,6 +404,7 @@ mod tests {
             cancel_reason: None,
             service: false,
             endpoints: vec![],
+            ready: 0,
             restarts: 0,
         }
     }

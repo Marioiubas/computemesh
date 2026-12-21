@@ -786,10 +786,23 @@ pub struct JobView {
     /// 1.3: endpoints of a service's ready replicas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
+    /// 1.3.0-rc.10: a service's ready replicas, with or without an
+    /// endpoint (a service without `--port` has none). Older coordinators
+    /// omit it; clients then fall back to the number of endpoints.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ready: u32,
     /// 1.3: replica restarts so far, counted when due: a replica's exits,
     /// lost workers and coordinator restarts (docs/failure-semantics.md).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub restarts: u32,
+}
+
+impl JobView {
+    /// A service's ready replicas. A coordinator older than 1.3.0-rc.10
+    /// sends no `ready`; its endpoints are then the best count there is.
+    pub fn ready_replicas(&self) -> usize {
+        (self.ready as usize).max(self.endpoints.len())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

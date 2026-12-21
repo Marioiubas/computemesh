@@ -296,6 +296,13 @@ impl Job {
                 })
                 .filter_map(|t| t.endpoint.clone())
                 .collect(),
+            ready: self
+                .tasks
+                .iter()
+                .filter(|t| {
+                    t.status == TaskStatus::Running && t.replica == Some(ReplicaState::Ready)
+                })
+                .count() as u32,
             // Every restart of a replica: its own exits (`attempts`), lost
             // workers and coordinator restarts (`losses`).
             restarts: if self.spec.service.is_some() {
@@ -813,7 +820,7 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
             .unwrap_or("?");
         reasons.push(format!(
             "needs {} isolation with broker policy {digest}: no connected worker offers it \
-             (start one with `cmesh worker --broker <path>`; `cmesh workers` shows each policy)",
+             (start one with `cmesh worker --broker <path>`; `cmesh status` shows each worker's policy)",
             spec.isolation.as_str()
         ));
     }
@@ -2363,6 +2370,29 @@ mod tests {
         let (plain, _) = s.submit(job(1)).unwrap();
         let p = s.schedule().remove(0);
         assert!(!s.set_replica_status(1, plain, 0, p.task.lease, ReplicaState::Ready, Some(1)));
+    }
+
+    /// O-1 (rc.9 Windows verification): `ready` counted endpoints, so a
+    /// service without `--port` showed 0 ready replicas while serving.
+    #[test]
+    fn ready_counts_replicas_without_an_endpoint() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, service_node("a", 4));
+        let (id, _) = s.submit(service(2)).unwrap();
+        let a = s.schedule();
+        assert_eq!(a.len(), 2);
+        let v = s.job(id).unwrap().view();
+        assert_eq!((v.ready, v.ready_replicas()), (0, 0));
+        for x in &a {
+            let t = &x.task;
+            assert!(s.set_replica_status(1, id, t.slot, t.lease, ReplicaState::Ready, None));
+        }
+        let v = s.job(id).unwrap().view();
+        assert!(v.endpoints.is_empty(), "no --port, no endpoint");
+        assert_eq!((v.ready, v.ready_replicas()), (2, 2));
+        let t = &a[0].task;
+        assert!(s.set_replica_status(1, id, t.slot, t.lease, ReplicaState::Unhealthy, None));
+        assert_eq!(s.job(id).unwrap().view().ready_replicas(), 1);
     }
 
     #[test]

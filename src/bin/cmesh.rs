@@ -280,13 +280,19 @@ enum Cmd {
         #[arg(long, value_name = "sha256:…")]
         broker_policy: Option<String>,
         /// Egress entry id of the broker policy the tasks may use (repeatable).
-        #[arg(long = "broker-network", value_name = "ID")]
+        /// The --broker-* grants need --broker-policy and --isolation broker:
+        /// without them the job would run natively, so they are refused.
+        #[arg(long = "broker-network", value_name = "ID", requires = "broker_policy")]
         broker_network: Vec<String>,
         /// Credential name the selected egress entries use (repeatable).
-        #[arg(long = "broker-credential", value_name = "NAME")]
+        #[arg(
+            long = "broker-credential",
+            value_name = "NAME",
+            requires = "broker_policy"
+        )]
         broker_credentials: Vec<String>,
         /// Pinned MCP server of the broker policy (repeatable).
-        #[arg(long = "broker-mcp", value_name = "NAME")]
+        #[arg(long = "broker-mcp", value_name = "NAME", requires = "broker_policy")]
         broker_mcp: Vec<String>,
         /// Attempts per task before it is marked failed.
         #[arg(long, default_value_t = 3)]
@@ -1519,7 +1525,7 @@ async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
                     "  {:<6} {:<20} {:>2}/{:<2}  {:>8}  {}",
                     j.id,
                     truncate(&j.name, 20),
-                    j.endpoints.len(),
+                    j.ready_replicas(),
                     j.total,
                     j.restarts,
                     if j.endpoints.is_empty() {
