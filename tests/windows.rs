@@ -216,6 +216,29 @@ async fn assert_tree_dead(files: &[PathBuf]) {
     }
     tokio::time::sleep(Duration::from_millis(2000)).await;
     let back: Vec<_> = files.iter().filter(|f| f.exists()).collect();
+    if !back.is_empty() {
+        // Diagnostic branch only (Chronos EXP-0061): before failing, measure
+        // how long the writer keeps going. Delete the files every 100 ms and
+        // take the writer as gone once none has come back for 3 s (it
+        // rewrites every 200 ms), giving up after 60 s.
+        let t0 = Instant::now();
+        let mut last_seen = t0;
+        while t0.elapsed() < Duration::from_secs(60) && last_seen.elapsed() < Duration::from_secs(3)
+        {
+            for f in files {
+                if f.exists() {
+                    last_seen = Instant::now();
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let stopped = last_seen.elapsed() >= Duration::from_secs(3);
+        println!(
+            "DIAG survived files={back:?} writer_last_seen_ms_after_2s_check={} writer_stopped={stopped}",
+            last_seen.duration_since(t0).as_millis()
+        );
+    }
     assert!(back.is_empty(), "grandchild processes survived: {back:?}");
 }
 
