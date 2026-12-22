@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-22, prepared for `v1.4.0`, which is not released yet.
+Status as of 2026-12-22, after the release of `v1.4.0`.
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -23,7 +23,7 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | **Held by the owner** (affected SQLite). Kept unpublished as the historical candidate: `release-1.2.2` at `278c45e`, PR #12. |
 | 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | **Released 2026-12-20.** Built from `62fbc19`; the GitHub release, `main` and crates.io all match the reviewed candidate. PR #13 merged. |
 | 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **Released 2026-12-22** (tag `v1.3.0` at `95f7339`, GitHub, crates.io), with the owner's authorization: rc.11 (`6b25d7c`) plus the version number and documentation only; `src/` and `tests/` are unchanged. rc.11 passed CI twice, both macOS targets rebuilt byte-identical, and its independent broker re-acceptance gave ACCEPT (macOS arm64) with three Low findings, of which the two about documentation (D-2, and the wording part of O-3) are corrected here. Earlier results it builds on: rc.9 (`e4a7c96`) passed independent verification and got conditional release approval from an independent supervisor (2026-12-21), and the Windows health-check verification passed on rc.9 and rc.10. The conditions are listed under [Open decisions](#open-decisions). rc.1–rc.11 stay frozen unchanged as `candidate/1.3.0-rc.N`. PR #11 merged. |
-| 1.4.0 | A job's isolation in the output (O-3), warnings for misplaced options (O-2) and secret-looking `--env` names, `cmesh worker --env-allow` (issue #10), serde 1.0.230. Protocol version and database schema unchanged. | **Prepared, not released.** Waiting for the owner's authorization to merge, tag and publish. |
+| 1.4.0 | A job's isolation in the output (O-3), warnings for misplaced options (O-2) and secret-looking `--env` names, `cmesh worker --env-allow` (issue #10), serde 1.0.230. Protocol version and database schema unchanged. | **Released 2026-12-22** (tag `v1.4.0` at `ef0f68f`, GitHub, crates.io), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. An upgrade from 1.3.0 and a rollback to it kept all jobs and output (macOS arm64). It had no independent verification round. PRs #35, #37, #38 and #39 merged. |
 | 1.5–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
@@ -210,8 +210,9 @@ These are for the owner. Nothing here is decided by this branch.
 5. **Outstanding verification:** independent Linux and Windows source
    rebuilds, for 1.2.3 and for each 1.3 candidate.
 
-6. **1.4.0: release authorization.** The owner chose this number on
-   2026-12-22: the changes add options, so they are not a patch release. The
+6. **Done: 1.4.0 release authorization.** The owner chose this number and
+   authorized the release on 2026-12-22: the changes add options, so they
+   are not a patch release. The
    work planned for 1.4 moved to 1.5 and stays behind the Phase 1 gate.
 
 PRs #8 and #9 are closed as superseded by #11, with their branches kept.
