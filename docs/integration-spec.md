@@ -26,7 +26,8 @@ follows the code. §11 lists the disagreements.
 | `1.0.1` | 1.0.1 (not released separately; it shipped in 1.1.0) |
 | `1.1` | 1.1 |
 | `1.2` | 1.2 |
-| `1.3u` | 1.3, unreleased (this branch) |
+| `1.3u` | 1.3, unreleased when this was written; released as 1.3.0 |
+| `1.4` | 1.4 |
 
 ---
 
@@ -589,7 +590,7 @@ The variables are applied in this order:
 1. The worker's own environment, **minus every `CMESH_*` variable** (ASCII
    case ignored). This removes `CMESH_WORKER_TOKEN`, `CMESH_ADMIN_TOKEN`
    and the rest. Other secrets in the worker's environment are inherited,
-   unless the worker was started with `--env-allow NAME,...` (after 1.3.0):
+   unless the worker was started with `--env-allow NAME,...` (1.4):
    then only the listed variables are.
 2. The job's `env`. `CMESH_*` keys are dropped.
 3. The variables ComputeMesh sets, which override anything above:
@@ -827,13 +828,13 @@ exits 0.
 
 **Not survived.** These restart all affected replicas: a coordinator
 restart, a worker restart or a dropped connection. Reattach is planned for
-1.4. Ports also change on every restart.
+1.5. Ports also change on every restart.
 
 **Port allocation can race.** Another program can take the port before
 the replica binds it. The replica then fails and restarts on a new port.
 
 **No load balancer.** Clients pick an endpoint themselves (load balancing
-is planned for 1.5).
+is planned for 1.6).
 
 **Endpoint exposure.** Endpoints are open to anyone who can reach the
 worker. The endpoint host is the worker's IP as the coordinator sees it,
@@ -851,7 +852,7 @@ It expands to:
 - `require_tags: ["llama.cpp"]` (1.3), so replicas only go to workers that
   found `llama-server` on their `PATH`.
 
-`vllm` and `mlx` give the error "planned for 1.4". Runtime adapters are
+`vllm` and `mlx` give the error "planned for 1.5". Runtime adapters are
 Rust code in `src/runtime.rs`, so there is no external plugin point.
 
 ---
@@ -906,8 +907,8 @@ not `-t`**: argv is visible to other users.
 | `--timeout SECS` | `timeout_secs` | |
 | `--cwd` | `cwd` | |
 | `-e/--env K=V`… | `env` | |
-| `--allow-secret-env NAME`… (after 1.3.0) | | |
-| `--refuse-secret-env` (after 1.3.0) | | Off, or `CMESH_REFUSE_SECRET_ENV` |
+| `--allow-secret-env NAME`… (1.4) | | |
+| `--refuse-secret-env` (1.4) | | Off, or `CMESH_REFUSE_SECRET_ENV` |
 | `-w/--wait` | | |
 | `--request-id` | `request_id` | Random |
 | `--input PATH[:DEST]`… | `inputs` (uploaded first) | |
@@ -950,11 +951,11 @@ refuses (exit 2) a command in which one of the words after the first is
 exactly `--isolation`, `--broker-policy`, `--broker-network`,
 `--broker-credential` or `--broker-mcp`, or that name followed by `=…`,
 because the job would not be isolated (1.3.0-rc.11). It looks only at whole
-words, and only up to a `--` inside the command. After 1.3.0, any other long
+words, and only up to a `--` inside the command. From 1.4, any other long
 option of the same subcommand found there is still passed to the command,
 with a warning on stderr. Short options are not checked.
 
-**Secret-looking `--env` names** (after 1.3.0): a name such as
+**Secret-looking `--env` names** (1.4): a name such as
 `AWS_SECRET_ACCESS_KEY` or `GH_TOKEN` gets a warning on stderr and the job is
 still submitted. With `--refuse-secret-env` or `CMESH_REFUSE_SECRET_ENV=1` it
 is a usage error instead: exit 2, nothing sent, and no JSON document even
@@ -1158,6 +1159,10 @@ The server's side of the contract:
 ---
 
 ## 10. Not available yet
+
+The release numbers here are quoted from planning documents written before
+1.4.0. That release took the number for smaller changes, so the planned work
+moved up by one: read 1.4 as 1.5, and 1.5 as 1.6.
 
 | Missing | Status in the docs |
 |---|---|

@@ -311,7 +311,7 @@ With the `dependencies` feature (both omitted when empty):
   `cannot stage the outputs of its dependencies: …`. Null for a job a user
   cancelled. Stored with the cancel, so it survives restarts.
 
-After 1.3.0 (absent from older coordinators, which means unknown, not
+From 1.4 (absent from older coordinators, which means unknown, not
 native):
 
 * `isolation: string?`: the isolation the job asked for, `native` or

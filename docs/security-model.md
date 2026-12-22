@@ -217,7 +217,7 @@ reserved`), and a 1.0.1 worker drops such keys if an older coordinator sends
 them. Other secrets in the worker's environment (cloud credentials, SSH
 agent sockets, …) are still inherited by default. Start workers with only
 the environment their tasks should have, or list what tasks may inherit
-(after 1.3.0):
+(1.4):
 
 ```bash
 cmesh worker --env-allow PATH,HOME,LANG
@@ -255,8 +255,8 @@ account a worker runs under.
   credential to requests it has authorized; the value is never in the job
   or the task.
 
-As a guard against mistakes, `cmesh submit` and `cmesh service run` (after
-1.3.0) look at the *names* given to `--env`:
+As a guard against mistakes, `cmesh submit` and `cmesh service run` (1.4)
+look at the *names* given to `--env`:
 
 * A name that looks like a secret gets a warning on stderr: `*_KEY`,
   `*_TOKEN`, `AWS_*` except the region, or any name containing `SECRET`,

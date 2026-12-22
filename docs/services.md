@@ -87,8 +87,8 @@ A service without `--health` counts as ready as soon as it starts.
 | `--runtime` | Command | Health | Status |
 |---|---|---|---|
 | `llama.cpp` | `llama-server -m model.gguf --host 0.0.0.0 --port {port}` plus your arguments | `http:/health` (503 while loading) | 1.3 |
-| `vllm` | | | planned for 1.4 |
-| `mlx` | | | planned for 1.4 |
+| `vllm` | | | planned for 1.5 |
+| `mlx` | | | planned for 1.5 |
 
 ComputeMesh never installs a runtime. At start-up a 1.3 worker looks for
 `llama-server`, `vllm` and `mlx_lm.server` on its `PATH` and tags itself
@@ -112,7 +112,7 @@ Services need a 1.3 coordinator and 1.3 workers (the `services` feature):
 
 - **Every coordinator restart, worker restart or dropped connection restarts
   the affected replicas**, the same as for tasks. Keeping replicas running
-  through these (reattach) is planned for 1.4. Until then, plan for a short
+  through these (reattach) is planned for 1.5. Until then, plan for a short
   outage whenever the coordinator is upgraded.
 - **A replica on a worker that dies abruptly may keep running.** This
   happens, for example, when the worker is killed with SIGKILL on Unix:
@@ -121,7 +121,7 @@ Services need a 1.3 coordinator and 1.3 workers (the `services` feature):
   worker is gone, and starts the replica elsewhere, but the old process
   stays until it is stopped by hand or the machine restarts. On Windows the
   kernel closes the replica's Job Object and ends it.
-- **There is no load balancer yet** (planned for 1.5). Clients pick an
+- **There is no load balancer yet** (planned for 1.6). Clients pick an
   endpoint from `cmesh service list`.
 - **Ports are open to anyone who can reach the worker.** Run services only on
   networks you trust, or bind them behind your own authentication.

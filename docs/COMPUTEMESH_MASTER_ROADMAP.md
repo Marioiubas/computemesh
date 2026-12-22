@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-22, branch `main` after the release of `v1.3.0`.
+Status as of 2026-12-22, prepared for `v1.4.0`, which is not released yet.
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -23,7 +23,8 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | **Held by the owner** (affected SQLite). Kept unpublished as the historical candidate: `release-1.2.2` at `278c45e`, PR #12. |
 | 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | **Released 2026-12-20.** Built from `62fbc19`; the GitHub release, `main` and crates.io all match the reviewed candidate. PR #13 merged. |
 | 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **Released 2026-12-22** (tag `v1.3.0` at `95f7339`, GitHub, crates.io), with the owner's authorization: rc.11 (`6b25d7c`) plus the version number and documentation only; `src/` and `tests/` are unchanged. rc.11 passed CI twice, both macOS targets rebuilt byte-identical, and its independent broker re-acceptance gave ACCEPT (macOS arm64) with three Low findings, of which the two about documentation (D-2, and the wording part of O-3) are corrected here. Earlier results it builds on: rc.9 (`e4a7c96`) passed independent verification and got conditional release approval from an independent supervisor (2026-12-21), and the Windows health-check verification passed on rc.9 and rc.10. The conditions are listed under [Open decisions](#open-decisions). rc.1–rc.11 stay frozen unchanged as `candidate/1.3.0-rc.N`. PR #11 merged. |
-| 1.4–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
+| 1.4.0 | A job's isolation in the output (O-3), warnings for misplaced options (O-2) and secret-looking `--env` names, `cmesh worker --env-allow` (issue #10), serde 1.0.230. Protocol version and database schema unchanged. | **Prepared, not released.** Waiting for the owner's authorization to merge, tag and publish. |
+| 1.5–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
 
@@ -115,10 +116,14 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 - **The client refuses services on an old coordinator.** `submit_with_id` now refuses services when the coordinator lacks the `services` feature. An older coordinator would run each replica once, as a task.
 - **The JSON output shows each worker's broker.** In `cmesh status --json`, each worker gains `broker: {contract, policy_digest} | null`. This is a compatible addition within `computemesh.cli/v1`.
 
-## Compatibility matrix (1.3.0)
+## Compatibility matrix (1.4.0)
+
+"1.3" in this table also covers 1.4, unless a row names both.
 
 | Combination | Behaviour |
 |---|---|
+| 1.4 with 1.3 clients, coordinators or workers | Everything 1.3 has works both ways. A job's isolation is shown only if the client and the coordinator are both 1.4; a 1.4 client shows `unknown` for a 1.3 coordinator. `--env-allow` needs only a 1.4 worker, and the `--env` name check only a 1.4 client. |
+| 1.3 database opened by 1.4, and back | Same schema (4), so both work. |
 | 1.3 client, 1.0–1.2 coordinator | Plain jobs work. The client refuses services, broker jobs, GPU jobs (before 1.2) and dependencies (before 1.2), and never sends them. |
 | 1.3 coordinator, 1.0–1.2 worker | Plain jobs run. Service replicas and broker jobs are never placed on it, because it advertises neither feature. They wait with a reason. |
 | 1.3 worker without `--broker` | Runs native jobs only. Broker jobs are not placed on it. |
@@ -148,12 +153,12 @@ refused, and which limits are enforced versus only reserved. In short:
   request. macOS cannot enforce memory or process counts, and nothing
   claims it does.
 
-## Known limitations (1.3.0)
+## Known limitations (1.4.0)
 
 - **Services cannot run under broker isolation.** They are refused at submit.
 - **Broker tasks running at the same time on one worker can read each other's workspaces** (D-2). See [platforms.md](platforms.md#what-the-broker-sandbox-does-not-do).
-- **No `cmesh` output shows whether a job is isolated** (O-3). Fixed on `main` after 1.3.0.
-- **cmesh options other than the isolation ones are passed to the command without a warning when written after it** (O-2), for example `--require` or `--timeout`. A warning is on `main` after 1.3.0.
+- **Misplaced cmesh options other than the isolation ones only get a warning** (O-2); they are still passed to the command. Short options are not checked.
+- **The check for secret-looking `--env` names is in the `cmesh` client only**, and warns unless `--refuse-secret-env` is set. See [security-model.md](security-model.md#keys-and-credentials).
 - **The broker does not isolate GPUs.** Broker jobs cannot reserve GPUs.
 - **Untimed broker jobs are capped at 24 hours** (`UNTIMED_WINDOW_SECS`).
 - **The broker refuses some job requests.** The rules: at most 4096 bytes per argument, at most 124 environment variables, names `[A-Za-z0-9_]`, and no NUL. It also refuses secret-like variable names, such as `TOKEN` or `PASSWORD`. ComputeMesh refuses such jobs at submit.
@@ -205,14 +210,18 @@ These are for the owner. Nothing here is decided by this branch.
 5. **Outstanding verification:** independent Linux and Windows source
    rebuilds, for 1.2.3 and for each 1.3 candidate.
 
+6. **1.4.0: release authorization.** The owner chose this number on
+   2026-12-22: the changes add options, so they are not a patch release. The
+   work planned for 1.4 moved to 1.5 and stays behind the Phase 1 gate.
+
 PRs #8 and #9 are closed as superseded by #11, with their branches kept.
 
 ## Later
 
 These stay **research** until the Phase 1 gate is closed, which needs every required Alpha 001 case to pass.
 
-- **1.4:** Linux broker backend validation; broker-isolated services.
-- **1.5+:** Scheduling policy, quotas, multi-coordinator.
+- **1.5:** Linux broker backend validation; broker-isolated services.
+- **1.6+:** Scheduling policy, quotas, multi-coordinator.
 - **2.0:** Speculative. Not started, by instruction.
 
 A separate `NOETFORM_FABRIC_ARCHITECTURE.md` is not written yet. Its scope

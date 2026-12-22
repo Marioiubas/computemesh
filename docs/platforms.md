@@ -43,8 +43,8 @@ digest. It never runs natively instead:
 **To see how a job is isolated**, use `cmesh job <id>`: it prints
 `isolation: native`, or `isolation: broker` with the policy digest. `cmesh
 status` marks broker jobs the same way, and `--json` has `isolation` and
-`broker_policy` for every job. This needs a coordinator and a client newer
-than 1.3.0. With an older coordinator the isolation is shown as unknown
+`broker_policy` for every job. This needs a 1.4 coordinator and
+client. With an older coordinator the isolation is shown as unknown
 (`null` in JSON).
 
 These checks are in the `cmesh` client. **Upgrade every client, not only the

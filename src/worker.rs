@@ -64,7 +64,7 @@ pub struct WorkerConfig {
     /// capabilities`); the worker refuses to start if it is unusable, and
     /// without it never runs broker jobs (see [`crate::isolation`]).
     pub broker: Option<PathBuf>,
-    /// After 1.3.0: which of the worker's own environment variables native
+    /// 1.4: which of the worker's own environment variables native
     /// tasks (and `exec` health checks) inherit. Default: all but `CMESH_*`.
     /// Broker tasks inherit none either way.
     pub inherit_env: InheritedEnv,

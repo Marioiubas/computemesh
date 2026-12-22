@@ -177,10 +177,10 @@ pub struct Job {
     /// ahead while a replica waits to start again; see
     /// docs/failure-semantics.md.
     pub restarts: u32,
-    /// After 1.3.0: `native` or `broker`, as the job asked for (it is never
+    /// 1.4: `native` or `broker`, as the job asked for (it is never
     /// run in a weaker one); `null` when the coordinator is too old to say.
     pub isolation: Option<String>,
-    /// After 1.3.0: a broker job's policy digest, else `null`.
+    /// 1.4: a broker job's policy digest, else `null`.
     pub broker_policy: Option<String>,
 }
 

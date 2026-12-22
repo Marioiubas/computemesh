@@ -8,6 +8,15 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-22
+
+A small release: it shows how a job is isolated and helps keep credentials
+out of jobs. Upgrading from 1.3.0 needs no other changes. The wire protocol
+version, the database schema and existing `--json` fields are the same, so
+1.3 and 1.4 machines work together, and a coordinator can go back to 1.3.0.
+Work planned for 1.4 until now (vLLM and MLX runtimes, reattach, the HTTP
+API) is planned for 1.5.
+
 ### Added
 
 - **A job's isolation is visible.** `cmesh job` prints `isolation: native`,
