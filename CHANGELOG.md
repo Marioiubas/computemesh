@@ -8,6 +8,8 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
 ### Security
 
 - **SQLite 3.54.1 (RUSTSEC-2026-0459 / CVE-2026-119375).**

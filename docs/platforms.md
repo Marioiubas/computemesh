@@ -67,6 +67,16 @@ a worker is deployed, not fallbacks to native execution.
   - **Never deny a worker's whole state directory.** Task workspaces are in
     it (`workspaces`), so every broker task on that worker would fail.
     (The 1.3.0-rc.10 documentation wrongly advised this.)
+  - **Running tasks' workspaces stay readable with that list.** They hold
+    the inputs, outputs and working files of every task running at that
+    moment, native ones included. To protect the workspaces of a worker
+    that does **not** use this `broker.toml`, deny its whole state
+    directory here, not only its `artifacts`.
+  - **Tasks running at the same time on one broker worker, or on workers
+    that share a `broker.toml`, can read each other's files.** No deny list
+    prevents that. For jobs that must not see each other, use separate
+    workers, each with its own `broker.toml` that denies the others' state
+    directories. `--slots 1` limits a worker to one task at a time.
 - **The environment is the job's plus Sandbox's baseline.** Only the job's
   `--env` variables are passed from ComputeMesh, but Sandbox adds its own
   baseline (`HOME`, `PATH`, proxy variables for brokered egress).

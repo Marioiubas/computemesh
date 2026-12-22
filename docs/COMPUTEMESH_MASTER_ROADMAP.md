@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-22, branch `rc/1.3` (version `1.3.0-rc.11`).
+Status as of 2026-12-22, branch `rc/1.3` (version `1.3.0`, final revision; not tagged).
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -22,7 +22,7 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.2.1 | Security release | Published (tag `v1.2.1`, crates.io) |
 | 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | **Held by the owner** (affected SQLite). Kept unpublished as the historical candidate: `release-1.2.2` at `278c45e`, PR #12. |
 | 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | **Released 2026-12-20.** Built from `62fbc19`; the GitHub release, `main` and crates.io all match the reviewed candidate. PR #13 merged. |
-| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **rc.11** on `rc/1.3`: rc.10 plus the fix for F-6 of the independent broker acceptance (isolation options written after the command were passed to it, and the job ran natively), the corrected `deny_read` advice (D-1) and a timing fix in one Windows test. rc.10 (`018cb40`) fixed F-1 (broker grants without `--broker-policy` ran the job natively), O-1 (`service list` counted endpoints as ready replicas), a wrong hint, and documented F-2 to F-5; its Windows verification passed and its broker re-acceptance was HOLD on F-6 and D-1. The owner chose to fix both in rc.11 rather than waive them. rc.9 (`e4a7c96`) passed independent verification (ACCEPT, macOS arm64), both Linux targets rebuilt byte-identical and passed the scenario checks in Docker, the Windows health-check verification passed on the real `cmesh.exe`, and an independent supervisor gave it conditional release approval (2026-12-21); the broker acceptance was HOLD on F-1. rc.11 needs fresh CI and a focused broker re-verification. rc.1–rc.10 stay frozen unchanged as `candidate/1.3.0-rc.N`. Draft PR #11. Not tagged, merged or published. |
+| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **Final revision 1.3.0** on `rc/1.3`: rc.11 (`6b25d7c`) plus the version number and documentation only; `src/` and `tests/` are unchanged. rc.11 passed CI twice, both macOS targets rebuilt byte-identical, and its independent broker re-acceptance gave ACCEPT (macOS arm64) with three Low findings, of which the two about documentation (D-2, and the wording part of O-3) are corrected here. Earlier results it builds on: rc.9 (`e4a7c96`) passed independent verification and got conditional release approval from an independent supervisor (2026-12-21), and the Windows health-check verification passed on rc.9 and rc.10. The conditions are listed under [Open decisions](#open-decisions). rc.1–rc.11 stay frozen unchanged as `candidate/1.3.0-rc.N`. Draft PR #11. Not tagged, merged or published. |
 | 1.4–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
@@ -115,7 +115,7 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 - **The client refuses services on an old coordinator.** `submit_with_id` now refuses services when the coordinator lacks the `services` feature. An older coordinator would run each replica once, as a task.
 - **The JSON output shows each worker's broker.** In `cmesh status --json`, each worker gains `broker: {contract, policy_digest} | null`. This is a compatible addition within `computemesh.cli/v1`.
 
-## Compatibility matrix (1.3.0-rc.11)
+## Compatibility matrix (1.3.0)
 
 | Combination | Behaviour |
 |---|---|
@@ -148,9 +148,12 @@ refused, and which limits are enforced versus only reserved. In short:
   request. macOS cannot enforce memory or process counts, and nothing
   claims it does.
 
-## Known limitations (1.3.0-rc.11)
+## Known limitations (1.3.0)
 
 - **Services cannot run under broker isolation.** They are refused at submit.
+- **Broker tasks running at the same time on one worker can read each other's workspaces** (D-2). See [platforms.md](platforms.md#what-the-broker-sandbox-does-not-do).
+- **No `cmesh` output shows whether a job is isolated** (O-3).
+- **cmesh options other than the isolation ones are passed to the command without a warning when written after it** (O-2), for example `--require` or `--timeout`.
 - **The broker does not isolate GPUs.** Broker jobs cannot reserve GPUs.
 - **Untimed broker jobs are capped at 24 hours** (`UNTIMED_WINDOW_SECS`).
 - **The broker refuses some job requests.** The rules: at most 4096 bytes per argument, at most 124 environment variables, names `[A-Za-z0-9_]`, and no NUL. It also refuses secret-like variable names, such as `TOKEN` or `PASSWORD`. ComputeMesh refuses such jobs at submit.
@@ -188,7 +191,8 @@ These are for the owner. Nothing here is decided by this branch.
      4. IntelligenceOS #16 coordinated with the 1.3 release;
      5. the adapter's exit-code changes and JSON migration documented.
    - **Results on rc.9 (2026-12-21):** Windows health-check process trees PASS on the real `cmesh.exe` (GitHub `windows-latest`, 3 rounds); IntelligenceOS #16 migration notes and release coordination done (`1f9a6f4`); **broker acceptance HOLD** on F-1 (Medium): broker grants without `--broker-policy` were dropped and the job ran natively. The owner chose to fix it in rc.10, with O-1 and the broker documentation (F-2 to F-5).
-   - **Results on rc.10 (2026-12-22):** Windows PASS, no findings (O-1 fixed; 3 rounds), and evidence that the intermittent `health_check_processes_do_not_outlive_their_check` failure is the test's timing, not cleanup (0 survivors in 352 checks). **Broker re-acceptance HOLD**: F-1 fixed, but F-6 (Medium): isolation options after the command were dropped and the job ran natively, as in rc.9; and D-1 (Medium, docs): denying a worker's whole state directory breaks its broker tasks. The owner chose to fix both in rc.11.
+   - **Results on rc.10 (2026-12-22):** Windows PASS, no findings (O-1 fixed; 3 rounds), and evidence that the intermittent `health_check_processes_do_not_outlive_their_check` failure is the test's timing, not cleanup (0 survivors in 352 checks). **Broker re-acceptance HOLD**: F-1 fixed, but F-6 (Medium): isolation options after the command were dropped and the job ran natively, as in rc.9; and D-1 (Medium, docs): denying a worker's whole state directory breaks its broker tasks. The owner chose to fix both in rc.11 (PR #33).
+   - **Results on rc.11 (2026-12-22): broker re-acceptance ACCEPT** (macOS arm64, pinned Sandbox). F-6 and D-1 are fixed, and the only behaviour change since rc.10 is the client's option check. Three Low findings, none blocking: D-2 (docs: running tasks' workspaces stay readable), O-2 (other misplaced options are not reported) and O-3 (no output shows a job's isolation; an imprecise sentence in `integration-spec.md`). The documentation is corrected in 1.3.0; O-2 and the missing output are left for a later release.
    - New Sandbox authority, obligation and restrictive-composition contracts are a separately reviewed milestone. The pinned Sandbox integration stays as it is.
 3. **Alpha 001: postponed entirely by the owner.** Its pins, acceptance
    contracts, isolation-case requirements and verdicts stay untouched until

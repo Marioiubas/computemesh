@@ -376,7 +376,8 @@ ComputeMesh 1.x deliberately does **not** provide:
   writes and network, not reads: a broker task can read what the worker's
   user can read, so run broker workers as a dedicated user, never as the
   coordinator's, and deny reads of the coordinator's state directory and of
-  each worker's artifact cache in `broker.toml`
+  each worker's artifact cache in `broker.toml`. Tasks running at the same
+  time on one broker worker can still read each other's workspaces
   ([platforms](platforms.md#what-the-broker-sandbox-does-not-do)).
 * **Multi-tenant isolation.** All admins share one namespace: anyone with
   the admin token can see, and cancel, every job and its output.

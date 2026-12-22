@@ -941,9 +941,11 @@ services.
 
 **Options go before the command.** Everything after the command's first word
 is passed to the command. Always write `--` before it: without `--`, the CLI
-refuses (exit 2) a command containing `--isolation`, `--broker-policy`,
-`--broker-network`, `--broker-credential` or `--broker-mcp`, because the job
-would not be isolated (1.3.0-rc.11).
+refuses (exit 2) a command in which one of the words after the first is
+exactly `--isolation`, `--broker-policy`, `--broker-network`,
+`--broker-credential` or `--broker-mcp`, or that name followed by `=…`,
+because the job would not be isolated (1.3.0-rc.11). It looks only at whole
+words, and only up to a `--` inside the command.
 
 **Command quoting:** the words after `--` are joined with single spaces
 and run by the worker's shell. Quotes your local shell removed are **not**
