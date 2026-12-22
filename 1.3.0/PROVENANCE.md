@@ -5,7 +5,7 @@ Gathered by the implementing agent on 2026-12-22. This is not a review, an accep
 ## Revision
 
 - **Commit:** `95f7339c7f9099fa372057793c5578b85b93ba39`
-- **Frozen ref:** branch `candidate/1.3.0`. Not tagged.
+- **Frozen ref:** branch `candidate/1.3.0`. Tagged `v1.3.0` later the same day.
 - **Contents since rc.11 (`6b25d7c`), in PR #34:** the version number and documentation only. `git diff 6b25d7c 95f7339 -- src tests scripts .github` is empty.
   - Docs: the reads a broker task can still make with the documented deny list (D-2), the exact rule for refused isolation options (O-3), the changelog heading and the roadmap.
 

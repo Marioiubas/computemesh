@@ -1,6 +1,16 @@
 # 1.3.0: release-authorization package
 
-**Nothing below has been done.** Each numbered step needs the owner's explicit authorization. This release depends on no Alpha 001 acceptance, pin or verdict, and changes none of them.
+**Released on 2026-12-22.** The owner authorized steps 1 to 4 and 6 below; step 5 (crates.io) is the owner's and is not recorded here as done.
+
+| Step | Result |
+|---|---|
+| 1. Tag | `v1.3.0` on `95f7339`; Release workflow https://github.com/Marioiubas/computemesh/actions/runs/51063228428, all jobs passed |
+| 2. Byte check | The draft's `SHA256SUMS`, all 5 archives and all 5 build records were identical to the files here |
+| 3. Publish | 13:07 UTC, https://github.com/Marioiubas/computemesh/releases/tag/v1.3.0, with the notes in [RELEASE-NOTES.md](RELEASE-NOTES.md) |
+| 4. `main` | Fast-forwarded to `95f7339`; PR #11 merged |
+| 6. IntelligenceOS #16 | Merged after the release, 13:08 UTC; the merged tree equals the tested commit `1f9a6f4` |
+
+The rest of this page is the package as it stood before the release. This release depends on no Alpha 001 acceptance, pin or verdict, and changes none of them.
 
 ## What is released
 
