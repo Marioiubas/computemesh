@@ -2197,3 +2197,88 @@ async fn batch_starts_do_not_wait_for_storage() {
     c.cancel(id).await.unwrap();
     wait_done(&mut c, id, Duration::from_secs(10)).await;
 }
+
+// ---- A cancel whose commit fails. docs/failure-semantics.md: "the client
+// gets `error: accepted but not persisted: …` and the cancel does not survive
+// a restart". So after a restart the job must be whole again.
+
+/// Cancels `id` while storage refuses writes, lets storage recover, then
+/// restarts the coordinator on the same state directory and address.
+async fn cancel_fails_to_commit_then_restart(first: &Mesh, mut c: Client, id: JobId) -> Mesh {
+    // As above: the commit fails after two 5 s busy timeouts.
+    let lock = hold_write_lock(&first.dir);
+    let e = c.cancel(id).await.unwrap_err();
+    assert!(
+        e.to_string().contains("accepted but not persisted"),
+        "{e:#}"
+    );
+    drop(lock);
+    // Batches commit in queue order, so once this submit is acknowledged,
+    // everything the cancel left behind is on disk too.
+    c.submit(job("true", 1)).await.unwrap();
+    first.handle.abort();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (dir, addr) = (first.dir.clone(), first.addr.to_string());
+    start(dir, &addr, Duration::from_secs(5)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_runs_again_after_a_cancel_that_did_not_commit() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let _w = spawn_worker(&first, node("w", 1, &[]));
+    let mut c = client(&first).await;
+    let (id, _) = c.submit(service("exec sleep 1000", 1, None)).await.unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| {
+        v.endpoints.len() == 1
+    })
+    .await;
+
+    let second = cancel_fails_to_commit_then_restart(&first, c, id).await;
+    let mut c = client(&second).await;
+    wait_until(&mut c, id, Duration::from_secs(15), |v| {
+        v.endpoints.len() == 1
+    })
+    .await;
+}
+
+/// One replica runs and one waits for a slot when the cancel fails. After the
+/// restart there is room for both.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_gets_all_replicas_back_after_a_cancel_that_did_not_commit() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let _w1 = spawn_worker(&first, node("w1", 1, &[]));
+    let mut c = client(&first).await;
+    let (id, _) = c.submit(service("exec sleep 1000", 2, None)).await.unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| {
+        v.endpoints.len() == 1
+    })
+    .await;
+
+    let second = cancel_fails_to_commit_then_restart(&first, c, id).await;
+    let _w2 = spawn_worker(&second, node("w2", 1, &[]));
+    let mut c = client(&second).await;
+    wait_until(&mut c, id, Duration::from_secs(15), |v| {
+        v.endpoints.len() == 2
+    })
+    .await;
+}
+
+/// The same for a batch job: one task runs and two wait when the cancel fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_job_runs_every_task_after_a_cancel_that_did_not_commit() {
+    let first = coordinator(Duration::from_secs(5)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let gate = tmp.path().join("gate");
+    let _w = spawn_worker(&first, node("w", 1, &[]));
+    let mut c = client(&first).await;
+    let command = format!("until [ -e {} ]; do sleep 0.05; done", gate.display());
+    let (id, _) = c.submit(job(&command, 3)).await.unwrap();
+    wait_until(&mut c, id, Duration::from_secs(10), |v| v.running == 1).await;
+
+    let second = cancel_fails_to_commit_then_restart(&first, c, id).await;
+    std::fs::write(&gate, "").unwrap();
+    let mut c = client(&second).await;
+    let (v, _) = wait_done(&mut c, id, Duration::from_secs(20)).await;
+    assert_eq!(v.succeeded, 3, "{v:?}");
+}
