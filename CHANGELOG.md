@@ -8,6 +8,13 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Changed
+
+- `serde`, `serde_core` and `serde_derive` move from 1.0.229 to 1.0.230 in
+  `Cargo.lock`. 1.0.229 was yanked from crates.io on 2026-12-08, so
+  installing 1.3.0 with `cargo install` prints a warning. No ComputeMesh
+  behaviour changes.
+
 ## [1.3.0] - 2026-12-22
 
 ### Security
