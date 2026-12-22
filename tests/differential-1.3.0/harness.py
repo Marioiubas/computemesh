@@ -35,6 +35,7 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves it out
+sys.dont_write_bytecode = True  # a __pycache__ here would make the recorded harness revision "+dirty"
 import judges  # noqa: E402
 
 REVISION = "95f7339c7f9099fa372057793c5578b85b93ba39"  # v1.3.0: a research pin of this harness, not an acceptance pin
