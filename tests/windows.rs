@@ -219,6 +219,28 @@ async fn assert_tree_dead(files: &[PathBuf]) {
     assert!(back.is_empty(), "grandchild processes survived: {back:?}");
 }
 
+/// Waits until nothing has rewritten `file` for 1 s (its writer does so every
+/// 200 ms, each time with new content). A writer that survives never goes
+/// quiet, so this fails after 10 s.
+async fn wait_until_quiet(file: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last = std::fs::read(file).ok();
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_secs(1) {
+        assert!(
+            Instant::now() < deadline,
+            "grandchild process survived: {file:?} is still being rewritten"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // An unreadable file is one being written.
+        let now = std::fs::read(file).ok();
+        if now.is_none() || now != last {
+            last = now;
+            since = Instant::now();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn normal_task_captures_output_and_exit_code() {
     let m = coordinator().await;
@@ -417,7 +439,8 @@ async fn health_check_processes_do_not_outlive_their_check() {
         &format!(
             "if (Test-Path -LiteralPath {o}) {{ exit 0 }}\n\
              New-Item -ItemType File -Path {o} | Out-Null\n{start}\nStart-Sleep -Seconds 4\n\
-             New-Item -ItemType File -Path {e} | Out-Null\nexit 0\n",
+             New-Item -ItemType File -Path {e} | Out-Null\n\
+             Start-Sleep -Milliseconds 300\nexit 0\n",
             o = ps_quote(&once),
             e = ps_quote(&exited),
             start = start_heartbeat(d, "hb1", &hb1)
@@ -425,9 +448,12 @@ async fn health_check_processes_do_not_outlive_their_check() {
     );
     let (s1, _) = c.submit(exec_service(check, 60)).await.unwrap();
     wait_for_files(std::slice::from_ref(&hb1), Duration::from_secs(30)).await;
-    // The grandchild may run until the check itself exits; only then must
-    // it be gone.
+    // The grandchild may run until the check itself exits, which is after the
+    // marker (300 ms on purpose, more on a busy machine). Deleting the
+    // heartbeat before then lets a last write bring it back, though nothing
+    // survived. So wait for the writes to stop, then check they stay stopped.
     wait_for_files(std::slice::from_ref(&exited), Duration::from_secs(30)).await;
+    wait_until_quiet(&hb1).await;
     assert_tree_dead(std::slice::from_ref(&hb1)).await;
 
     // A check still running when the service is stopped.
