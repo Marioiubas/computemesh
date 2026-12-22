@@ -88,9 +88,10 @@ with no such job, without a pre-upgrade backup.
   broker that ran something else and says so, or cannot say; it does not
   catch one that lies.
 * **A Sandbox without `effective_policy/v1` can no longer complete `broker`
-  tasks.** That includes the revision CI pins (`1893840`): its results name
-  no tier, so every brokered task there fails after it ran. The required
-  broker jobs in CI stay red until the pin moves to a revision that has it.
+  tasks.** Its results name no tier, so every brokered task there fails
+  after it ran. The revision CI pinned until 2026-12-22 (`1893840`) was one.
+  With the Sandbox owner's agreement CI now pins `e1808d6`, on Sandbox's
+  `main`, which has it.
 * `cmesh status` shows each worker's tiers and KVM state (`--hardware` adds
   the reasons); `--json` gains `isolation` on a worker.
 * KVM is discovered only through the broker. A worker without `--broker`

@@ -80,7 +80,8 @@ Two Alpha 001 cases blocked on ComputeMesh.
   test, zero tests, a missing required test, failing `capabilities`). The
   old runner wrongly passes three of them.
 - **Mandatory CI.** The `broker` jobs build Sandbox at the pinned revision
-  (`1893840fd026b0ca6aa4eeb0f8e6831f9f090c85`, set in `ci.yml`) on
+  (`e1808d6945659428d5684ef9804f9cdcb7909fc3`, set in `ci.yml`; until
+  2026-12-22 `1893840`, whose results name no tier) on
   ubuntu-24.04 (bubblewrap) and macos-15 (Seatbelt), then run the runner's
   regression tests and the broker tests in required mode.
 - **Scenarios covered against the real broker:**
