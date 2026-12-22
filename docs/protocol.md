@@ -92,6 +92,7 @@ like 1.0.0":
 | `dependencies` (1.2) | `JobSpec.after` / `JobSpec.inputs_from` are honoured; `JobView.depends_on` / `cancel_reason` are filled in | Refuse `--after` and `--inputs-from`: an older coordinator would drop the fields and **run the job at once**, before its dependencies finished |
 | `services` (1.3) | `JobSpec.service` is honoured (replicas restart instead of finishing), `replica_status` is accepted, and `JobView.service` / `endpoints` / `restarts` and `TaskView.replica` / `endpoint` are filled in. From a worker: it allocates ports, runs health checks and reports `replica_status` | Refuse `cmesh service run`: an older coordinator would run each replica **once, as a plain task** |
 | `isolation` (1.3) | `JobSpec.isolation` / `JobSpec.broker` are honoured: a `broker` job is placed only on a worker whose `NodeInfo.broker` serves its policy digest ([ADR 0003](decisions/0003-execution-backends.md)) | Refuse `--isolation`: an older coordinator would drop the fields and run the job **natively**, as the worker's user |
+| `isolation_tiers` (proposal, not in 1.3.0) | The `container` and `microvm` tiers and `JobSpec.workspace_copy` are honoured: such a job is placed only on a worker that announces this feature and whose `NodeInfo.tiers` offers exactly that tier under its policy digest ([ADR 0005](decisions/0005-isolation-tiers.md)) | Refuse `--isolation container` and `microvm`: a 1.3.0 coordinator cannot decode the job |
 
 Workers announce their own capabilities in `NodeInfo.features` (1.1+,
 default `[]`): `artifacts` makes them eligible for jobs with inputs or
@@ -100,6 +101,10 @@ only then is their `NodeInfo.gpus` inventory used (a worker without it is
 treated as having no GPUs). A 1.3 worker started with `--broker` reports
 `NodeInfo.broker` (`contract`, `policy_digest`), probed from the broker
 itself; a claim with another contract or a malformed digest is dropped.
+*Proposal:* it also reports `NodeInfo.tiers` (`contract`, `policy_digest`,
+`offered`, `unavailable: [{tier, reason}]`, `kvm`) and announces
+`isolation_tiers`. `NodeInfo.broker` is then present only if the `broker`
+tier itself is offered. Only `offered` affects placement.
 
 Before 1.1, features only described optional fields of existing messages.
 1.1's `artifacts` also gates new message *types*: they are only ever sent to

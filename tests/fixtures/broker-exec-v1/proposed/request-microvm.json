@@ -1,0 +1,37 @@
+{
+  "version": "broker.exec/v1",
+  "workspace_id": "ws-acme",
+  "workload_id": "job-17.task-3",
+  "attempt_id": "lease-42",
+  "argv": [
+    "sh",
+    "-c",
+    "wc -l data/orders.csv > out/count.txt"
+  ],
+  "env": {
+    "LANG": "C.UTF-8"
+  },
+  "workspace": "/var/cmesh/workspaces/job-17/task-3/lease-42",
+  "outputs": [
+    {
+      "path": "out/count.txt"
+    }
+  ],
+  "network": [
+    "pypi"
+  ],
+  "mcp_servers": [],
+  "credentials": [],
+  "limits": {
+    "wall_secs": 600
+  },
+  "isolation": "microvm",
+  "workspace_copy": {
+    "scratch_bytes": 1073741824,
+    "max_bytes": 2147483648
+  },
+  "policy_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "not_after": 4102444800,
+  "fence": 42,
+  "lease_expires_at": 1797260030
+}

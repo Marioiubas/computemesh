@@ -56,6 +56,7 @@ fn node(name: &str, slots: u32) -> NodeInfo {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     }
 }
 
@@ -90,6 +91,7 @@ fn job(command: &str, n: i64) -> JobSpec {
         service: None,
         isolation: Default::default(),
         broker: None,
+        workspace_copy: None,
     }
 }
 
@@ -332,6 +334,7 @@ async fn a_worker_with_a_broker_refuses_to_start_on_windows() {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     };
     let mut cfg = WorkerConfig::new("127.0.0.1:9", "0".repeat(64), "t".repeat(32), info);
     cfg.state_dir = Some(tmp.path().join("state"));

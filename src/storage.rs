@@ -100,6 +100,11 @@ const MIGRATIONS: &[&str] = &[
     // understand and would run natively. 1.2 refuses a database newer than
     // its schema, so a downgrade fails closed instead.
     "INSERT OR REPLACE INTO meta (key, value) VALUES ('min_version', '1.3.0');",
+    // v5 (proposal, ADR 0005): no schema change, for the same reason. Job
+    // specs may carry `isolation: container` or `microvm`, which 1.3.0
+    // cannot read: it would skip the job at start (never run it natively),
+    // so the job and what depends on it would silently disappear.
+    "INSERT OR REPLACE INTO meta (key, value) VALUES ('min_version', '1.4.0');",
 ];
 
 /// Schema version this build creates and understands.
@@ -1036,13 +1041,14 @@ mod tests {
     }
 
     #[test]
-    fn a_1_3_database_is_refused_by_older_coordinators() {
+    fn this_database_is_refused_by_older_coordinators() {
         // 1.0-1.2 understand schema 3 at most and refuse anything newer
         // (`refuses_newer_schema`), so they never replay broker jobs as
-        // native ones.
+        // native ones. 1.3.0 understands 4 and would skip a job of a tier it
+        // cannot read (ADR 0005).
         let (_d, path) = tmp();
         let s = Storage::open(&path).unwrap();
-        assert!(s.schema_version().unwrap() > 3);
+        assert!(s.schema_version().unwrap() > 4);
         let v: String = s
             .conn
             .query_row(
@@ -1051,7 +1057,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, "1.3.0");
+        assert_eq!(v, "1.4.0");
     }
 
     #[test]

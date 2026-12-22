@@ -59,6 +59,7 @@ fn node_named(name: &str) -> NodeInfo {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     }
 }
 
@@ -321,7 +322,9 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
     // 8. A leased attempt outlives its first lease (8 s) because the worker
     //    renews it on each coordinator ping. Without renewals the broker
     //    would end it with `lease_expired`. Only with a broker that
-    //    advertises leases; an older one gets no lease and is not tested.
+    //    advertises leases; an older one gets no lease and is not tested
+    //    (scripts/broker-acceptance.sh says so: printing here would split
+    //    this test's "... ok" line, which that script requires).
     if advertises(&bin, "leases/v1") {
         let marker = format!("sleep 13.{}", std::process::id() % 1000 + 1000);
         let (id, _) = client
@@ -330,8 +333,6 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
             .unwrap();
         let v = wait_done(&mut client, id).await;
         assert_eq!(v.succeeded, 1, "{}", last_error(&mut client, id).await);
-    } else {
-        eprintln!("NOTE: this broker does not advertise leases/v1; step 8 not exercised");
     }
 
     // 7. Isolation becomes unavailable after registration: a worker whose

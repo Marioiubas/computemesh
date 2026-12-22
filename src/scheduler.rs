@@ -682,32 +682,43 @@ fn validate_new(spec: &JobSpec) -> Result<Vec<i64>, String> {
             }
         }
     }
+    let tier = spec.isolation.as_str();
+    crate::isolation::tiers::check_submit(
+        spec.isolation,
+        spec.workspace_copy.as_ref(),
+        &spec.collect,
+        spec.broker
+            .as_ref()
+            .map(|g| g.mcp_servers.as_slice())
+            .unwrap_or_default(),
+    )?;
     match (spec.isolation, &spec.broker) {
         (Isolation::Native, Some(_)) => {
             return Err("broker grants (--broker-*) need --isolation broker".into());
         }
         (Isolation::Native, None) => {}
-        (Isolation::Broker, None) => {
-            return Err(
-                "--isolation broker needs --broker-policy (from `broker capabilities`)".into(),
-            );
+        (_, None) => {
+            return Err(format!(
+                "--isolation {tier} needs --broker-policy (from `broker capabilities`)"
+            ));
         }
-        (Isolation::Broker, Some(g)) => {
+        (_, Some(g)) => {
             g.validate()?;
             if spec.cwd.is_some() {
-                return Err("broker tasks run in their own workspace; --cwd cannot be used".into());
+                return Err(format!(
+                    "{tier} tasks run in their own workspace; --cwd cannot be used"
+                ));
             }
             if spec.service.is_some() {
                 // Replicas restart, take ports and are health-checked from
                 // the worker: none of that is defined for `broker exec`
                 // yet. Refused rather than run in a weaker tier.
-                return Err("services cannot run under --isolation broker yet".into());
+                return Err(format!("services cannot run under --isolation {tier} yet"));
             }
             if spec.gpus > 0 {
-                return Err(
-                    "the broker does not isolate GPUs: a broker job cannot reserve them (--gpus)"
-                        .into(),
-                );
+                return Err(format!(
+                    "the broker does not isolate GPUs: a {tier} job cannot reserve them (--gpus)"
+                ));
             }
             // What Sandbox's broker would refuse on every attempt.
             crate::isolation::check_request_bounds(&spec.command, &spec.env)?;
@@ -730,7 +741,10 @@ fn node_eligible(n: &NodeInfo, spec: &JobSpec) -> bool {
 
 /// The worker runs the job's isolation tier (1.3): any worker runs
 /// `native`; `broker` needs a broker serving the job's policy digest, and
-/// a workspace (the `artifacts` feature). Never a weaker tier.
+/// a workspace (the `artifacts` feature); `container` and `microvm` need a
+/// worker that offers exactly that tier ([`crate::isolation::tiers::served`]).
+/// Never a weaker tier, and never a stronger stand-in: the tiers differ in
+/// what they return and what they can run, so the job's owner chooses.
 fn isolation_served(n: &NodeInfo, spec: &JobSpec) -> bool {
     match spec.isolation {
         Isolation::Native => true,
@@ -742,6 +756,10 @@ fn isolation_served(n: &NodeInfo, spec: &JobSpec) -> bool {
                     .zip(n.broker.as_ref())
                     .is_some_and(|(g, b)| b.serves(g))
         }
+        tier @ (Isolation::Container | Isolation::Microvm) => spec
+            .broker
+            .as_ref()
+            .is_some_and(|g| crate::isolation::tiers::served(n, tier, &g.policy_digest)),
     }
 }
 
@@ -811,11 +829,19 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
             .as_ref()
             .map(|g| g.policy_digest.as_str())
             .unwrap_or("?");
-        reasons.push(format!(
-            "needs {} isolation with broker policy {digest}: no connected worker offers it \
-             (start one with `cmesh worker --broker <path>`; `cmesh workers` shows each policy)",
-            spec.isolation.as_str()
-        ));
+        let tier = spec.isolation.as_str();
+        reasons.push(if spec.isolation.needs_tiers() {
+            format!(
+                "needs {tier} isolation with broker policy {digest}: no connected worker offers \
+                 it, and it is never run in another tier ({})",
+                crate::isolation::tiers::why_not(spec.isolation, digest, workers)
+            )
+        } else {
+            format!(
+                "needs {tier} isolation with broker policy {digest}: no connected worker offers it \
+                 (start one with `cmesh worker --broker <path>`; `cmesh workers` shows each policy)"
+            )
+        });
     }
     if spec.gpus > 0 {
         let best = workers
@@ -1687,6 +1713,7 @@ impl Scheduler {
                         service: spec.service.clone(),
                         isolation: spec.isolation,
                         broker: spec.broker.clone(),
+                        workspace_copy: spec.workspace_copy,
                     },
                 });
             }
@@ -2014,6 +2041,7 @@ mod tests {
             gpus: vec![],
             cpu_model: None,
             broker: None,
+            tiers: None,
         }
     }
 
@@ -2060,6 +2088,7 @@ mod tests {
             service: None,
             isolation: Default::default(),
             broker: None,
+            workspace_copy: None,
         }
     }
 

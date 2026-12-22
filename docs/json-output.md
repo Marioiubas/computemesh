@@ -162,6 +162,7 @@ the checks. Check names and details are for people.
 | `connected_secs` | integer | |
 | `token` | `{id, name}` \| null | The per-worker token it joined with; null for the shared token |
 | `broker` | `{contract, policy_digest}` \| null | The Sandbox broker the worker offers for `--isolation broker` jobs; null: native execution only |
+| `isolation` | `{tiers, policy_digest, unavailable, kvm}` \| null | *Proposal, not in 1.3.0.* `tiers`: what `--isolation` can ask of this worker besides `native` (`broker`, `container`, `microvm`). `unavailable`: `[{tier, reason}]`. `kvm`: `usable`, `no_access`, `absent`, `unsupported_os` or null. Null: no broker, or a worker that does not report it |
 
 ### Gpu
 

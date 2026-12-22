@@ -282,6 +282,10 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
     // 1.3: a broker the operator named must work, or the worker does not
     // start (fail closed); its policy digest is what broker jobs match on.
     cfg.info.broker = None;
+    cfg.info.tiers = None;
+    if !cfg.info.has_feature(features::ISOLATION_TIERS) {
+        cfg.info.features.push(features::ISOLATION_TIERS.into());
+    }
     if let Some(bin) = cfg.broker.clone() {
         // No broker backend exists off Unix: refuse before running anything
         // the operator named, rather than discover it later per task.
@@ -295,9 +299,14 @@ pub async fn run(mut cfg: WorkerConfig) -> Result<()> {
         if cfg.state_dir.is_none() {
             anyhow::bail!("--broker needs a state directory for task workspaces");
         }
-        let info = tokio::task::spawn_blocking(move || crate::isolation::probe(&bin)).await??;
-        info!(policy = %info.policy_digest, "broker isolation available");
-        cfg.info.broker = Some(info);
+        let p = tokio::task::spawn_blocking(move || crate::isolation::probe(&bin)).await??;
+        info!(
+            policy = %p.tiers.policy_digest,
+            "broker available, {}",
+            crate::isolation::tiers::describe(&p.tiers)
+        );
+        cfg.info.broker = p.broker;
+        cfg.info.tiers = Some(p.tiers);
     }
     let local = match &cfg.state_dir {
         Some(dir) => {
@@ -380,14 +389,20 @@ async fn reprobe_broker(cfg: &mut WorkerConfig) {
     };
     let probed = tokio::task::spawn_blocking(move || crate::isolation::probe(&bin)).await;
     match probed {
-        Ok(Ok(info)) => {
-            if cfg.info.broker.as_ref() != Some(&info) {
-                info!(policy = %info.policy_digest, "broker policy changed");
+        Ok(Ok(p)) => {
+            if cfg.info.tiers.as_ref() != Some(&p.tiers) {
+                info!(
+                    policy = %p.tiers.policy_digest,
+                    "broker changed, {}",
+                    crate::isolation::tiers::describe(&p.tiers)
+                );
             }
-            cfg.info.broker = Some(info);
+            cfg.info.broker = p.broker;
+            cfg.info.tiers = Some(p.tiers);
         }
         Ok(Err(e)) => {
-            if cfg.info.broker.take().is_some() {
+            cfg.info.broker = None;
+            if cfg.info.tiers.take().is_some() {
                 warn!("broker isolation no longer available, not offering it: {e:#}");
             }
         }
@@ -449,9 +464,9 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
         };
         let features = cfg
             .info
-            .broker
+            .tiers
             .as_ref()
-            .map(|b| b.features)
+            .map(|t| t.features)
             .unwrap_or_default();
         Arc::new(TaskCtx {
             local: l.clone(),
@@ -1030,7 +1045,8 @@ async fn run_workspace_task(
             run_process(&task, worker, Some(&ws), deadline, kill).await
         }
         // Never run in a weaker tier than asked (1.3).
-        crate::isolation::Isolation::Broker => match &ctx.local.broker {
+        // `run` sends the task's own tier and checks it first.
+        tier => match &ctx.local.broker {
             #[cfg(unix)]
             Some(bin) => {
                 crate::isolation::run(&task, worker, &ws, deadline, bin, &ctx.leases).await
@@ -1038,13 +1054,15 @@ async fn run_workspace_task(
             #[cfg(not(unix))]
             Some(_) => fail(
                 TaskResult::for_task(&task, worker).not_started(),
-                "broker isolation is not available on this OS".into(),
+                format!("{} isolation is not available on this OS", tier.as_str()),
             ),
             None => fail(
                 TaskResult::for_task(&task, worker).not_started(),
-                "failed to start: broker isolation is not available on this worker \
-                 (start it with --broker)"
-                    .into(),
+                format!(
+                    "failed to start: {} isolation is not available on this worker \
+                     (start it with --broker)",
+                    tier.as_str()
+                ),
             ),
         },
     };
@@ -1447,6 +1465,7 @@ pub fn detect_node_info(name: Option<String>, slots: Option<u32>, tags: Vec<Stri
         gpus: vec![],
         cpu_model: crate::hardware::cpu_model(),
         broker: None,
+        tiers: None,
     }
 }
 
@@ -1622,6 +1641,7 @@ mod tests {
             service: None,
             isolation: Default::default(),
             broker: None,
+            workspace_copy: None,
         }
     }
 

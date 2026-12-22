@@ -49,4 +49,7 @@ grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$out" || fail "no pa
 for t in $REQUIRED_TESTS; do
     grep -Eq "^test $t \.\.\. ok\$" "$out" || fail "required test $t did not report ok"
 done
+# Not a failure: ComputeMesh sends no lease to a broker without leases.
+"$broker" capabilities --json | grep -q '"leases/v1"' ||
+    echo "NOTE: this broker does not advertise leases/v1; lease renewal (step 8) was not exercised"
 echo "PASS: broker tests ran against $broker"

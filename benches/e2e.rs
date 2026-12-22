@@ -66,6 +66,7 @@ async fn mesh(workers: u32) -> Mesh {
             gpus: vec![],
             cpu_model: None,
             broker: None,
+            tiers: None,
         };
         let cfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, info);
         handles.push(tokio::spawn(worker::run(cfg)));
@@ -110,6 +111,7 @@ fn job(tasks: i64) -> JobSpec {
         service: None,
         isolation: Default::default(),
         broker: None,
+        workspace_copy: None,
     }
 }
 

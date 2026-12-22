@@ -1,0 +1,52 @@
+{
+  "version": "broker.exec/v1",
+  "contract_versions": [
+    "broker.exec/v1"
+  ],
+  "broker_version": "0.1.0",
+  "backend": "linux-native",
+  "os": "linux",
+  "arch": "x86_64",
+  "layers": [],
+  "limits": {
+    "wall_secs": "session",
+    "cpu_secs": "per_process",
+    "file_size_bytes": "per_process",
+    "open_files": "per_process",
+    "memory_bytes": "unsupported",
+    "processes": "unsupported",
+    "gpus": "unsupported"
+  },
+  "policy_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "isolation": [
+    "microvm"
+  ],
+  "features": [
+    "fencing/v1",
+    "leases/v1",
+    "workspace_copy/v1",
+    "tiers/v1"
+  ],
+  "tiers": [
+    {
+      "tier": "broker",
+      "available": false,
+      "workspace": "live",
+      "reason": "bubblewrap is not installed"
+    },
+    {
+      "tier": "container",
+      "available": false,
+      "workspace": "live",
+      "reason": "runsc is not configured"
+    },
+    {
+      "tier": "microvm",
+      "available": true,
+      "workspace": "copied"
+    }
+  ],
+  "virtualization": {
+    "kvm": "usable"
+  }
+}

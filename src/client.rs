@@ -116,6 +116,9 @@ impl Client {
             // would drop the isolation fields and run the tasks natively.
             self.require_isolation()?;
         }
+        if job.isolation.needs_tiers() || job.workspace_copy.is_some() {
+            self.require_isolation_tiers()?;
+        }
         if job.service.is_some() {
             // An older coordinator would run each replica once, as a task.
             self.require_services()?;
@@ -229,6 +232,20 @@ impl Client {
             bail!(
                 "this coordinator does not support execution backends (--isolation); \
                  it must run ComputeMesh 1.3 or newer"
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless the coordinator announced `isolation_tiers` (proposal,
+    /// ADR 0005): one from before it knows neither `--isolation container`
+    /// nor `microvm`, and would drop what the job says about its copied
+    /// workspace.
+    pub fn require_isolation_tiers(&self) -> Result<()> {
+        if !self.supports(features::ISOLATION_TIERS) {
+            bail!(
+                "this coordinator does not know the container and microvm isolation tiers; \
+                 upgrade it (the job is not sent, and never runs in another tier instead)"
             );
         }
         Ok(())

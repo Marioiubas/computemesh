@@ -106,7 +106,7 @@ jobs:
         os: [ubuntu-24.04, macos-15]
         # The Sandbox revision ComputeMesh is tested against. Changing it is
         # a reviewed edit (docs/COMPUTEMESH_MASTER_ROADMAP.md records it).
-        sandbox: [1893840fd026b0ca6aa4eeb0f8e6831f9f090c85]
+        sandbox: [e1808d6945659428d5684ef9804f9cdcb7909fc3]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

@@ -404,6 +404,7 @@ mod tests {
             gpus: vec![],
             isolation: Default::default(),
             broker: None,
+            workspace_copy: None,
             service: Some(ServiceSpec {
                 port: true,
                 health: None,

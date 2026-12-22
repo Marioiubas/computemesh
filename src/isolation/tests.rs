@@ -35,6 +35,7 @@ fn node(name: &str, broker: Option<&str>) -> NodeInfo {
             policy_digest: d.into(),
             features: BrokerFeatures::default(),
         }),
+        tiers: None,
     }
 }
 
@@ -161,7 +162,15 @@ fn unusable_broker_claims_are_dropped() {
 fn the_request_matches_the_contract_fixture() {
     let t = task();
     let ws = std::path::Path::new("/var/cmesh/workspaces/job-1/task-0/lease-1");
-    let req = request(&t, &grants(), ws, "worker one", now(), Fencing::default());
+    let req = request(
+        &t,
+        &grants(),
+        ws,
+        "worker one",
+        now(),
+        Fencing::default(),
+        &[],
+    );
     let fixture: serde_json::Value = serde_json::from_str(REQUEST).unwrap();
     let keys = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
         v.as_object().unwrap().keys().cloned().collect()
@@ -204,14 +213,14 @@ fn fence_and_lease_are_added_only_when_decided() {
     let t = task();
     let ws = std::path::Path::new("/var/cmesh/workspaces/job-1/task-0/lease-1");
     let now = 1_800_000_000;
-    let plain = request(&t, &grants(), ws, "w", now, Fencing::default());
+    let plain = request(&t, &grants(), ws, "w", now, Fencing::default(), &[]);
     assert!(plain.get("fence").is_none() && plain.get("lease_expires_at").is_none());
     let both = BrokerFeatures {
         fencing: true,
         leases: true,
     };
     let (f, _) = lease::fencing(t.lease, both, now, not_after(&t, now), Some(8)).unwrap();
-    let fenced = request(&t, &grants(), ws, "w", now, f);
+    let fenced = request(&t, &grants(), ws, "w", now, f, &[]);
     assert_eq!(fenced["fence"], t.lease);
     assert_eq!(fenced["lease_expires_at"], now + 8);
     assert_eq!(fenced["not_after"], now + UNTIMED_WINDOW_SECS as i64 + 300);
@@ -226,6 +235,57 @@ fn fence_and_lease_are_added_only_when_decided() {
     assert_eq!(extra, ["fence", "lease_expires_at"]);
 }
 
+/// The published success, which predates `effective_policy/v1`, with the tier
+/// a current broker names in it.
+fn ran(tier: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(OK).unwrap();
+    v["effective_policy"] = serde_json::json!({ "isolation": tier });
+    v.to_string()
+}
+
+/// A success counts only if the result names the tier the task asked for:
+/// every tier asked against every tier named, and no name at all.
+#[test]
+fn a_success_must_name_the_tier_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("r.json");
+    let mut t = task();
+    t.lease = 42;
+    let apply = |tier: Isolation, body: &str| {
+        std::fs::write(&f, body).unwrap();
+        let mut r = TaskResult::for_task(&t, "w".into());
+        r.success = true;
+        apply_result(&mut r, tier, &f);
+        // It ran, whatever the verdict: the attempt counts.
+        assert_eq!(r.started, None);
+        (r.success, r.error.unwrap_or_default())
+    };
+    let tiers = [Isolation::Broker, Isolation::Container, Isolation::Microvm];
+    for asked in tiers {
+        for named in ["native", "broker", "container", "microvm", "Microvm", ""] {
+            let (ok, e) = apply(asked, &ran(named));
+            assert_eq!(ok, named == asked.as_str(), "{asked:?}/{named}: {e}");
+            assert!(ok || e.contains("as asked"), "{e}");
+        }
+        for missing in [
+            OK.to_string(),
+            OK.replace("\"signal\": null", "\"effective_policy\": null"),
+            OK.replace("\"signal\": null", "\"effective_policy\": {}"),
+            OK.replace("\"signal\": null", "\"effective_policy\": \"microvm\""),
+            ran("x").replace("\"x\"", "7"),
+            // Only the bound identity counts, not a stray field.
+            OK.replace(
+                "\"signal\": null",
+                &format!("\"isolation\": \"{}\"", asked.as_str()),
+            ),
+        ] {
+            let (ok, e) = apply(asked, &missing);
+            assert!(!ok, "{asked:?} accepted {missing}");
+            assert!(e.contains("does not say which tier"), "{e}");
+        }
+    }
+}
+
 /// Results map onto task results; the broker's verdict wins.
 #[test]
 fn results_map_onto_task_results() {
@@ -233,12 +293,12 @@ fn results_map_onto_task_results() {
     let mut t = task();
     t.lease = 42; // the fixtures' attempt_id
 
-    for (src, ok) in [(OK, true), (REFUSED, false)] {
+    for (src, ok) in [(ran("broker"), true), (REFUSED.into(), false)] {
         let f = dir.path().join("r.json");
         std::fs::write(&f, src).unwrap();
         let mut r = TaskResult::for_task(&t, "w".into());
         r.success = !ok;
-        apply_result(&mut r, &f);
+        apply_result(&mut r, Isolation::Broker, &f);
         assert_eq!(r.success, ok);
         // `refused` means nothing ran (CM13-06); a run keeps what it had.
         assert_eq!(r.started, if ok { None } else { Some(false) });
@@ -252,7 +312,7 @@ fn results_map_onto_task_results() {
     }
     let mut r = TaskResult::for_task(&t, "w".into());
     r.success = true;
-    apply_result(&mut r, &dir.path().join("missing.json"));
+    apply_result(&mut r, Isolation::Broker, &dir.path().join("missing.json"));
     assert!(!r.success && r.error.unwrap().contains("no result"));
     // A result of another attempt (a stale file) or contract never counts.
     let f = dir.path().join("other.json");
@@ -262,7 +322,7 @@ fn results_map_onto_task_results() {
     ] {
         std::fs::write(&f, other).unwrap();
         let mut r = TaskResult::for_task(&t, "w".into());
-        apply_result(&mut r, &f);
+        apply_result(&mut r, Isolation::Broker, &f);
         assert!(
             !r.success && r.error.unwrap().contains("does not match this attempt"),
             "a mismatched result was accepted"
@@ -289,7 +349,7 @@ fn results_map_onto_task_results() {
         .unwrap();
         let mut r = TaskResult::for_task(&t, "w".into());
         r.success = true;
-        apply_result(&mut r, &f);
+        apply_result(&mut r, Isolation::Broker, &f);
         let e = r.error.unwrap();
         assert!(!r.success, "{state}/{reason} counted as success");
         assert!(e.contains(reason) && e.contains(want), "{e}");
@@ -306,7 +366,7 @@ fn results_map_onto_task_results() {
     .unwrap();
     let mut r = TaskResult::for_task(&t, "w".into());
     r.started = Some(true);
-    apply_result(&mut r, &f);
+    apply_result(&mut r, Isolation::Broker, &f);
     assert_eq!(r.started, Some(true), "a failed run still ran");
     assert!(!r.success && r.error.unwrap().contains("signal 9"));
 }
@@ -326,6 +386,7 @@ fn the_probe_reads_capabilities_and_fails_closed() {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
+    let probe = |p: &std::path::Path| super::probe(p).map(|p| p.broker.expect("runs broker"));
     let info = probe(&fake("ok", CAPS)).unwrap();
     assert_eq!(info.policy_digest, DIGEST);
     // The published fixture advertises no features: nothing new is sent.

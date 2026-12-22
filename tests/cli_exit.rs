@@ -58,6 +58,7 @@ async fn wait_on_a_user_cancelled_job_exits_2() {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     };
     let mut cfg = WorkerConfig::new(addr.clone(), &fp, &creds.worker_token, info);
     cfg.heartbeat = Duration::from_millis(100);

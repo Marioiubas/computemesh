@@ -53,7 +53,7 @@ async fn a_1_2_1_database_is_migrated_kept_and_resumed() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(after, 4, "migrated to the current schema");
+    assert_eq!(after, 5, "migrated to the current schema");
 
     // Persisted: the finished job and its results.
     let done = client.job(1).await.unwrap();
@@ -85,6 +85,7 @@ async fn a_1_2_1_database_is_migrated_kept_and_resumed() {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     };
     let mut cfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, info);
     cfg.heartbeat = Duration::from_millis(100);
