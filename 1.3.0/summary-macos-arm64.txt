@@ -1,0 +1,35 @@
+cancel-exit: RESULT: PASS 
+e11-worker-lost-no-replacement-1: RESULT starts=1 restarts=1 (service list: 0) allowed_extra=0 VERDICT: VIOLATION (overcount beyond allowance: restarts > starts-1+0) RESULT8 starts=1 restarts=1 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND 
+rc4-services: RESULT: PASS 
+e12-two-replicas-stop-during-backoff-1: RESULT starts=6 restarts=6 replicas=2 real_restarts=4 ahead_of_real=2 VERDICT12: total ahead by more than one; per-replica bound (rc.9 docs: one per waiting replica) VERDICT9: WITHIN rc.9 per-replica wording 
+e10-stop-during-backoff-1: RESULT starts=3 restarts=3 (service list: 0) allowed_extra=0 VERDICT: VIOLATION (overcount beyond allowance: restarts > starts-1+0) RESULT8 starts=3 restarts=3 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND 
+e6-failed-start-counted-1: RESULT starts=0 restarts=0 (service list: 0) allowed_extra=0 VERDICT: WITHIN CONTRACT RESULT8 starts=0 restarts=0 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND RESULT starts=1 restarts=0 (service list: 0) allowed_extra=0 VERDIC
+e11-worker-lost-no-replacement-2: RESULT starts=1 restarts=1 (service list: 0) allowed_extra=0 VERDICT: VIOLATION (overcount beyond allowance: restarts > starts-1+0) RESULT8 starts=1 restarts=1 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND 
+e6-failed-start-counted-2: RESULT starts=0 restarts=0 (service list: 0) allowed_extra=0 VERDICT: WITHIN CONTRACT RESULT8 starts=0 restarts=0 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND RESULT starts=1 restarts=0 (service list: 0) allowed_extra=0 VERDIC
+e12-two-replicas-stop-during-backoff-2: RESULT starts=6 restarts=6 replicas=2 real_restarts=4 ahead_of_real=2 VERDICT12: total ahead by more than one; per-replica bound (rc.9 docs: one per waiting replica) VERDICT9: WITHIN rc.9 per-replica wording 
+e10-stop-during-backoff-2: RESULT starts=3 restarts=3 (service list: 0) allowed_extra=0 VERDICT: VIOLATION (overcount beyond allowance: restarts > starts-1+0) RESULT8 starts=3 restarts=3 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND 
+cm13-04-3: RESULT: CONSISTENT 
+cm13-04-2: RESULT: CONSISTENT 
+cm13-04-1: RESULT: CONSISTENT 
+e11-worker-lost-no-replacement-3: RESULT starts=1 restarts=1 (service list: 0) allowed_extra=0 VERDICT: VIOLATION (overcount beyond allowance: restarts > starts-1+0) RESULT8 starts=1 restarts=1 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND 
+e10-stop-during-backoff-3: RESULT starts=3 restarts=3 (service list: 0) allowed_extra=0 VERDICT: VIOLATION (overcount beyond allowance: restarts > starts-1+0) RESULT8 starts=3 restarts=3 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND 
+a-1: RESULT starts=1 restarts=0 (service list: 0) allowed_extra=0 VERDICT: WITHIN CONTRACT 
+e6-failed-start-counted-3: RESULT starts=0 restarts=0 (service list: 0) allowed_extra=0 VERDICT: WITHIN CONTRACT RESULT8 starts=0 restarts=0 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND RESULT starts=1 restarts=0 (service list: 0) allowed_extra=0 VERDIC
+c-1: RESULT starts=1 restarts=1 (service list: 1) allowed_extra=1 VERDICT: WITHIN CONTRACT 
+b-1: RESULT starts=1 restarts=0 (service list: 0) allowed_extra=0 VERDICT: WITHIN CONTRACT 
+e12-two-replicas-stop-during-backoff-3: RESULT starts=6 restarts=6 replicas=2 real_restarts=4 ahead_of_real=2 VERDICT12: total ahead by more than one; per-replica bound (rc.9 docs: one per waiting replica) VERDICT9: WITHIN rc.9 per-replica wording 
+f6: VERDICT: PASS 
+e3-coord-crash-after-commit-1: RESULT starts=1 restarts=1 (service list: 1) allowed_extra=1 VERDICT: WITHIN CONTRACT 
+e1-stop-while-committing-1: RESULT starts=0 restarts=0 (service list: 0) allowed_extra=0 VERDICT: WITHIN CONTRACT 
+e2-two-workers-lost-1: RESULT starts=1 restarts=0 (service list: 0) allowed_extra=0 VERDICT: WITHIN CONTRACT 
+db-123-to-130: RESULT: PASS 
+db-rc11-to-130: RESULT: PASS 
+rc10-checks: RESULT: PASS 
+e4-repeated-recovery-1: RESULT starts=2 restarts=1 (service list: 1) allowed_extra=0 VERDICT: WITHIN CONTRACT 
+e5-worker-reconnects-1: RESULT starts=2 restarts=1 (service list: 1) allowed_extra=0 VERDICT: WITHIN CONTRACT 
+d-1: RESULT starts=1 restarts=0 (service list: 0) allowed_extra=0 VERDICT: WITHIN CONTRACT 
+e7-rc11worker: 
+   last: [14:12:49] COMPAT starts=1 restarts=0 (expected: restarts > 0, documented)
+e8-rc11coord: 
+   last: [14:12:49] COMPAT starts=1 restarts=0 worker-connections=1 (expected: 1 start, restarts > 0, one connection)
+e9-crashloop-no-undercount-1: RESULT starts=7 restarts=7 VERDICT: NO UNDERCOUNT RESULT8 starts=7 restarts=7 k=0 latest_running=0 VERDICT8: WITHIN rc.8 BOUND 

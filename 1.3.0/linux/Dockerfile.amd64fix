@@ -1,0 +1,6 @@
+FROM cm-linux-amd64
+RUN set -e; cd /tmp; V='11.4.0-1ubuntu1~22.04.4'; \
+    for p in $(dpkg-query -W -f='${Package} ${source:Package}\n' | awk '$2=="gcc-11"{print $1}'); do \
+      curl -fsSL -o "$p.deb" "https://launchpad.net/ubuntu/+archive/primary/+files/${p}_${V}_amd64.deb" || curl -fsSL -o "$p.deb" "https://launchpad.net/ubuntu/+archive/primary/+files/${p}_${V}_all.deb"; done; \
+    ls; dpkg -i --force-downgrade *.deb; rm -f *.deb; cc --version | head -1; dpkg-query -W -f='${Package} ${Version}\n' | grep '11.4.0'
+RUN apt-get update && apt-get install -y --no-install-recommends lsof netcat-openbsd && rm -rf /var/lib/apt/lists/*
