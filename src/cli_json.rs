@@ -177,6 +177,11 @@ pub struct Job {
     /// ahead while a replica waits to start again; see
     /// docs/failure-semantics.md.
     pub restarts: u32,
+    /// After 1.3.0: `native` or `broker`, as the job asked for (it is never
+    /// run in a weaker one); `null` when the coordinator is too old to say.
+    pub isolation: Option<String>,
+    /// After 1.3.0: a broker job's policy digest, else `null`.
+    pub broker_policy: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -267,6 +272,8 @@ impl From<&JobView> for Job {
             cancel_reason: j.cancel_reason.clone(),
             endpoints: j.endpoints.clone(),
             restarts: j.restarts,
+            isolation: j.isolation.clone(),
+            broker_policy: j.broker_policy.clone(),
         }
     }
 }
@@ -406,7 +413,32 @@ mod tests {
             endpoints: vec![],
             ready: 0,
             restarts: 0,
+            isolation: Some("native".into()),
+            broker_policy: None,
         }
+    }
+
+    #[test]
+    fn job_isolation_is_shown_and_never_guessed() {
+        let mut j = job_view();
+        let v = serde_json::to_value(Job::from(&j)).unwrap();
+        assert_eq!(v["isolation"], "native");
+        assert!(v.as_object().unwrap().contains_key("broker_policy"));
+        assert!(v["broker_policy"].is_null());
+        j.isolation = Some("broker".into());
+        j.broker_policy = Some("sha256:ab".into());
+        let v = serde_json::to_value(Job::from(&j)).unwrap();
+        assert_eq!(v["isolation"], "broker");
+        assert_eq!(v["broker_policy"], "sha256:ab");
+
+        // A 1.3.0 coordinator sends neither field: null, not "native".
+        let mut wire = serde_json::to_value(&j).unwrap();
+        let o = wire.as_object_mut().unwrap();
+        assert!(o.remove("isolation").is_some() && o.remove("broker_policy").is_some());
+        let old: JobView = serde_json::from_value(wire).unwrap();
+        let v = serde_json::to_value(Job::from(&old)).unwrap();
+        assert!(v.as_object().unwrap().contains_key("isolation"));
+        assert!(v["isolation"].is_null());
     }
 
     #[test]

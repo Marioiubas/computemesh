@@ -341,8 +341,9 @@ enum Cmd {
         inputs_from: Vec<u64>,
         /// Command template; `{i}` is the task index, `{job}` the job id.
         /// cmesh options go before it: everything after its first word is
-        /// passed to it. --isolation and --broker-* there are refused unless
-        /// the command follows `--`.
+        /// passed to it. Unless the command follows `--`, --isolation and
+        /// --broker-* there are refused, and other cmesh options are warned
+        /// about.
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -630,6 +631,9 @@ async fn async_main() {
         Cli::command()
             .error(ErrorKind::UnknownArgument, message)
             .exit();
+    }
+    if let Some(warning) = misplaced_option_warning(&cli.cmd) {
+        eprintln!("{warning}");
     }
     JSON_OUTPUT.store(wants_json(&cli.cmd), Ordering::Relaxed);
     match run(cli).await {
@@ -1089,6 +1093,9 @@ async fn run(cli: Cli) -> Result<i32> {
                         j.failed,
                         fmt_ms(j.elapsed_ms)
                     );
+                    if j.isolation.as_deref().is_some_and(|i| i != "native") {
+                        println!("       {}", isolation_line(j));
+                    }
                     print_blocked(j, "       ^ ");
                     if let Some(r) = &j.cancel_reason {
                         println!("       ^ cancelled: {r}");
@@ -1122,6 +1129,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 return Ok(0);
             }
             print_summary(&job);
+            println!("  {}", isolation_line(&job));
             print_blocked(&job, "  ");
             for t in &tasks {
                 let (code, ms) = t
@@ -1701,6 +1709,16 @@ fn print_summary(job: &JobView) {
     }
 }
 
+/// Where a job's tasks run. An older coordinator does not say, and a guess
+/// of "native" (or silence) would hide exactly what this line is for.
+fn isolation_line(job: &JobView) -> String {
+    match (job.isolation.as_deref(), &job.broker_policy) {
+        (Some(i), Some(policy)) => format!("isolation: {i}, policy {policy}"),
+        (Some(i), None) => format!("isolation: {i}"),
+        (None, _) => "isolation: unknown (the coordinator is too old to report it)".into(),
+    }
+}
+
 /// Resolves on Ctrl-C, or on SIGTERM on Unix (what service managers send).
 async fn shutdown_signal() {
     #[cfg(unix)]
@@ -1744,26 +1762,86 @@ const ISOLATION_FLAGS: [&str; 5] = [
     "--broker-mcp",
 ];
 
+/// The words of `command` that `cmesh` may have been meant to read (without
+/// their `=value`): everything up to a `--`. Empty if `--` comes right before
+/// the command, which says that all of it is the command's own.
+///
+/// `args` is the whole command line; `command` is always its tail.
+fn unprotected_words<'a>(
+    args: &[std::ffi::OsString],
+    command: &'a [String],
+) -> impl Iterator<Item = &'a str> {
+    let before = args.len().checked_sub(command.len() + 1);
+    let protected = before.is_some_and(|i| args[i] == "--");
+    command
+        .iter()
+        .take_while(move |w| !protected && *w != "--")
+        .map(|w| w.split_once('=').map_or(w.as_str(), |(flag, _)| flag))
+}
+
 /// An isolation option written after the command's first word, where it is
 /// passed to the command instead of being applied: `cmesh submit ./tool.sh
 /// --isolation broker` would run natively (broker acceptance F-6). Only words
-/// that spell one of these options exactly are caught. `--` before the
-/// command, or anywhere before the option, says it is the command's own.
-///
-/// `args` is the whole command line; `command` is always its tail.
+/// that spell one of these options exactly are caught.
 fn misplaced_isolation_flag<'a>(
     args: &[std::ffi::OsString],
     command: &'a [String],
 ) -> Option<&'a str> {
-    let before = args.len().checked_sub(command.len() + 1);
-    if before.is_some_and(|i| args[i] == "--") {
+    unprotected_words(args, command).find(|flag| ISOLATION_FLAGS.contains(flag))
+}
+
+/// The long options of a subcommand, from its definition. `--help` is not
+/// among them: after a command it is always the command's.
+fn long_options(subcommand: &[&str]) -> Vec<String> {
+    let root = Cli::command();
+    let mut cmd = &root;
+    for name in subcommand {
+        cmd = cmd.find_subcommand(name).expect("a cmesh subcommand");
+    }
+    cmd.get_arguments()
+        .filter_map(|a| a.get_long())
+        .map(|l| format!("--{l}"))
+        .collect()
+}
+
+/// Other cmesh options after the command's first word (broker acceptance
+/// O-2), each once. They may well be the command's own (`python train.py
+/// --timeout 5`), so this is a warning, and `--` silences it. Short options
+/// are left out: `-r` or `-n` say too little about whose they are.
+fn misplaced_options<'a>(
+    args: &[std::ffi::OsString],
+    command: &'a [String],
+    known: &[String],
+) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    for word in unprotected_words(args, command) {
+        if known.iter().any(|k| k == word) && !found.contains(&word) {
+            found.push(word);
+        }
+    }
+    found
+}
+
+fn misplaced_option_warning(cmd: &Cmd) -> Option<String> {
+    let (command, path): (_, &[&str]) = match cmd {
+        Cmd::Submit { command, .. } => (command, &["submit"]),
+        Cmd::Service {
+            cmd: ServiceCmd::Run { command, .. },
+        } => (command, &["service", "run"]),
+        _ => return None,
+    };
+    let args: Vec<_> = std::env::args_os().collect();
+    let found = misplaced_options(&args, command, &long_options(path));
+    if found.is_empty() {
         return None;
     }
-    command
-        .iter()
-        .take_while(|w| *w != "--")
-        .map(|w| w.split_once('=').map_or(w.as_str(), |(flag, _)| flag))
-        .find(|flag| ISOLATION_FLAGS.contains(flag))
+    Some(format!(
+        "warning: passed to the command, not applied by cmesh, because it comes after the \
+         command: {}. Put cmesh options before the command. If it is the command's own, write \
+         `--` before the command: cmesh {} [OPTIONS] -- <COMMAND>...",
+        found.join(", "),
+        path.join(" ")
+    ))
 }
 
 fn misplaced_flag_error(cmd: &Cmd) -> Option<String> {
@@ -2098,10 +2176,53 @@ mod tests {
             assert_eq!(f(&format!("-r 0:1 -- ./t {flag} x"), 3), None);
             assert_eq!(f(&format!("./t -- {flag} x"), 4), None);
         }
-        // Other options after a command stay the command's, as before.
+        // Other options after a command stay the command's; see below.
         assert_eq!(f("python train.py --timeout 5 --require x", 6), None);
         assert_eq!(f("kafka --broker-list h:9092 --isolation-level 1", 5), None);
         assert_eq!(f("true", 1), None);
+    }
+
+    #[test]
+    fn other_options_after_the_command_are_found() {
+        let f = |sub: &[&str], line: &str, n: usize| {
+            let words: Vec<String> = line.split(' ').map(String::from).collect();
+            let args: Vec<std::ffi::OsString> = ["cmesh"]
+                .iter()
+                .chain(sub)
+                .map(Into::into)
+                .chain(words.iter().map(Into::into))
+                .collect();
+            misplaced_options(&args, &words[words.len() - n..], &long_options(sub)).join(" ")
+        };
+        let submit: &[&str] = &["submit"];
+        let service: &[&str] = &["service", "run"];
+        assert_eq!(
+            f(submit, "./t a --require gpu --timeout=5 --require x", 7),
+            "--require --timeout"
+        );
+        // `--` makes them the command's own.
+        assert_eq!(f(submit, "-r 0:1 -- ./t --timeout 5", 3), "");
+        assert_eq!(f(submit, "./t --wait -- x --timeout 5", 6), "--wait");
+        // Whole words only, and never --help.
+        assert_eq!(f(submit, "./t --timeouts --help --version -r 3", 6), "");
+        // Each subcommand has its own options.
+        assert_eq!(f(service, "./t --timeout 5 --replicas 2", 5), "--replicas");
+        // Every isolation option is a submit option, so a rename is noticed.
+        for flag in ISOLATION_FLAGS {
+            assert!(long_options(submit).iter().any(|o| o == flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn isolation_lines() {
+        let mut j = finished(1, 0, 0);
+        j.isolation = Some("native".into());
+        assert_eq!(isolation_line(&j), "isolation: native");
+        j.isolation = Some("broker".into());
+        j.broker_policy = Some("sha256:ab".into());
+        assert_eq!(isolation_line(&j), "isolation: broker, policy sha256:ab");
+        (j.isolation, j.broker_policy) = (None, None);
+        assert!(isolation_line(&j).starts_with("isolation: unknown"));
     }
 
     #[test]

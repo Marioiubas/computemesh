@@ -945,7 +945,9 @@ refuses (exit 2) a command in which one of the words after the first is
 exactly `--isolation`, `--broker-policy`, `--broker-network`,
 `--broker-credential` or `--broker-mcp`, or that name followed by `=…`,
 because the job would not be isolated (1.3.0-rc.11). It looks only at whole
-words, and only up to a `--` inside the command.
+words, and only up to a `--` inside the command. After 1.3.0, any other long
+option of the same subcommand found there is still passed to the command,
+with a warning on stderr. Short options are not checked.
 
 **Command quoting:** the words after `--` are joined with single spaces
 and run by the worker's shell. Quotes your local shell removed are **not**

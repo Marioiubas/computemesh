@@ -311,6 +311,13 @@ With the `dependencies` feature (both omitted when empty):
   `cannot stage the outputs of its dependencies: …`. Null for a job a user
   cancelled. Stored with the cancel, so it survives restarts.
 
+After 1.3.0 (absent from older coordinators, which means unknown, not
+native):
+
+* `isolation: string?`: the isolation the job asked for, `native` or
+  `broker`. A job is never run in a weaker tier.
+* `broker_policy: string?`: the broker policy digest of a `broker` job.
+
 `TaskView`: `slot`, `index`, `status`, `attempts` (failed attempts so far),
 `worker` (name), `last` (`TaskResult` or null; tails are empty unless
 `output` was requested).

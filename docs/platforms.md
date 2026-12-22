@@ -36,15 +36,23 @@ digest. It never runs natively instead:
   with two extra arguments. `cmesh submit` and `cmesh service run` refuse
   `--isolation` and the `--broker-*` options there. If the option is the
   command's own, put `--` before the command:
-  `cmesh submit -- docker run --isolation process …`. Other options after
-  the command are passed to it without a warning, so put every cmesh option
-  first.
+  `cmesh submit -- docker run --isolation process …`. Other cmesh options
+  after the command are passed to it with a warning (without one up to
+  1.3.0), so put every cmesh option first.
+
+**To see how a job is isolated**, use `cmesh job <id>`: it prints
+`isolation: native`, or `isolation: broker` with the policy digest. `cmesh
+status` marks broker jobs the same way, and `--json` has `isolation` and
+`broker_policy` for every job. This needs a coordinator and a client newer
+than 1.3.0. With an older coordinator the isolation is shown as unknown
+(`null` in JSON).
 
 These checks are in the `cmesh` client. **Upgrade every client, not only the
 coordinator**: an older `cmesh` (1.3.0-rc.10 or earlier) still drops
 misplaced isolation options, and one up to rc.9 still drops grants without a
 policy. The coordinator then receives an ordinary native job and cannot
-tell, and no `cmesh` output shows a job's isolation.
+tell. After submitting with an older client, check the job's isolation with
+`cmesh job <id>`.
 
 ### What the broker sandbox does not do
 

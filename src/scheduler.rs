@@ -313,6 +313,8 @@ impl Job {
             } else {
                 0
             },
+            isolation: Some(self.spec.isolation.as_str().into()),
+            broker_policy: self.spec.broker.as_ref().map(|b| b.policy_digest.clone()),
         }
     }
 

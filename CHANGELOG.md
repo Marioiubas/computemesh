@@ -8,8 +8,22 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+
+- **A job's isolation is visible.** `cmesh job` prints `isolation: native`,
+  or `isolation: broker` with the policy digest. `cmesh status` marks broker
+  jobs, and every job in `--json` output has `isolation` and
+  `broker_policy`. Before, no output told a sandboxed job from a native one
+  (broker acceptance O-3). A 1.3.0 or older coordinator does not report it:
+  the client then shows `unknown` (`null` in JSON), never a guess.
+
 ### Changed
 
+- **Misplaced options are warned about.** `cmesh submit ./tool.sh --timeout
+  60` passes `--timeout 60` to `tool.sh`; that is unchanged, but `cmesh
+  submit` and `cmesh service run` now say so on stderr (broker acceptance
+  O-2). `--` before the command silences the warning. Only long options are
+  checked. Isolation options there are still refused.
 - `serde`, `serde_core` and `serde_derive` move from 1.0.229 to 1.0.230 in
   `Cargo.lock`. 1.0.229 was yanked from crates.io on 2026-12-08, so
   installing 1.3.0 with `cargo install` prints a warning. No ComputeMesh

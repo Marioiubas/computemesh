@@ -795,6 +795,16 @@ pub struct JobView {
     /// lost workers and coordinator restarts (docs/failure-semantics.md).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub restarts: u32,
+    /// After 1.3.0: the isolation the job asked for, `native` or `broker`.
+    /// It is never run in a weaker one. `None` from an older coordinator:
+    /// unknown, not native. Text, so that a client can show a tier it does
+    /// not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    /// After 1.3.0: the broker policy digest a broker job is authorised
+    /// against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_policy: Option<String>,
 }
 
 impl JobView {

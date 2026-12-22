@@ -190,6 +190,8 @@ the checks. Check names and details are for people.
 | `cancel_reason` | string \| null | Set when the coordinator cancelled it (a dependency failed); null when a user cancelled it |
 | `endpoints` | string[] | Services: `host:port` of each ready replica |
 | `restarts` | integer | Services: replica restarts so far. A restart is counted when it becomes due: when a replica exits, when its worker is lost, and when a coordinator restart finds it running. An attempt whose process never started is not counted (1.3.0-rc.7 and later workers). It is the sum over the service's replicas, and is counted per replica: each replica contributes at least its actual starts minus one. A replica contributes one more than that while it waits for its next start (restart backoff, or no worker free), and keeps it if the service is stopped in that gap; so a service with several replicas waiting can be that many ahead. Each replica can also contribute one more per coordinator crash or lost worker that falls between its start being committed and the worker starting the process. See [failure semantics](failure-semantics.md#service-replica-starts-and-restarts-13-services). |
+| `isolation` | string \| null | `native` or `broker`: what the job asked for. It is never run in a weaker tier. Null when the coordinator is 1.3.0 or older and does not report it: unknown, **not** native. After 1.3.0 |
+| `broker_policy` | string \| null | The policy digest (`sha256:…`) a broker job is authorised against; null for a native job. After 1.3.0 |
 
 `state` is one word for where the job stands:
 

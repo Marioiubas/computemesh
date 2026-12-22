@@ -77,6 +77,22 @@ async fn cmesh(m: &Mesh, fingerprint: Option<&str>, args: &[&str]) -> (i32, Valu
     (out.status.code().unwrap(), doc)
 }
 
+/// Runs `cmesh <args>` in text mode; returns its stdout.
+async fn cmesh_text(m: &Mesh, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_cmesh"))
+        .args(args)
+        .env("CMESH_COORDINATOR", m.addr.to_string())
+        .env("CMESH_FINGERPRINT", &m.fp)
+        .env("CMESH_ADMIN_TOKEN", &m.creds.admin_token)
+        .env("CMESH_LOG", "off")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
 async fn wait_for_worker(m: &Mesh) -> Value {
     for _ in 0..100 {
         let (code, doc) = cmesh(m, None, &["status", "--json"]).await;
@@ -121,6 +137,12 @@ async fn json_output_end_to_end() {
     assert_eq!(doc["tasks"], 3);
     assert_eq!(doc["job"]["state"], "succeeded");
     assert_eq!(doc["job"]["succeeded"], 3);
+    assert_eq!(doc["job"]["isolation"], "native");
+    assert!(doc["job"]
+        .as_object()
+        .unwrap()
+        .contains_key("broker_policy"));
+    assert!(doc["job"]["broker_policy"].is_null());
     let ok_id = doc["job_id"].as_u64().unwrap();
 
     // job --output: tasks with exit codes and output tails.
@@ -187,6 +209,60 @@ async fn json_output_end_to_end() {
     assert_eq!(code, 2, "{doc}");
     assert_eq!(doc["job"]["state"], "cancelled");
     assert!(doc["job"]["cancel_reason"].is_null());
+
+    // Isolation (broker acceptance O-3): a broker job says so and names its
+    // policy, in every place a job is shown, though no worker offers it here.
+    let policy = format!("sha256:{}", "a".repeat(64));
+    let (code, doc) = cmesh(
+        &m,
+        None,
+        &[
+            "submit",
+            "--json",
+            "--isolation",
+            "broker",
+            "--broker-policy",
+            &policy,
+            "--",
+            "true",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{doc}");
+    let broker_id = doc["job_id"].as_u64().unwrap();
+    let (_, doc) = cmesh(&m, None, &["job", "--json", &broker_id.to_string()]).await;
+    assert_eq!(doc["job"]["isolation"], "broker");
+    assert_eq!(doc["job"]["broker_policy"], policy);
+    let (_, doc) = cmesh(&m, None, &["status", "--json"]).await;
+    for j in doc["jobs"].as_array().unwrap() {
+        let want = if j["id"] == broker_id {
+            "broker"
+        } else {
+            "native"
+        };
+        assert_eq!(j["isolation"], want, "{j}");
+    }
+    let line = format!("isolation: broker, policy {policy}");
+    let id = broker_id.to_string();
+    for args in [vec!["job", id.as_str()], vec!["status"]] {
+        let text = cmesh_text(&m, &args).await;
+        assert_eq!(text.matches(&line).count(), 1, "{args:?}: {text}");
+    }
+    let text = cmesh_text(&m, &["job", &ok_id.to_string()]).await;
+    assert!(text.contains("isolation: native"), "{text}");
+    let (code, _) = cmesh(&m, None, &["cancel", "--json", &id]).await;
+    assert_eq!(code, 0);
+
+    // A misplaced option (O-2) is warned about on stderr; the document on
+    // stdout and the exit code are those of a normal submit.
+    let (code, doc) = cmesh(
+        &m,
+        None,
+        &["submit", "--json", "--wait", "echo", "--timeout", "5"],
+    )
+    .await;
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["job"]["state"], "succeeded");
 
     // No services running.
     let (code, doc) = cmesh(&m, None, &["service", "list", "--json"]).await;

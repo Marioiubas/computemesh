@@ -212,6 +212,8 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
     assert_eq!(v.succeeded, 1, "{}", last_error(&mut client, waiting).await);
     let (_, tasks, _) = client.job_tasks(waiting, false, false, None).await.unwrap();
     assert_eq!(tasks[0].worker.as_deref(), Some("sandboxed"));
+    assert_eq!(v.isolation.as_deref(), Some("broker"));
+    assert_eq!(v.broker_policy.as_deref(), Some(digest.as_str()));
 
     // 1. Outputs are collected from the sandboxed workspace.
     let mut j = job("mkdir out && echo sandboxed > out/x", &digest);

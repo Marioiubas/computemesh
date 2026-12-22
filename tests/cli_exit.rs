@@ -192,10 +192,17 @@ fn isolation_options_after_the_command_are_refused() {
             assert_eq!(code, Some(1), "{line:?}: {err}");
             assert!(!err.contains("after the command"), "{line:?}: {err}");
         }
-        // Ordinary options after a command are still passed to it.
-        let line = [sub, &["python", "train.py", "--timeout", "5"]].concat();
+        // Other cmesh options after a command are still passed to it, with
+        // a warning (O-2) that `--` silences.
+        let line = [sub, &["python", "train.py", "--require", "gpu"]].concat();
         let (code, err) = run(&line);
         assert_eq!(code, Some(1), "{line:?}: {err}");
+        assert!(err.contains("warning: passed to the command"), "{err}");
+        assert!(err.contains("--require"), "{err}");
+        let line = [sub, &["--", "python", "train.py", "--require", "gpu"]].concat();
+        let (code, err) = run(&line);
+        assert_eq!(code, Some(1), "{line:?}: {err}");
+        assert!(!err.contains("warning:"), "{line:?}: {err}");
     }
     // Options before the command still apply: this one is a grant problem,
     // not a placement problem.

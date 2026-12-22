@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-22, branch `rc/1.3` (version `1.3.0`, final revision; not tagged).
+Status as of 2026-12-22, branch `main` after the release of `v1.3.0`.
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -22,7 +22,7 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.2.1 | Security release | Published (tag `v1.2.1`, crates.io) |
 | 1.2.2 | Maintenance: `cmesh wait` / `submit --wait` exit 2 for a user-cancelled job | **Held by the owner** (affected SQLite). Kept unpublished as the historical candidate: `release-1.2.2` at `278c45e`, PR #12. |
 | 1.2.3 | 1.2.2 plus SQLite 3.54.1 (RUSTSEC-2026-0459). MSRV 1.89. Schema unchanged. | **Released 2026-12-20.** Built from `62fbc19`; the GitHub release, `main` and crates.io all match the reviewed candidate. PR #13 merged. |
-| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **Final revision 1.3.0** on `rc/1.3`: rc.11 (`6b25d7c`) plus the version number and documentation only; `src/` and `tests/` are unchanged. rc.11 passed CI twice, both macOS targets rebuilt byte-identical, and its independent broker re-acceptance gave ACCEPT (macOS arm64) with three Low findings, of which the two about documentation (D-2, and the wording part of O-3) are corrected here. Earlier results it builds on: rc.9 (`e4a7c96`) passed independent verification and got conditional release approval from an independent supervisor (2026-12-21), and the Windows health-check verification passed on rc.9 and rc.10. The conditions are listed under [Open decisions](#open-decisions). rc.1–rc.11 stay frozen unchanged as `candidate/1.3.0-rc.N`. Draft PR #11. Not tagged, merged or published. |
+| 1.3.0 | Unified substrate: services, execution backends (Sandbox broker), `computemesh.cli/v1` JSON, `doctor`, hardware discovery v2, SQLite 3.54.1, MSRV 1.89 | **Released 2026-12-22** (tag `v1.3.0` at `95f7339`, GitHub, crates.io), with the owner's authorization: rc.11 (`6b25d7c`) plus the version number and documentation only; `src/` and `tests/` are unchanged. rc.11 passed CI twice, both macOS targets rebuilt byte-identical, and its independent broker re-acceptance gave ACCEPT (macOS arm64) with three Low findings, of which the two about documentation (D-2, and the wording part of O-3) are corrected here. Earlier results it builds on: rc.9 (`e4a7c96`) passed independent verification and got conditional release approval from an independent supervisor (2026-12-21), and the Windows health-check verification passed on rc.9 and rc.10. The conditions are listed under [Open decisions](#open-decisions). rc.1–rc.11 stay frozen unchanged as `candidate/1.3.0-rc.N`. PR #11 merged. |
 | 1.4–2.0 | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
@@ -152,8 +152,8 @@ refused, and which limits are enforced versus only reserved. In short:
 
 - **Services cannot run under broker isolation.** They are refused at submit.
 - **Broker tasks running at the same time on one worker can read each other's workspaces** (D-2). See [platforms.md](platforms.md#what-the-broker-sandbox-does-not-do).
-- **No `cmesh` output shows whether a job is isolated** (O-3).
-- **cmesh options other than the isolation ones are passed to the command without a warning when written after it** (O-2), for example `--require` or `--timeout`.
+- **No `cmesh` output shows whether a job is isolated** (O-3). Fixed on `main` after 1.3.0.
+- **cmesh options other than the isolation ones are passed to the command without a warning when written after it** (O-2), for example `--require` or `--timeout`. A warning is on `main` after 1.3.0.
 - **The broker does not isolate GPUs.** Broker jobs cannot reserve GPUs.
 - **Untimed broker jobs are capped at 24 hours** (`UNTIMED_WINDOW_SECS`).
 - **The broker refuses some job requests.** The rules: at most 4096 bytes per argument, at most 124 environment variables, names `[A-Za-z0-9_]`, and no NUL. It also refuses secret-like variable names, such as `TOKEN` or `PASSWORD`. ComputeMesh refuses such jobs at submit.
@@ -164,7 +164,7 @@ refused, and which limits are enforced versus only reserved. In short:
 
 These are for the owner. Nothing here is decided by this branch.
 
-1. **1.3.0 is the priority.** Authorize it once every requirement holds:
+1. **Done: 1.3.0 was authorized and released on 2026-12-22.** It was to be authorized once every requirement held:
    - a clean dependency audit;
    - database compatibility, persistence and recovery tests;
    - cancellation regression tests;
@@ -197,8 +197,8 @@ These are for the owner. Nothing here is decided by this branch.
 3. **Alpha 001: postponed entirely by the owner.** Its pins, acceptance
    contracts, isolation-case requirements and verdicts stay untouched until
    the owner explicitly authorizes changes.
-4. **Land IntelligenceOS `cmesh-json-v1`** together with ComputeMesh 1.3,
-   not before.
+4. **Done: IntelligenceOS `cmesh-json-v1`** was to land together with
+   ComputeMesh 1.3, not before. It was merged on 2026-12-22, after the release.
    - It is pushed for separate independent review (CM13-03).
    - It refuses JSON from before 1.3, so landing it early would break
      `intelos eval --mesh` on 1.2.x.
