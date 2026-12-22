@@ -1707,8 +1707,13 @@ async fn services_restart_report_endpoints_and_stop() {
         let (v, _) = wait_done(&mut c, id, Duration::from_secs(10)).await;
         assert!(v.finished && v.endpoints.is_empty(), "{v:?}");
     }
-    let w = c.status().await.unwrap().0;
-    assert_eq!(w[0].busy_slots, 0, "replicas still hold slots");
+    // The stop is recorded at once; a replica's slot is freed when its worker
+    // reports that the process is gone.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while c.status().await.unwrap().0[0].busy_slots != 0 {
+        assert!(Instant::now() < deadline, "replicas still hold slots");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// Whether a process with this pid exists (`kill -0`).
