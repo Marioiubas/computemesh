@@ -80,11 +80,13 @@ jobs:
           out="$RUNNER_TEMP/differential"
           mkdir -p "$out"
           echo "out=$out" >> "$GITHUB_OUTPUT"
+          # Logged outside $out: on exit run.sh kills every process whose command line names a file under it.
           tests/differential-rc9/run.sh "$RUNNER_TEMP/candidate" "$out" \
-            "${{ matrix.scenario }}:${{ steps.settings.outputs.runs }}" 2>&1 | tee "$out/output.txt"
+            "${{ matrix.scenario }}:${{ steps.settings.outputs.runs }}" 2>&1 | tee "$RUNNER_TEMP/output.txt"
       - name: Complete the bundle
         if: always() && steps.harness.outputs.out != ''
         run: |
+          cp "$RUNNER_TEMP/output.txt" "${{ steps.harness.outputs.out }}/output.txt"
           tests/differential-rc9/ci-bundle.sh "${{ steps.harness.outputs.out }}" "${{ steps.harness.outcome }}" \
             "${{ matrix.scenario }}" "${{ steps.settings.outputs.runs }}" "${{ steps.settings.outputs.days }}"
       - name: Upload the bundle
