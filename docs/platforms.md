@@ -30,6 +30,21 @@ digest. It never runs natively instead:
   `--broker-mcp` unless `--broker-policy` is given, and the coordinator
   refuses grants on a native job. Up to rc.9 the CLI dropped those flags
   without a policy and ran the job natively.
+- **Isolation options after the command are refused** (1.3.0-rc.11).
+  Everything after the command's first word belongs to the command, so
+  `cmesh submit ./tool.sh --isolation broker` would run `tool.sh` natively
+  with two extra arguments. `cmesh submit` and `cmesh service run` refuse
+  `--isolation` and the `--broker-*` options there. If the option is the
+  command's own, put `--` before the command:
+  `cmesh submit -- docker run --isolation process …`. Other options after
+  the command are passed to it without a warning, so put every cmesh option
+  first.
+
+These checks are in the `cmesh` client. **Upgrade every client, not only the
+coordinator**: an older `cmesh` (1.3.0-rc.10 or earlier) still drops
+misplaced isolation options, and one up to rc.9 still drops grants without a
+policy. The coordinator then receives an ordinary native job and cannot
+tell, and no `cmesh` output shows a job's isolation.
 
 ### What the broker sandbox does not do
 
@@ -40,21 +55,28 @@ a worker is deployed, not fallbacks to native execution.
 - **Reads are not confined to the workspace.** The sandbox blocks writes
   outside the workspace and network access outside the policy's grants, but
   a sandboxed task can read whatever the worker's user can read, apart from
-  the paths in Sandbox's own deny list. That includes the worker's artifact
-  cache, which holds other jobs' inputs, and, if the coordinator runs as the
-  same user, the coordinator's state directory and its admin token.
+  the paths in Sandbox's own deny list. That includes the artifact cache of
+  every worker that user can read on the machine, which holds other jobs'
+  inputs, and, if the coordinator runs as the same user, the coordinator's
+  state directory and its admin token.
   - Run broker workers as a dedicated user that owns nothing else.
   - Never run a broker worker as the coordinator's user.
-  - Add the worker's and the coordinator's state directories to
-    `filesystem.deny_read` in `broker.toml`.
+  - In `broker.toml`, add to `filesystem.deny_read`: the coordinator's state
+    directory, if it is on the same machine, and the `artifacts` directory
+    inside the state directory of **every** worker on the machine.
+  - **Never deny a worker's whole state directory.** Task workspaces are in
+    it (`workspaces`), so every broker task on that worker would fail.
+    (The 1.3.0-rc.10 documentation wrongly advised this.)
 - **The environment is the job's plus Sandbox's baseline.** Only the job's
   `--env` variables are passed from ComputeMesh, but Sandbox adds its own
   baseline (`HOME`, `PATH`, proxy variables for brokered egress).
 - **If `brokerd` dies mid-task, the sandboxed processes keep running.**
   The task's timeout and cancel are reported as done, but the processes
   outlive them until they exit. They stay inside the sandbox, so nothing
-  escapes; restart the broker service and, if needed, end them by hand. This
-  is Sandbox's behaviour at `1893840`.
+  escapes; restart the broker service and, if needed, end them by hand. A
+  task without `--timeout` can stay `running` for up to 24 hours, the cap on
+  untimed broker tasks, so give broker tasks a `--timeout`. This is
+  Sandbox's behaviour at `1893840`.
 - **`broker capabilities` does not validate `broker.toml` fully.** A worker
   can advertise a policy its broker then refuses for every job; those tasks
   fail and use up attempts. Check a new policy with a test job.

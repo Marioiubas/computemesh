@@ -149,3 +149,57 @@ fn broker_grants_without_a_policy_are_refused() {
         }
     }
 }
+
+/// Broker acceptance F-6 (rc.10): isolation options written after the
+/// command became the command's arguments, so `cmesh submit ./tool.sh
+/// --isolation broker --broker-policy …` ran natively. They are refused
+/// before connecting, unless `--` says they are the command's own.
+#[test]
+fn isolation_options_after_the_command_are_refused() {
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cmesh"))
+            .args(args)
+            // Unreachable on purpose: a refusal comes before connecting.
+            .env("CMESH_COORDINATOR", "127.0.0.1:1")
+            .env("CMESH_FINGERPRINT", "00".repeat(32))
+            .env("CMESH_ADMIN_TOKEN", "x")
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out))
+    };
+    let submit: &[&str] = &["submit"];
+    let service: &[&str] = &["service", "run"];
+    let flags: [&[&str]; 7] = [
+        &["--isolation", "broker"],
+        &["--isolation=broker"],
+        &["--broker-policy", "sha256:00"],
+        &["--broker-network", "x"],
+        &["--broker-credential", "x"],
+        &["--broker-mcp", "x"],
+        &["arg", "--isolation", "broker", "--broker-policy=sha256:00"],
+    ];
+    for sub in [submit, service] {
+        for f in flags {
+            let line = [sub, &["./tool.sh"], f].concat();
+            let (code, err) = run(&line);
+            assert_eq!(code, Some(2), "{line:?}: {err}");
+            assert!(err.contains("after the command"), "{line:?}: {err}");
+
+            // The command's own option: accepted, so it gets as far as
+            // failing to connect.
+            let line = [sub, &["--", "./tool.sh"], f].concat();
+            let (code, err) = run(&line);
+            assert_eq!(code, Some(1), "{line:?}: {err}");
+            assert!(!err.contains("after the command"), "{line:?}: {err}");
+        }
+        // Ordinary options after a command are still passed to it.
+        let line = [sub, &["python", "train.py", "--timeout", "5"]].concat();
+        let (code, err) = run(&line);
+        assert_eq!(code, Some(1), "{line:?}: {err}");
+    }
+    // Options before the command still apply: this one is a grant problem,
+    // not a placement problem.
+    let (code, err) = run(&["submit", "--broker-network", "x", "./tool.sh"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("--broker-policy"), "{err}");
+}

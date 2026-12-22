@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use computemesh::cli_json::{self as out, Envelope};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
@@ -339,6 +340,9 @@ enum Cmd {
         #[arg(long = "inputs-from", value_name = "JOB_ID")]
         inputs_from: Vec<u64>,
         /// Command template; `{i}` is the task index, `{job}` the job id.
+        /// cmesh options go before it: everything after its first word is
+        /// passed to it. --isolation and --broker-* there are refused unless
+        /// the command follows `--`.
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -509,6 +513,7 @@ enum ServiceCmd {
         #[arg(long = "input", value_name = "PATH[:DEST]")]
         inputs: Vec<String>,
         /// The replica command (with --runtime: extra server arguments).
+        /// cmesh options go before it, as for `cmesh submit`.
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -620,6 +625,12 @@ async fn async_main() {
         .with_target(false)
         .init();
     let cli = Cli::parse();
+    if let Some(message) = misplaced_flag_error(&cli.cmd) {
+        // A usage error, like clap's own: exit 2 before connecting.
+        Cli::command()
+            .error(ErrorKind::UnknownArgument, message)
+            .exit();
+    }
     JSON_OUTPUT.store(wants_json(&cli.cmd), Ordering::Relaxed);
     match run(cli).await {
         Ok(code) => std::process::exit(code),
@@ -1724,6 +1735,62 @@ async fn connect(conn: &Conn) -> Result<Client> {
     Client::connect(&conn.coordinator, &fp, &conn.token).await
 }
 
+/// The options that decide whether a job is sandboxed, and what it may reach.
+const ISOLATION_FLAGS: [&str; 5] = [
+    "--isolation",
+    "--broker-policy",
+    "--broker-network",
+    "--broker-credential",
+    "--broker-mcp",
+];
+
+/// An isolation option written after the command's first word, where it is
+/// passed to the command instead of being applied: `cmesh submit ./tool.sh
+/// --isolation broker` would run natively (broker acceptance F-6). Only words
+/// that spell one of these options exactly are caught. `--` before the
+/// command, or anywhere before the option, says it is the command's own.
+///
+/// `args` is the whole command line; `command` is always its tail.
+fn misplaced_isolation_flag<'a>(
+    args: &[std::ffi::OsString],
+    command: &'a [String],
+) -> Option<&'a str> {
+    let before = args.len().checked_sub(command.len() + 1);
+    if before.is_some_and(|i| args[i] == "--") {
+        return None;
+    }
+    command
+        .iter()
+        .take_while(|w| *w != "--")
+        .map(|w| w.split_once('=').map_or(w.as_str(), |(flag, _)| flag))
+        .find(|flag| ISOLATION_FLAGS.contains(flag))
+}
+
+fn misplaced_flag_error(cmd: &Cmd) -> Option<String> {
+    let (command, name, fix) = match cmd {
+        Cmd::Submit { command, .. } => (
+            command,
+            "submit",
+            "put it before the command to apply it to the job",
+        ),
+        Cmd::Service {
+            cmd: ServiceCmd::Run { command, .. },
+        } => (
+            command,
+            "service run",
+            "services only run natively and have no such option",
+        ),
+        _ => return None,
+    };
+    let args: Vec<_> = std::env::args_os().collect();
+    let flag = misplaced_isolation_flag(&args, command)?;
+    Some(format!(
+        "'{flag}' comes after the command, so it would be passed to the command and would \
+         not isolate the job: {fix}. If it is the command's own option, write `--` before \
+         the command: cmesh {name} [OPTIONS] -- <COMMAND>..."
+    ))
+}
+
 /// The task command is one shell string: the words after `--` are joined
 /// with spaces (as `ssh host cmd ...` does), so quotes the local shell
 /// removed are not restored. When a word other than the first contains
@@ -2007,6 +2074,34 @@ mod tests {
         let mut dep = finished(0, 0, 1);
         dep.cancel_reason = Some("dependency failed".into());
         assert_eq!(exit_code(&dep), 2);
+    }
+
+    #[test]
+    fn isolation_flags_after_the_command_are_found() {
+        // `line` after `cmesh submit`; `n` words of it are the command.
+        let f = |line: &str, n: usize| {
+            let words: Vec<String> = line.split(' ').map(String::from).collect();
+            let args: Vec<std::ffi::OsString> = ["cmesh", "submit"]
+                .into_iter()
+                .map(Into::into)
+                .chain(words.iter().map(Into::into))
+                .collect();
+            misplaced_isolation_flag(&args, &words[words.len() - n..]).map(String::from)
+        };
+        for flag in ISOLATION_FLAGS {
+            assert_eq!(f(&format!("./t {flag} x"), 3).as_deref(), Some(flag));
+            assert_eq!(
+                f(&format!("-r 0:1 ./t a {flag}=x"), 3).as_deref(),
+                Some(flag)
+            );
+            // `--` makes it the command's own.
+            assert_eq!(f(&format!("-r 0:1 -- ./t {flag} x"), 3), None);
+            assert_eq!(f(&format!("./t -- {flag} x"), 4), None);
+        }
+        // Other options after a command stay the command's, as before.
+        assert_eq!(f("python train.py --timeout 5 --require x", 6), None);
+        assert_eq!(f("kafka --broker-list h:9092 --isolation-level 1", 5), None);
+        assert_eq!(f("true", 1), None);
     }
 
     #[test]

@@ -160,6 +160,14 @@ the failure semantics only change in backward-compatible ways.
   `--broker-policy` dropped the grants and ran the job natively with the
   worker user's rights. The CLI now refuses them (exit 2). Found by the
   independent broker acceptance of 1.3.0-rc.9 (F-1).
+- **Isolation options after the command no longer run the job natively.**
+  In `cmesh submit ./tool.sh --isolation broker --broker-policy …` the
+  options became arguments of `tool.sh` and the job ran natively, without a
+  warning. `cmesh submit` and `cmesh service run` now refuse `--isolation`
+  and the `--broker-*` options after the command (exit 2). A command with
+  such an option of its own (`docker run --isolation …`) needs `--` before
+  it; commands already written after `--` are unaffected. Found by the
+  independent broker acceptance of 1.3.0-rc.10 (F-6).
 - **`cmesh service list` counts ready replicas, not endpoints.** A service
   without `--port` showed `ready: 0` while serving. `JobView` gains a
   compatible `ready` count; against an older coordinator the client falls
@@ -169,7 +177,10 @@ the failure semantics only change in backward-compatible ways.
 - Documented what the broker sandbox does not confine (reads outside the
   workspace, Sandbox's environment baseline, processes outliving a killed
   `brokerd`): see [platforms](docs/platforms.md#what-the-broker-sandbox-does-not-do)
-  (F-2 to F-5 of the same acceptance).
+  (F-2 to F-5 of the same acceptance). 1.3.0-rc.10 advised denying reads of
+  the worker's whole state directory, which breaks every broker task on that
+  worker; deny its `artifacts` directory instead (D-1). Clients must be
+  upgraded too: an older `cmesh` still drops these options.
 
 - Windows workers report their memory (`GlobalMemoryStatusEx`) instead of 0,
   so jobs that reserve memory can run on them without `--memory`.
