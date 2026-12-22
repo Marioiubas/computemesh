@@ -1638,7 +1638,16 @@ async fn services_restart_report_endpoints_and_stop() {
     assert!(v.service && !v.finished);
     for (i, ep) in v.endpoints.iter().enumerate() {
         let port = ep.strip_prefix("127.0.0.1:").expect("worker address");
-        let seen = std::fs::read_to_string(format!("{d}/port-{i}")).unwrap_or_default();
+        // Without a health check a replica is ready once its process has
+        // started, which can be before its shell has written the file.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let seen = loop {
+            let s = std::fs::read_to_string(format!("{d}/port-{i}")).unwrap_or_default();
+            if s.ends_with('\n') || Instant::now() >= deadline {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert!(
             v.endpoints
                 .iter()
