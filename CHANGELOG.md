@@ -16,9 +16,20 @@ the failure semantics only change in backward-compatible ways.
   `broker_policy`. Before, no output told a sandboxed job from a native one
   (broker acceptance O-3). A 1.3.0 or older coordinator does not report it:
   the client then shows `unknown` (`null` in JSON), never a guess.
+- **`cmesh worker --env-allow NAME,...`** limits which of the worker's own
+  environment variables its tasks inherit (#10). Without it nothing changes:
+  tasks inherit everything except `CMESH_*`.
+- **`--refuse-secret-env`** (or `CMESH_REFUSE_SECRET_ENV=1`) makes `cmesh
+  submit` and `cmesh service run` refuse `--env` names that look like
+  secrets, with exit 2 and before anything is sent. `--allow-secret-env
+  NAME` accepts one (#10).
+- **A documented rule for keys**: ComputeMesh is not a key holder. See [keys
+  and credentials](docs/security-model.md#keys-and-credentials) (#10).
 
 ### Changed
 
+- **Secret-looking `--env` names are warned about** on stderr, such as
+  `AWS_SECRET_ACCESS_KEY` or `GH_TOKEN`; the job is still submitted (#10).
 - **Misplaced options are warned about.** `cmesh submit ./tool.sh --timeout
   60` passes `--timeout 60` to `tool.sh`; that is unchanged, but `cmesh
   submit` and `cmesh service run` now say so on stderr (broker acceptance

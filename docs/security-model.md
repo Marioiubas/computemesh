@@ -215,8 +215,61 @@ A job cannot put the tokens back either: `--env` / `JobSpec.env` keys
 starting with `CMESH_` are rejected at submit (`environment variable … is
 reserved`), and a 1.0.1 worker drops such keys if an older coordinator sends
 them. Other secrets in the worker's environment (cloud credentials, SSH
-agent sockets, …) are still inherited: start workers with only the
-environment their tasks should have.
+agent sockets, …) are still inherited by default. Start workers with only
+the environment their tasks should have, or list what tasks may inherit
+(after 1.3.0):
+
+```bash
+cmesh worker --env-allow PATH,HOME,LANG
+```
+
+* Native tasks and `exec` health checks then get only the listed variables,
+  the job's own `--env`, and what ComputeMesh sets. `CMESH_*` cannot be
+  listed.
+* Names are written in full. A pattern such as `LC_*` stops the worker from
+  starting. The worker prints the list, and which of the names are not set.
+* Tasks often need more than `PATH`: `HOME` for caches and tool settings,
+  `TMPDIR` on macOS, `TEMP` and `USERPROFILE` on Windows. On Windows,
+  `SystemRoot`, `SystemDrive`, `ComSpec` and `PATHEXT` are always passed,
+  because many programs do not start without them.
+* Broker tasks never inherit the worker's environment. The broker process
+  itself still gets all of it except `CMESH_*`.
+
+This keeps credentials from being handed to every task by accident. It does
+not stop a hostile task: a native task runs as the worker's user and can read
+that user's files, and on most systems the worker process's environment too.
+
+## Keys and credentials
+
+**ComputeMesh is not a key holder. Never give production keys, or
+credentials that can reach them, to the general worker pool.** That covers a
+job's `--env`, command and input files, and the environment and files of the
+account a worker runs under.
+
+* A job's `--env`, command and inputs reach whichever eligible worker the
+  scheduler picks, and are stored unencrypted on the coordinator.
+* **`--require` is not a security boundary.** Workers report their own tags
+  and hardware, so any holder of a worker token can claim any tag.
+* A task that needs a credential should run with `--isolation broker` and
+  name it with `--broker-credential`. Sandbox's broker attaches the
+  credential to requests it has authorized; the value is never in the job
+  or the task.
+
+As a guard against mistakes, `cmesh submit` and `cmesh service run` (after
+1.3.0) look at the *names* given to `--env`:
+
+* A name that looks like a secret gets a warning on stderr: `*_KEY`,
+  `*_TOKEN`, `AWS_*` except the region, or any name containing `SECRET`,
+  `PASSWORD`, `PASSWD`, `PASSPHRASE`, `CREDENTIAL` or `API_KEY`, in any case.
+  The value is never printed.
+* `--refuse-secret-env`, or `CMESH_REFUSE_SECRET_ENV=1` for a whole shell or
+  CI job, refuses it instead: exit 2, and nothing is sent.
+* `--allow-secret-env NAME` accepts one name, with neither.
+
+This is a check in the CLI, not a boundary. It does not see a secret under
+an ordinary name or in the command, and a client that speaks the protocol
+directly is not checked. Broker jobs are checked by the coordinator as well,
+with Sandbox's own broader rule, which `--allow-secret-env` does not lift.
 
 ## Artifacts and data connections
 
@@ -321,7 +374,7 @@ Anyone who can read the state directory can impersonate the coordinator and
 use the admin token, so back it up with the same care as an SSH key.
 Commands and environment variables are stored in `state.db` in plain text:
 don't put secrets in `--env` unless the coordinator's disk is as trusted as
-the secret. On Windows no permissions are set; protect the directory with
+the secret (see [keys and credentials](#keys-and-credentials)). On Windows no permissions are set; protect the directory with
 NTFS ACLs yourself.
 
 ## Denial-of-service limits

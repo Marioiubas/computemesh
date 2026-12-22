@@ -588,7 +588,9 @@ The variables are applied in this order:
 
 1. The worker's own environment, **minus every `CMESH_*` variable** (ASCII
    case ignored). This removes `CMESH_WORKER_TOKEN`, `CMESH_ADMIN_TOKEN`
-   and the rest. Other secrets in the worker's environment are inherited.
+   and the rest. Other secrets in the worker's environment are inherited,
+   unless the worker was started with `--env-allow NAME,...` (after 1.3.0):
+   then only the listed variables are.
 2. The job's `env`. `CMESH_*` keys are dropped.
 3. The variables ComputeMesh sets, which override anything above:
 
@@ -904,6 +906,8 @@ not `-t`**: argv is visible to other users.
 | `--timeout SECS` | `timeout_secs` | |
 | `--cwd` | `cwd` | |
 | `-e/--env K=V`… | `env` | |
+| `--allow-secret-env NAME`… (after 1.3.0) | | |
+| `--refuse-secret-env` (after 1.3.0) | | Off, or `CMESH_REFUSE_SECRET_ENV` |
 | `-w/--wait` | | |
 | `--request-id` | `request_id` | Random |
 | `--input PATH[:DEST]`… | `inputs` (uploaded first) | |
@@ -933,6 +937,7 @@ Sizes accept K/M/G/T suffixes in binary units.
 | `--vram` | 0 |
 | `--require`… | |
 | `-e`… | |
+| `--allow-secret-env NAME`…, `--refuse-secret-env` | As for `submit` |
 | `--input`… | |
 
 There is no `--cwd`, `--timeout`, `--collect` or `--request-id`. The
@@ -948,6 +953,14 @@ because the job would not be isolated (1.3.0-rc.11). It looks only at whole
 words, and only up to a `--` inside the command. After 1.3.0, any other long
 option of the same subcommand found there is still passed to the command,
 with a warning on stderr. Short options are not checked.
+
+**Secret-looking `--env` names** (after 1.3.0): a name such as
+`AWS_SECRET_ACCESS_KEY` or `GH_TOKEN` gets a warning on stderr and the job is
+still submitted. With `--refuse-secret-env` or `CMESH_REFUSE_SECRET_ENV=1` it
+is a usage error instead: exit 2, nothing sent, and no JSON document even
+with `--json`. `--allow-secret-env NAME` accepts that name. The check is in
+the CLI only; the protocol is unchanged. The rule and its limits are in
+[security-model.md](security-model.md#keys-and-credentials).
 
 **Command quoting:** the words after `--` are joined with single spaces
 and run by the worker's shell. Quotes your local shell removed are **not**

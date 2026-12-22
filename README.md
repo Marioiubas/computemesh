@@ -170,6 +170,12 @@ OS. `$CMESH_ATTEMPT`, `$CMESH_TASK_INDEX`, `$CMESH_JOB` and `$CMESH_CPUS`
 are set for every task; every other `CMESH_*` variable (including the
 tokens) is removed from task environments, and `--env` cannot set one.
 
+Don't put keys or passwords in `--env`: the values are stored unencrypted on
+the coordinator and go to whichever worker runs the task. `cmesh` warns when
+a name looks like a secret. Tasks also inherit the worker's own environment;
+`cmesh worker --env-allow PATH,HOME` limits that to the variables you list.
+See [keys and credentials](docs/security-model.md#keys-and-credentials).
+
 If a job cannot be placed, `cmesh status` says why, e.g. `waiting: no
 workers connected`, `waiting: requires tag gpu: no connected worker has
 it` or `waiting: needs 2 gpus with 16000 MiB VRAM: no connected worker has
@@ -366,8 +372,8 @@ See [examples/pipeline](examples/pipeline) and
 |---|---|---|
 | `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--no-shared-worker-token`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G) |
 | `cmesh token create\|list\|revoke` | Per-worker tokens | `create [--name NAME] [--expires 30d]` (prints the token once), `list`, `revoke <ID\|NAME>` |
-| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (shared or per-worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces`, `--gpus N\|none`, `--gpu-ids 0,2` |
-| `cmesh submit` | Submit one task per index | `--json`, `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--gpus`, `--vram` (MiB), `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G), `--after JOB`, `--inputs-from JOB` |
+| `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (shared or per-worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces`, `--env-allow NAME,...`, `--gpus N\|none`, `--gpu-ids 0,2` |
+| `cmesh submit` | Submit one task per index | `--json`, `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--gpus`, `--vram` (MiB), `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `--allow-secret-env NAME`, `--refuse-secret-env`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G), `--after JOB`, `--inputs-from JOB` |
 | `cmesh service run\|list\|stop` | Long-running, health-checked replicas (1.3, [docs/services.md](docs/services.md)) | `--json`, `-r/--replicas`, `--port`, `--health http:/path\|tcp\|exec:CMD`, `--start-period` (60), `--runtime llama.cpp --model FILE`, plus `--cpus`, `--mem`, `--gpus`, `--vram`, `--require`, `--input`, `-e` |
 | `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
 | `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |

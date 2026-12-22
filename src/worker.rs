@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::artifacts::{
     collect, stage, BlobStore, CollectLimits, Digest, GcPolicy, GlobPattern, Manifest, StoreConfig,
 };
+use crate::env_guard::InheritedEnv;
 use crate::protocol::{
     features, is_reserved_env, read_msg, send_msg, DataPurpose, JobId, Lease, Msg, NodeInfo,
     TaskResult, TaskSpec, WorkerId, PROTOCOL_VERSION,
@@ -63,6 +64,10 @@ pub struct WorkerConfig {
     /// capabilities`); the worker refuses to start if it is unusable, and
     /// without it never runs broker jobs (see [`crate::isolation`]).
     pub broker: Option<PathBuf>,
+    /// After 1.3.0: which of the worker's own environment variables native
+    /// tasks (and `exec` health checks) inherit. Default: all but `CMESH_*`.
+    /// Broker tasks inherit none either way.
+    pub inherit_env: InheritedEnv,
 }
 
 /// Default size of a worker's artifact cache (`--cache-max-bytes 50G`).
@@ -91,6 +96,7 @@ impl WorkerConfig {
             keep_workspaces: false,
             stop: None,
             broker: None,
+            inherit_env: InheritedEnv::default(),
         }
     }
 }
@@ -520,10 +526,18 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                     };
                     let run: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>> =
                         if task.uses_workspace() {
-                            Box::pin(run_workspace_task(task.clone(), name.clone(), ctx.clone(), kill_rx))
+                            Box::pin(run_workspace_task(
+                                task.clone(),
+                                name.clone(),
+                                ctx.clone(),
+                                cfg.inherit_env.clone(),
+                                kill_rx,
+                            ))
                         } else {
-                            let (t, n) = (task.clone(), name.clone());
-                            Box::pin(async move { (run_task_killable(t, n, kill_rx).await, None) })
+                            let (t, n, e) = (task.clone(), name.clone(), cfg.inherit_env.clone());
+                            Box::pin(async move {
+                                (run_task_killable(t, n, &e, kill_rx).await, None)
+                            })
                         };
                     let h = match (svc, kill_tx) {
                         (Some(svc), Some(kill)) => running.spawn(crate::service::supervise(
@@ -531,6 +545,7 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                             task.clone(),
                             svc,
                             port,
+                            cfg.inherit_env.clone(),
                             out_tx.clone(),
                             kill,
                         )),
@@ -655,7 +670,7 @@ async fn read_tail<R: AsyncRead + Unpin>(mut r: R) -> String {
 }
 
 /// Sets a task's environment: the worker's own environment **minus every
-/// `CMESH_*` variable** (so `CMESH_WORKER_TOKEN`, `CMESH_ADMIN_TOKEN` and
+/// `CMESH_*` variable** and whatever `inherit` leaves out (so `CMESH_WORKER_TOKEN`, `CMESH_ADMIN_TOKEN` and
 /// friends never reach a task), then the job's `env` (minus any `CMESH_*`
 /// key, which a 1.0.1 coordinator already rejects at submit), then the
 /// variables ComputeMesh sets deliberately. Those are set *after* the scrub,
@@ -668,10 +683,9 @@ async fn read_tail<R: AsyncRead + Unpin>(mut r: R) -> String {
 /// same list for non-CUDA tools. Both override any inherited or job value.
 /// Tasks without a GPU reservation see the environment unchanged (no
 /// isolation: they could still open any device).
-pub(crate) fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
+pub(crate) fn apply_task_env(cmd: &mut Command, task: &TaskSpec, inherit: &InheritedEnv) {
     for (k, _) in std::env::vars_os() {
-        // Lossy is fine: only the ASCII prefix matters.
-        if is_reserved_env(&k.to_string_lossy()) {
+        if !inherit.keeps(&k) {
             cmd.env_remove(&k);
         }
     }
@@ -703,7 +717,7 @@ pub(crate) fn apply_task_env(cmd: &mut Command, task: &TaskSpec) {
 }
 
 pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
-    run_task_killable(task, worker, None).await
+    run_task_killable(task, worker, &InheritedEnv::default(), None).await
 }
 
 /// [`run_task`] that also ends when `kill` fires (a service replica whose
@@ -711,12 +725,13 @@ pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
 pub(crate) async fn run_task_killable(
     task: TaskSpec,
     worker: String,
+    inherit: &InheritedEnv,
     kill: Option<tokio::sync::oneshot::Receiver<String>>,
 ) -> TaskResult {
     let deadline = task
         .timeout_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
-    run_process(&task, worker, None, deadline, kill).await
+    run_process(&task, worker, None, inherit, deadline, kill).await
 }
 
 /// Runs the task's command, in `cwd` if given (else the job's `cwd`),
@@ -725,11 +740,12 @@ async fn run_process(
     task: &TaskSpec,
     worker: String,
     cwd: Option<&Path>,
+    inherit: &InheritedEnv,
     deadline: Option<Instant>,
     kill: Option<tokio::sync::oneshot::Receiver<String>>,
 ) -> TaskResult {
     let mut cmd = shell(&task.command);
-    apply_task_env(&mut cmd, task);
+    apply_task_env(&mut cmd, task, inherit);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     } else if let Some(dir) = &task.cwd {
@@ -872,6 +888,7 @@ async fn run_workspace_task(
     task: TaskSpec,
     worker: String,
     ctx: Option<Arc<TaskCtx>>,
+    inherit: InheritedEnv,
     kill: Option<tokio::sync::oneshot::Receiver<String>>,
 ) -> (TaskResult, Option<WorkspaceGuard>) {
     let start = Instant::now();
@@ -994,7 +1011,7 @@ async fn run_workspace_task(
 
     result = match task.isolation {
         crate::isolation::Isolation::Native => {
-            run_process(&task, worker, Some(&ws), deadline, kill).await
+            run_process(&task, worker, Some(&ws), &inherit, deadline, kill).await
         }
         // Never run in a weaker tier than asked (1.3).
         crate::isolation::Isolation::Broker => match &ctx.local.broker {
@@ -1734,36 +1751,64 @@ mod tests {
             ("CMESH_JOB".into(), "999".into()),
             ("GREETING".into(), "hi".into()),
         ];
-        let r = run_task(t, "w".into()).await;
+        let inherit = match std::env::var("CMESH_TEST_ENV_ALLOW") {
+            Ok(names) => InheritedEnv::only(names.split(',').map(String::from).collect()).unwrap(),
+            Err(_) => InheritedEnv::default(),
+        };
+        let r = run_task_killable(t, "w".into(), &inherit, None).await;
         assert!(r.success, "{r:?}");
         print!("BEGIN-ENV\n{}\nEND-ENV", r.stdout_tail);
     }
 
-    #[test]
-    fn tasks_never_see_worker_credentials() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "worker::tests::env_scrub_child_helper",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(ENV_CHILD, "1")
-            .env("CMESH_WORKER_TOKEN", "w_secret_worker_token")
-            .env("CMESH_ADMIN_TOKEN", "a_secret_admin_token")
-            .env("CMESH_FINGERPRINT", "sha256:secretfp")
-            .env("CMESH_COORDINATOR", "10.0.0.1:7878")
-            .env("CMESH_SOMETHING_NEW", "x")
-            .env("UNRELATED_VAR", "kept")
-            .output()
-            .unwrap();
+    /// The environment a task sees on a worker holding secrets, with
+    /// `allow` as its allowlist.
+    fn dumped_env(allow: Option<&str>) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "worker::tests::env_scrub_child_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ENV_CHILD, "1")
+        .env("CMESH_WORKER_TOKEN", "w_secret_worker_token")
+        .env("CMESH_ADMIN_TOKEN", "a_secret_admin_token")
+        .env("CMESH_FINGERPRINT", "sha256:secretfp")
+        .env("CMESH_COORDINATOR", "10.0.0.1:7878")
+        .env("CMESH_SOMETHING_NEW", "x")
+        .env("UNRELATED_VAR", "kept")
+        .env("UNRELATED_SECRET", "other");
+        if let Some(a) = allow {
+            cmd.env("CMESH_TEST_ENV_ALLOW", a);
+        }
+        let out = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "child failed: {stdout}");
-        let env = stdout
+        stdout
             .split("BEGIN-ENV\n")
             .nth(1)
             .and_then(|s| s.split("\nEND-ENV").next())
-            .unwrap_or_else(|| panic!("no env dump in {stdout}"));
+            .unwrap_or_else(|| panic!("no env dump in {stdout}"))
+            .to_string()
+    }
+
+    /// Issue #10: with an allowlist, only the listed variables, the job's
+    /// own and ComputeMesh's reach the task.
+    #[test]
+    fn an_allowlist_limits_what_tasks_inherit() {
+        let env = dumped_env(Some("PATH,UNRELATED_VAR"));
+        let has = |line: &str| env.lines().any(|l| l.trim_end() == line);
+        for v in ["UNRELATED_VAR=kept", "GREETING=hi", "CMESH_JOB=1"] {
+            assert!(has(v), "{v} missing:\n{env}");
+        }
+        assert!(!env.contains("UNRELATED_SECRET"), "{env}");
+        assert!(!env.contains("secret_admin_token"), "{env}");
+        assert!(dumped_env(None).contains("UNRELATED_SECRET=other"));
+    }
+
+    #[test]
+    fn tasks_never_see_worker_credentials() {
+        let env = dumped_env(None);
         for secret in [
             "w_secret_worker_token",
             "a_secret_admin_token",

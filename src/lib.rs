@@ -21,6 +21,7 @@ pub mod client;
 pub mod coordinator;
 pub mod dependencies;
 pub mod doctor;
+pub mod env_guard;
 pub mod gpu;
 pub mod hardware;
 pub mod hub;

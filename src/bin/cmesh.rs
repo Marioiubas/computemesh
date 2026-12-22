@@ -8,6 +8,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use computemesh::cli_json::{self as out, Envelope};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
+use computemesh::env_guard::{looks_secret, InheritedEnv};
 use computemesh::gpu;
 use computemesh::isolation::{BrokerGrants, Isolation};
 use computemesh::protocol::{
@@ -130,6 +131,20 @@ fn parse_bytes(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("size {s:?} is too large"))
 }
 
+/// What to do about `--env` names that look like secrets.
+#[derive(clap::Args)]
+struct SecretEnv {
+    /// Send this --env variable without a warning or refusal although its
+    /// name looks like a secret (repeatable).
+    #[arg(long, value_name = "NAME")]
+    allow_secret_env: Vec<String>,
+    /// Refuse --env names that look like secrets (*_KEY, *_TOKEN, *SECRET*,
+    /// *PASSWORD*, AWS_*, ...) instead of only warning about them.
+    #[arg(long, env = "CMESH_REFUSE_SECRET_ENV",
+          value_parser = clap::builder::FalseyValueParser::new())]
+    refuse_secret_env: bool,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once per run; boxing would only add noise
 enum Cmd {
@@ -225,6 +240,11 @@ enum Cmd {
         /// (probed at start: the worker does not start if it is unusable).
         #[arg(long, value_name = "PATH")]
         broker: Option<PathBuf>,
+        /// Tasks inherit only these of this worker's environment variables,
+        /// e.g. PATH,HOME,LANG (default: all but CMESH_*). Names in full,
+        /// comma-separated or repeated. A job's own --env is not affected.
+        #[arg(long, value_name = "NAME,...", value_delimiter = ',')]
+        env_allow: Option<Vec<String>>,
         /// GPUs to offer: a count (the first N detected) or `none`.
         /// Default: every NVIDIA GPU `nvidia-smi` reports, or the Apple
         /// Silicon GPU. If nothing is detected, declares N generic devices
@@ -307,6 +327,8 @@ enum Cmd {
         /// Extra environment variables, KEY=VALUE (repeatable).
         #[arg(short, long = "env")]
         env: Vec<String>,
+        #[command(flatten)]
+        secret_env: SecretEnv,
         /// Block until the job finishes, showing progress.
         #[arg(short, long)]
         wait: bool,
@@ -509,6 +531,8 @@ enum ServiceCmd {
         /// Extra environment variables, KEY=VALUE (repeatable).
         #[arg(short, long = "env")]
         env: Vec<String>,
+        #[command(flatten)]
+        secret_env: SecretEnv,
         /// Upload a file or directory into every replica's workspace
         /// (PATH[:DEST], repeatable).
         #[arg(long = "input", value_name = "PATH[:DEST]")]
@@ -634,6 +658,13 @@ async fn async_main() {
     }
     if let Some(warning) = misplaced_option_warning(&cli.cmd) {
         eprintln!("{warning}");
+    }
+    match secret_env_problem(&cli.cmd) {
+        Some((true, message)) => Cli::command()
+            .error(ErrorKind::InvalidValue, message)
+            .exit(),
+        Some((false, message)) => eprintln!("warning: {message}"),
+        None => {}
     }
     JSON_OUTPUT.store(wants_json(&cli.cmd), Ordering::Relaxed);
     match run(cli).await {
@@ -772,10 +803,17 @@ async fn run(cli: Cli) -> Result<i32> {
             cache_max_bytes,
             keep_workspaces,
             broker,
+            env_allow,
             gpus,
             gpu_ids,
         } => {
             let fingerprint = parse_fingerprint(&fingerprint)?;
+            let inherit_env = match env_allow {
+                Some(names) => {
+                    InheritedEnv::only(names).map_err(|e| anyhow::anyhow!("--env-allow: {e}"))?
+                }
+                None => InheritedEnv::default(),
+            };
             let mut info = worker::detect_node_info(name, slots, tags);
             let ids = gpu_ids
                 .as_deref()
@@ -804,7 +842,19 @@ async fn run(cli: Cli) -> Result<i32> {
             if !info.tags.is_empty() {
                 println!("  tags: {}", info.tags.join(", "));
             }
+            if let Some(names) = inherit_env.names() {
+                println!("  tasks inherit only: {}", names.join(", "));
+                let unset: Vec<_> = names
+                    .iter()
+                    .filter(|n| std::env::var_os(n).is_none())
+                    .map(String::as_str)
+                    .collect();
+                if !unset.is_empty() {
+                    println!("  not set in this environment: {}", unset.join(", "));
+                }
+            }
             let mut cfg = WorkerConfig::new(coordinator, fingerprint, token, info);
+            cfg.inherit_env = inherit_env;
             let worker_dir = state_dir.unwrap_or_else(|| default_state_dir().join("worker"));
             warn_if_coordinator_readable(&worker_dir);
             cfg.state_dir = Some(worker_dir);
@@ -846,6 +896,7 @@ async fn run(cli: Cli) -> Result<i32> {
             timeout,
             cwd,
             env,
+            secret_env: _, // checked in `async_main`
             wait,
             request_id,
             inputs,
@@ -861,13 +912,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 eprintln!("{warning}");
             }
             let command = command.join(" ");
-            let env = env
-                .iter()
-                .map(|kv| match kv.split_once('=') {
-                    Some((k, v)) => Ok((k.to_string(), v.to_string())),
-                    None => bail!("--env expects KEY=VALUE, got {kv:?}"),
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let env = parse_env(&env)?;
             let job = JobSpec {
                 name: name.unwrap_or_else(|| command.chars().take(40).collect()),
                 command,
@@ -1425,6 +1470,7 @@ async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
             vram,
             mut require_tags,
             env,
+            secret_env: _, // checked in `async_main`
             mut inputs,
             command,
             json,
@@ -1841,6 +1887,50 @@ fn misplaced_option_warning(cmd: &Cmd) -> Option<String> {
          `--` before the command: cmesh {} [OPTIONS] -- <COMMAND>...",
         found.join(", "),
         path.join(" ")
+    ))
+}
+
+/// `--env` names that look like secrets and were not allowed by name, and
+/// whether to refuse them (issue #10). Values are never printed.
+fn secret_env_problem(cmd: &Cmd) -> Option<(bool, String)> {
+    let (env, opts) = match cmd {
+        Cmd::Submit {
+            env, secret_env, ..
+        }
+        | Cmd::Service {
+            cmd: ServiceCmd::Run {
+                env, secret_env, ..
+            },
+        } => (env, secret_env),
+        _ => return None,
+    };
+    let mut found: Vec<&str> = Vec::new();
+    for (name, _) in env.iter().filter_map(|kv| kv.split_once('=')) {
+        if looks_secret(name)
+            && !found.contains(&name)
+            && !opts.allow_secret_env.iter().any(|a| a == name)
+        {
+            found.push(name);
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let refuse = opts.refuse_secret_env;
+    Some((
+        refuse,
+        format!(
+            "secret-looking --env name{}: {}. The value is stored unencrypted in the \
+             coordinator's database and sent to whichever worker runs the job. {}: --allow-secret-env {}",
+            if refuse { " refused" } else { "" },
+            found.join(", "),
+            if refuse {
+                "To send it anyway"
+            } else {
+                "If that is intended, add"
+            },
+            found.join(" --allow-secret-env "),
+        ),
     ))
 }
 

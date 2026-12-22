@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::env_guard::InheritedEnv;
 use crate::protocol::{HealthCheck, Msg, Probe, ReplicaState, ServiceSpec, TaskResult, TaskSpec};
 use crate::worker::{apply_task_env, shell};
 
@@ -54,11 +55,12 @@ pub(crate) async fn supervise(
     task: TaskSpec,
     svc: ServiceSpec,
     port: Option<u16>,
+    inherit: InheritedEnv,
     out: mpsc::UnboundedSender<Msg>,
     kill: oneshot::Sender<String>,
 ) -> (TaskResult, Option<crate::worker::WorkspaceGuard>) {
     let mut run = run;
-    let health = check_health(&task, &svc, port, &out, kill);
+    let health = check_health(&task, &svc, port, &inherit, &out, kill);
     tokio::pin!(health);
     let mut health_done = false;
     loop {
@@ -90,6 +92,7 @@ async fn check_health(
     task: &TaskSpec,
     svc: &ServiceSpec,
     port: Option<u16>,
+    inherit: &InheritedEnv,
     out: &mpsc::UnboundedSender<Msg>,
     kill: oneshot::Sender<String>,
 ) {
@@ -114,7 +117,7 @@ async fn check_health(
         tokio::time::sleep(wait).await;
         let result = tokio::time::timeout(
             Duration::from_secs(h.timeout_secs.max(1)),
-            probe_once(h, task, port),
+            probe_once(h, task, port, inherit),
         )
         .await
         .unwrap_or_else(|_| Err(format!("no answer within {}s", h.timeout_secs)));
@@ -147,7 +150,12 @@ async fn check_health(
 }
 
 /// One health check. `Err` says why it failed.
-async fn probe_once(h: &HealthCheck, task: &TaskSpec, port: Option<u16>) -> Result<(), String> {
+async fn probe_once(
+    h: &HealthCheck,
+    task: &TaskSpec,
+    port: Option<u16>,
+    inherit: &InheritedEnv,
+) -> Result<(), String> {
     match &h.probe {
         Probe::Tcp => {
             let port = port.ok_or("no port")?;
@@ -162,7 +170,7 @@ async fn probe_once(h: &HealthCheck, task: &TaskSpec, port: Option<u16>) -> Resu
         }
         Probe::Exec { command } => {
             let mut cmd = shell(command);
-            apply_task_env(&mut cmd, task);
+            apply_task_env(&mut cmd, task, inherit);
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
