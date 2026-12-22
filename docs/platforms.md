@@ -28,7 +28,7 @@ unavailable.
 | Needs | Linux or macOS | What the broker reports | KVM usable by the worker's user |
 | Task runs in | The workspace itself | The workspace itself | A copy of it |
 | `--collect` | Patterns | Patterns | Exact file paths only |
-| MCP servers | Yes | As the broker accepts | Refused at submit |
+| MCP servers | Yes | Yes, each in its own session of the same tier | Refused at submit |
 
 A job runs in exactly the tier it names. When no worker offers it, the job
 waits with the reason. It never runs in a weaker tier, nor in a stronger one.

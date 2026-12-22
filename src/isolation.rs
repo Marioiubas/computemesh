@@ -513,8 +513,9 @@ pub fn control_dir(ws: &Path) -> PathBuf {
 
 /// Fold the broker's result into the task result: the broker's verdict
 /// wins over the CLI's exit code; a missing result, or one of another
-/// contract or another attempt, is a failure.
-pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
+/// contract or another attempt, is a failure. So is a success that does not
+/// say it ran in `tier`, the one the task named ([`ran_in`]).
+pub fn apply_result(r: &mut TaskResult, tier: Isolation, result_file: &Path) {
     let parsed = std::fs::read(result_file)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
@@ -587,6 +588,30 @@ pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
         r.error = Some(format!(
             "broker: {state}: {reason}: {msg}{signal}{session}{hint}"
         ));
+    } else if let Err(e) = ran_in(&v, tier) {
+        r.success = false;
+        r.error = Some(e);
+    }
+}
+
+/// The tier a result says it ran in is `effective_policy.isolation`
+/// (Sandbox's `effective_policy/v1`). A result without one, or with another
+/// tier, is no evidence that the task ran where its owner asked.
+fn ran_in(result: &serde_json::Value, tier: Isolation) -> Result<(), String> {
+    let want = tier.as_str();
+    match result
+        .pointer("/effective_policy/isolation")
+        .and_then(|s| s.as_str())
+    {
+        Some(got) if got == want => Ok(()),
+        Some(got) => Err(format!(
+            "the broker ran this task in the {got:?} tier, not in {want:?} as asked: \
+             not counted as a success"
+        )),
+        None => Err(format!(
+            "the broker's result does not say which tier it ran ({want:?} was asked for): \
+             not counted as a success (this needs a Sandbox with effective_policy/v1)"
+        )),
     }
 }
 
@@ -747,7 +772,7 @@ pub async fn run(
         // The worker's own deadline (the broker's is the same wall clock).
         r.success = false;
     } else {
-        apply_result(&mut r, &res_file);
+        apply_result(&mut r, task.isolation, &res_file);
         require_outputs(&mut r, &res_file, &outputs);
     }
     let _ = std::fs::remove_dir_all(&dir);

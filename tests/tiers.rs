@@ -25,8 +25,9 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// `capabilities` prints `caps.json`; `exec` keeps the request, writes
-/// `out.txt` into the workspace and reports success, listing `out.txt` only
-/// while `returns` exists.
+/// `out.txt` into the workspace and reports success in the tier asked for,
+/// listing `out.txt` only while `returns` exists. A file `ran` replaces the
+/// tier named in the result; an empty one leaves `effective_policy` out.
 fn stand_in(dir: &Path) -> PathBuf {
     let p = dir.join("broker");
     let script = r#"#!/bin/sh
@@ -37,12 +38,16 @@ exec)
   cp "$3" "$D/request.json"
   attempt=$(sed 's/.*"attempt_id":"\([^"]*\)".*/\1/' "$3")
   ws=$(sed 's/.*"workspace":"\([^"]*\)".*/\1/' "$3")
+  tier=$(sed 's/.*"isolation":"\([^"]*\)".*/\1/' "$3")
+  [ ! -e "$D/ran" ] || tier=$(cat "$D/ran")
+  policy=
+  [ -z "$tier" ] || policy=",\"effective_policy\":{\"isolation\":\"$tier\"}"
   outs='[]'
   if [ -e "$D/returns" ]; then
     echo from-the-copy > "$ws/out.txt"
     outs='[{"path":"out.txt","sha256":"0","size":14}]'
   fi
-  echo "{\"version\":\"broker.exec/v1\",\"attempt_id\":\"$attempt\",\"state\":\"succeeded\",\"exit_code\":0,\"outputs\":$outs}" > "$5"
+  echo "{\"version\":\"broker.exec/v1\",\"attempt_id\":\"$attempt\",\"state\":\"succeeded\",\"exit_code\":0,\"outputs\":$outs$policy}" > "$5"
   ;;
 *) exit 2 ;;
 esac
@@ -168,7 +173,24 @@ async fn a_microvm_job_runs_as_microvm_or_not_at_all() {
     let (_, tasks, _) = client.job_tasks(id, false, true, None).await.unwrap();
     assert_eq!(tasks[0].worker.as_deref(), Some("nokvm"));
 
-    // 4. Success without the declared output is a failure.
+    // 4. A success that names another tier, or none, is a failure, and
+    //    nothing it returned is published.
+    for (named, want) in [
+        ("broker", "in the \"broker\" tier, not in \"microvm\""),
+        ("", "does not say which tier"),
+    ] {
+        std::fs::write(vm.join("ran"), named).unwrap();
+        let (id, _) = client.submit(j.clone()).await.unwrap();
+        let v = wait_for(&mut client, id, "wrong tier", |v| v.finished).await;
+        assert_eq!((v.succeeded, v.failed), (0, 1), "{named:?}: {v:?}");
+        let e = error_of(&mut client, id).await;
+        assert!(e.contains(want), "{e}");
+        let (_, tasks, _) = client.job_tasks(id, false, true, None).await.unwrap();
+        assert!(tasks[0].last.as_ref().unwrap().outputs.is_none());
+    }
+    std::fs::remove_file(vm.join("ran")).unwrap();
+
+    // 5. Success without the declared output is a failure.
     std::fs::remove_file(vm.join("returns")).unwrap();
     let (id, _) = client.submit(j.clone()).await.unwrap();
     let v = wait_for(&mut client, id, "lost output", |v| v.finished).await;
@@ -176,7 +198,7 @@ async fn a_microvm_job_runs_as_microvm_or_not_at_all() {
     let e = error_of(&mut client, id).await;
     assert!(e.contains("returned no out.txt"), "{e}");
 
-    // 5. The host loses microvm after it registered: the task fails before
+    // 6. The host loses microvm after it registered: the task fails before
     //    any request is made, and nothing runs in another tier.
     std::fs::remove_file(vm.join("request.json")).unwrap();
     std::fs::copy(fixture("capabilities-no-kvm.json"), vm.join("caps.json")).unwrap();

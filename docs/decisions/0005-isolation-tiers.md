@@ -37,18 +37,28 @@
   asks the broker again whether it runs that tier under that policy. If not,
   the attempt fails as not started. The request also names the tier, and the
   broker refuses a tier it does not run.
+* **A success must name the tier.** A brokered task (`broker` included)
+  succeeds only if the result's `effective_policy.isolation` equals the tier
+  asked for. A result that names another tier, or none, is a failed attempt,
+  and nothing it returned is published. The attempt counts, since something
+  may have run. This needs a Sandbox with `effective_policy/v1`.
 * **Waiting jobs say why, per cause:** `KVM absent on 2 workers; no access to
   /dev/kvm on 1 worker; no isolation tiers reported (no --broker, or an older
   cmesh) on 1 worker`.
 * **`microvm` returns named files only.** Each `--collect` value becomes a
   declared `outputs` path. What cannot be declared is refused at submit:
   globs, directories, and `{i}`/`{job}` (which `--collect` never filled in).
-  A success whose result does not list every declared output is a failure.
+  The broker fails a run whose declared output is missing or irregular
+  (`output_invalid`), and refuses, before anything runs, an output at a path
+  its policy denies writing. As a second line, a success whose result does
+  not list every declared output is a failure here too.
   The other tiers run in the live workspace and keep glob patterns.
 * **The job acknowledges the copy.** `JobSpec.workspace_copy` is required
   for `microvm` and refused otherwise, as in the contract. The CLI fills it
   in; `--workspace-scratch` and `--workspace-max` set its two bounds.
-* Refused at submit for `microvm`: MCP servers (the prototype refuses them).
+* Refused at submit for `microvm`: MCP servers, which the broker refuses too
+  (`launch_refused`). `container` accepts them; each runs as its own session
+  in the same tier.
   Refused for every brokered tier, as before: GPUs, services, `--cwd`.
 
 ## Old and new components
@@ -74,8 +84,13 @@ with no such job, without a pre-upgrade backup.
 * A worker reports its tiers when it connects. One that gains KVM later must
   reconnect to be used; one that loses it fails tasks until then. A failed
   attempt counts, so a job can use up `--attempts` on such a worker.
-* The broker's result does not name the tier it ran. ComputeMesh relies on
-  the broker's promise to run exactly the requested tier or refuse.
+* The tier in the result is the broker's own statement. The check catches a
+  broker that ran something else and says so, or cannot say; it does not
+  catch one that lies.
+* **A Sandbox without `effective_policy/v1` can no longer complete `broker`
+  tasks.** That includes the revision CI pins (`1893840`): its results name
+  no tier, so every brokered task there fails after it ran. The required
+  broker jobs in CI stay red until the pin moves to a revision that has it.
 * `cmesh status` shows each worker's tiers and KVM state (`--hardware` adds
   the reasons); `--json` gains `isolation` on a worker.
 * KVM is discovered only through the broker. A worker without `--broker`
@@ -99,9 +114,12 @@ with no such job, without a pre-upgrade backup.
   `tiers` and `workspace_copy/v1` in contradiction; decoding by 1.3 shapes;
   claims bounded; undeclarable outputs and inconsistent jobs refused; the
   request's keys.
+* `src/isolation/tests.rs`: every tier asked against every tier named in a
+  result, and results that name none.
 * `tests/tiers.rs`: end to end through a coordinator and workers with a
   **stand-in** broker script: waits, runs as `microvm`, `broker` job kept off
-  the microVM-only host, a missing declared output, a tier lost after
+  the microVM-only host, a result naming another tier or none, a missing
+  declared output, a tier lost after
   registration.
 * `tests/mesh.rs`: nothing is sent to a coordinator with only `isolation`.
 * All capabilities are hand-written fixtures marked as proposed
