@@ -34,6 +34,9 @@ CI (`.github/workflows/differential-1.3.0.yml`) runs one job per scenario on pul
 head commit's trailers set the size: `Differential-Runs: N` (1 to 20, default 1), and `Differential-Milestone: true`
 keeps the bundles 90 days instead of 30. A bundle is uploaded whether or not its job passed.
 
+The Linux campaign is ten runs of each scenario, made at the commit that added this sentence. Its results and their
+triage are in Chronos.
+
 ## The scenarios
 
 `harness.py list` describes each one. `SCENARIOS.sha256` names the exact Chronos files, and every observation carries the
