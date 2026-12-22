@@ -299,6 +299,7 @@ mod tests {
             gpus: vec![],
             cpu_model: None,
             broker: None,
+            tiers: None,
         }
     }
 

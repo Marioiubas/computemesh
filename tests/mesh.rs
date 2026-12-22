@@ -59,6 +59,7 @@ fn node(name: &str, slots: u32, tags: &[&str]) -> NodeInfo {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn job(command: &str, n: i64) -> JobSpec {
         service: None,
         isolation: Default::default(),
         broker: None,
+        workspace_copy: None,
     }
 }
 
@@ -1246,6 +1248,29 @@ async fn coordinator_1_1() -> (
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
     tempfile::TempDir,
 ) {
+    coordinator_with(&[]).await
+}
+
+fn j_microvm() -> JobSpec {
+    let mut j = job("true", 1);
+    j.isolation = computemesh::isolation::Isolation::Microvm;
+    j.broker = Some(computemesh::isolation::BrokerGrants {
+        policy_digest: format!("sha256:{}", "a".repeat(64)),
+        ..Default::default()
+    });
+    j.workspace_copy = Some(Default::default());
+    j
+}
+
+/// The 1.1 stand-in, announcing `extra` features too.
+async fn coordinator_with(
+    extra: &'static [&'static str],
+) -> (
+    SocketAddr,
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tempfile::TempDir,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let id = transport::ServerIdentity::load_or_create(tmp.path()).unwrap();
     let fp = id.fingerprint().to_string();
@@ -1273,7 +1298,10 @@ async fn coordinator_1_1() -> (
                                 features::IDEMPOTENT_SUBMIT.into(),
                                 features::BLOCKED_REASONS.into(),
                                 features::ARTIFACTS.into(),
-                            ],
+                            ]
+                            .into_iter()
+                            .chain(extra.iter().map(|f| f.to_string()))
+                            .collect(),
                             session: None,
                         },
                         Msg::Submit { .. } => {
@@ -1315,6 +1343,21 @@ async fn broker_jobs_are_never_sent_to_a_coordinator_without_isolation() {
     );
     // Through the idempotent path too.
     assert!(c.submit_with_id(j, Some("k".into())).await.is_err());
+    // Knowing `broker` is not knowing `microvm` (ADR 0005): a 1.3.0-like
+    // coordinator has the first feature only.
+    let (addr3, fp3, submits3, _tmp3) = coordinator_with(&[features::ISOLATION]).await;
+    let mut c3 = Client::connect(&addr3.to_string(), &fp3, "token")
+        .await
+        .unwrap();
+    let mut vm = j_microvm();
+    let e = c3.submit(vm.clone()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("isolation tiers"), "{e:#}");
+    vm.isolation = computemesh::isolation::Isolation::Broker;
+    assert!(c3.submit(vm.clone()).await.is_err(), "workspace_copy sent");
+    vm.workspace_copy = None;
+    assert_eq!(submits3.load(std::sync::atomic::Ordering::SeqCst), 0);
+    c3.submit(vm).await.unwrap();
+    assert_eq!(submits3.load(std::sync::atomic::Ordering::SeqCst), 1);
     // Services likewise: an older coordinator would run each replica once.
     let mut s = job("true", 1);
     s.service = Some(computemesh::protocol::ServiceSpec {

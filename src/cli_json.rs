@@ -119,6 +119,26 @@ pub struct Worker {
     /// jobs whose policy digest matches can run on it); `null`: native
     /// execution only.
     pub broker: Option<BrokerOut>,
+    /// Proposal (ADR 0005): the isolation tiers of that broker; `null`: no
+    /// broker, or a worker that does not report them.
+    pub isolation: Option<TiersOut>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TiersOut {
+    /// What `--isolation` can ask of this worker besides `native`.
+    pub tiers: Vec<String>,
+    pub policy_digest: String,
+    pub unavailable: Vec<TierUnavailableOut>,
+    /// `usable`, `no_access`, `absent`, `unsupported_os`; `null` if the
+    /// broker does not say.
+    pub kvm: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TierUnavailableOut {
+    pub tier: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,6 +381,19 @@ impl From<&WorkerView> for Worker {
                 contract: b.contract.clone(),
                 policy_digest: b.policy_digest.clone(),
             }),
+            isolation: w.info.tiers.as_ref().map(|t| TiersOut {
+                tiers: t.offered.clone(),
+                policy_digest: t.policy_digest.clone(),
+                unavailable: t
+                    .unavailable
+                    .iter()
+                    .map(|u| TierUnavailableOut {
+                        tier: u.tier.clone(),
+                        reason: u.reason.clone(),
+                    })
+                    .collect(),
+                kvm: t.kvm.clone(),
+            }),
             token: w.token.as_ref().map(|t| TokenOut {
                 id: t.id.clone(),
                 name: t.name.clone(),
@@ -466,6 +499,7 @@ mod tests {
                 tags: vec!["cuda".into(), "llama.cpp".into()],
                 features: vec![],
                 broker: None,
+                tiers: None,
                 gpus: vec![GpuInfo {
                     index: 0,
                     name: "RTX 4090".into(),

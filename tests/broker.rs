@@ -59,6 +59,7 @@ fn node_named(name: &str) -> NodeInfo {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     }
 }
 

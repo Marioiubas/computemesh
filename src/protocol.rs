@@ -92,6 +92,13 @@ pub mod features {
     /// drop the fields and run the job natively, so clients refuse to send
     /// them to it.
     pub const ISOLATION: &str = "isolation";
+    /// Proposal (ADR 0005): the `container` and `microvm` tiers and
+    /// `JobSpec.workspace_copy`. From a coordinator: it places such a job
+    /// only on a worker whose `NodeInfo.tiers` offers exactly that tier. One
+    /// without it cannot read the job, so clients refuse to send it. From a
+    /// worker: it can read such a task and never runs it in another tier;
+    /// none is ever placed on a worker without it.
+    pub const ISOLATION_TIERS: &str = "isolation_tiers";
 
     /// Everything this build's coordinator supports.
     pub const ALL: &[&str] = &[
@@ -104,6 +111,7 @@ pub mod features {
         DEPENDENCIES,
         SERVICES,
         ISOLATION,
+        ISOLATION_TIERS,
     ];
 }
 
@@ -192,6 +200,10 @@ pub struct NodeInfo {
     /// (`broker capabilities`). Absent: the worker runs no broker jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broker: Option<crate::isolation::BrokerInfo>,
+    /// Proposal (ADR 0005): every isolation tier of that broker and why the
+    /// others are unavailable (only with [`features::ISOLATION_TIERS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiers: Option<crate::isolation::HostTiers>,
 }
 
 impl NodeInfo {
@@ -258,6 +270,13 @@ impl NodeInfo {
         if self.broker.as_ref().is_some_and(|b| !b.usable()) {
             self.broker = None;
             changed.push("unusable broker claim dropped".into());
+        }
+        if self.tiers.as_ref().is_some_and(|t| !t.usable()) {
+            self.tiers = None;
+            changed.push("unusable isolation tiers claim dropped".into());
+        }
+        if let Some(t) = &mut self.tiers {
+            t.sanitize();
         }
         (!changed.is_empty()).then(|| changed.join(", "))
     }
@@ -404,9 +423,14 @@ pub struct JobSpec {
     )]
     pub isolation: crate::isolation::Isolation,
     /// 1.3: what a `broker` job's tasks may use from the worker host's
-    /// broker policy (required for `broker`, refused otherwise).
+    /// broker policy (required for every tier but `native`, refused there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broker: Option<crate::isolation::BrokerGrants>,
+    /// Proposal (ADR 0005): the job knows its tasks run on a copy of their
+    /// workspace and only the files `collect` names come back. Required for
+    /// `microvm`, refused otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_copy: Option<crate::isolation::WorkspaceCopy>,
 }
 
 /// Most replicas one service may have.
@@ -642,6 +666,9 @@ pub struct TaskSpec {
     /// 1.3: the job's broker grants (for `broker`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broker: Option<crate::isolation::BrokerGrants>,
+    /// Proposal (ADR 0005): from the job (for `microvm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_copy: Option<crate::isolation::WorkspaceCopy>,
 }
 
 impl TaskSpec {
@@ -1225,6 +1252,7 @@ mod tests {
             gpus: vec![],
             cpu_model: None,
             broker: None,
+            tiers: None,
         };
         let what = n.sanitize_claims(32).expect("changes reported");
         assert!(what.contains("slots"), "{what}");
@@ -1283,6 +1311,7 @@ mod tests {
             service: None,
             isolation: Default::default(),
             broker: None,
+            workspace_copy: None,
         }
     }
 

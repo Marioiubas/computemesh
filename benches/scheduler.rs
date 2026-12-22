@@ -43,6 +43,7 @@ fn node(i: u64) -> NodeInfo {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     }
 }
 
@@ -71,6 +72,7 @@ fn job(tasks: i64) -> JobSpec {
         service: None,
         isolation: Default::default(),
         broker: None,
+        workspace_copy: None,
     }
 }
 

@@ -19,6 +19,10 @@
 //! The process sandbox shares the host kernel. It does not make hostile
 //! multi-tenant code safe, and it does not isolate GPUs: broker jobs cannot
 //! reserve them.
+//!
+//! `container` and `microvm` (proposal, ADR 0005) are further tiers of the
+//! same broker. A job gets exactly the tier it names or waits; see [`tiers`].
+//! No released Sandbox offers either.
 
 use crate::protocol::{Lease, TaskResult, TaskSpec};
 use serde::{Deserialize, Serialize};
@@ -26,6 +30,8 @@ use std::path::{Path, PathBuf};
 
 pub mod lease;
 pub use lease::{BrokerFeatures, Fencing, LeaseBook};
+pub mod tiers;
+pub use tiers::{HostTiers, WorkspaceCopy};
 
 /// The broker contract this build speaks.
 pub const BROKER_CONTRACT: &str = "broker.exec/v1";
@@ -43,8 +49,14 @@ pub enum Isolation {
     /// A process of the worker's user (trusted workloads only).
     #[default]
     Native,
-    /// Sandbox's `broker exec`.
+    /// Sandbox's `broker exec`: an OS process sandbox.
     Broker,
+    /// `broker exec` in a container with its own user-space kernel
+    /// (proposal, ADR 0005).
+    Container,
+    /// `broker exec` in a virtual machine, on a copy of the workspace
+    /// (proposal, ADR 0005).
+    Microvm,
 }
 
 impl Isolation {
@@ -55,6 +67,16 @@ impl Isolation {
         match self {
             Isolation::Native => "native",
             Isolation::Broker => "broker",
+            Isolation::Container => "container",
+            Isolation::Microvm => "microvm",
+        }
+    }
+    /// A tier only a coordinator and worker with the `isolation_tiers`
+    /// feature know.
+    pub fn needs_tiers(self) -> bool {
+        match self {
+            Isolation::Native | Isolation::Broker => false,
+            Isolation::Container | Isolation::Microvm => true,
         }
     }
 }
@@ -144,9 +166,58 @@ impl BrokerInfo {
     }
 }
 
+/// What a broker said it runs, in the two shapes a worker reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probed {
+    /// `NodeInfo.broker`: only if the `broker` tier itself runs here, which
+    /// is what a coordinator of any age takes this field to mean.
+    pub broker: Option<BrokerInfo>,
+    /// `NodeInfo.tiers`.
+    pub tiers: HostTiers,
+}
+
 /// Ask the broker at `bin` what it can run (`broker capabilities --json`):
-/// it must speak this contract and run the `broker` tier now.
-pub fn probe(bin: &Path) -> anyhow::Result<BrokerInfo> {
+/// it must speak this contract and run at least one tier now.
+pub fn probe(bin: &Path) -> anyhow::Result<Probed> {
+    let out = capabilities_command(bin)
+        .output()
+        .map_err(|e| anyhow::anyhow!("cannot run {}: {e}", bin.display()))?;
+    parse_capabilities(bin, &out)
+}
+
+/// Longest the check before a task may take.
+#[cfg(unix)]
+const RECHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Asks the broker again, just before a `tier` task starts, whether it still
+/// runs exactly that tier under that policy: what the worker reported when
+/// it connected may be hours old (a lost `/dev/kvm`, an edited policy).
+#[cfg(unix)]
+async fn recheck(bin: &Path, tier: Isolation, policy_digest: &str) -> anyhow::Result<()> {
+    let mut cmd = tokio::process::Command::from(capabilities_command(bin));
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(RECHECK_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("{} capabilities did not answer", bin.display()))?
+        .map_err(|e| anyhow::anyhow!("cannot run {}: {e}", bin.display()))?;
+    let now = parse_capabilities(bin, &out)?.tiers;
+    if !now.offers(tier) {
+        anyhow::bail!(
+            "this worker's broker does not run {} now ({})",
+            tier.as_str(),
+            tiers::describe(&now)
+        );
+    }
+    if now.policy_digest != policy_digest {
+        anyhow::bail!(
+            "this worker's broker policy is now {}, not the job's {policy_digest}",
+            now.policy_digest
+        );
+    }
+    Ok(())
+}
+
+fn capabilities_command(bin: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
     cmd.args(["capabilities", "--json"])
         .stdin(std::process::Stdio::null());
@@ -157,9 +228,10 @@ pub fn probe(bin: &Path) -> anyhow::Result<BrokerInfo> {
             cmd.env_remove(&k);
         }
     }
-    let out = cmd
-        .output()
-        .map_err(|e| anyhow::anyhow!("cannot run {}: {e}", bin.display()))?;
+    cmd
+}
+
+fn parse_capabilities(bin: &Path, out: &std::process::Output) -> anyhow::Result<Probed> {
     if !out.status.success() {
         anyhow::bail!(
             "{} capabilities failed ({}): {}",
@@ -181,30 +253,40 @@ pub fn probe(bin: &Path) -> anyhow::Result<BrokerInfo> {
             bin.display()
         );
     }
-    if !has("isolation", "broker") {
+    let fencing = has("features", "fencing/v1");
+    let features = BrokerFeatures {
+        fencing,
+        // A lease needs a fence.
+        leases: fencing && has("features", "leases/v1"),
+    };
+    let tiers = HostTiers::from_capabilities(&v, features);
+    if tiers.offered.is_empty() {
+        let why: Vec<String> = tiers
+            .unavailable
+            .iter()
+            .map(|u| format!("{}: {}", u.tier, u.reason))
+            .collect();
         anyhow::bail!(
-            "the broker at {} cannot run sandboxed workloads now (a required layer is missing: see `broker doctor`)",
-            bin.display()
+            "the broker at {} cannot run sandboxed workloads now ({}: see `broker doctor`)",
+            bin.display(),
+            if why.is_empty() {
+                "a required layer is missing".into()
+            } else {
+                why.join("; ")
+            }
         );
     }
-    let fencing = has("features", "fencing/v1");
-    let info = BrokerInfo {
-        contract: BROKER_CONTRACT.into(),
-        policy_digest: v
-            .get("policy_digest")
-            .and_then(|d| d.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        features: BrokerFeatures {
-            fencing,
-            // A lease needs a fence.
-            leases: fencing && has("features", "leases/v1"),
-        },
-    };
-    if !info.usable() {
+    if !tiers.usable() {
         anyhow::bail!("the broker at {} reported no policy digest", bin.display());
     }
-    Ok(info)
+    Ok(Probed {
+        broker: tiers.offers(Isolation::Broker).then(|| BrokerInfo {
+            contract: tiers.contract.clone(),
+            policy_digest: tiers.policy_digest.clone(),
+            features,
+        }),
+        tiers,
+    })
 }
 
 /// Bounds of a `broker.exec/v1` request (Sandbox's `execspec::bounds`).
@@ -336,7 +418,9 @@ pub fn not_after(task: &TaskSpec, now: i64) -> i64 {
 /// broker's audit rows and the coordinator's records correlate; the task's
 /// environment goes to the sandbox through the request, never through the
 /// broker CLI's own. `fencing` adds `fence` and `lease_expires_at` (only
-/// those the broker advertised, see [`lease::fencing`]).
+/// those the broker advertised, see [`lease::fencing`]). `outputs` are the
+/// files a copied workspace gives back ([`tiers::declared_outputs`]); the
+/// other tiers run in the workspace itself and declare none.
 pub fn request(
     task: &TaskSpec,
     grants: &BrokerGrants,
@@ -344,6 +428,7 @@ pub fn request(
     worker: &str,
     now: i64,
     fencing: Fencing,
+    outputs: &[String],
 ) -> serde_json::Value {
     let mut env: serde_json::Map<String, serde_json::Value> = task
         .env
@@ -370,12 +455,19 @@ pub fn request(
         "network": grants.network,
         "credentials": grants.credentials,
         "mcp_servers": grants.mcp_servers,
-        "isolation": "broker",
+        "isolation": task.isolation.as_str(),
         "policy_digest": grants.policy_digest,
         "not_after": not_after(task, now),
     });
     if let Some(t) = task.timeout_secs {
         req["limits"] = serde_json::json!({ "wall_secs": t });
+    }
+    if let Some(c) = &task.workspace_copy {
+        req["workspace_copy"] = serde_json::json!(c);
+        req["outputs"] = outputs
+            .iter()
+            .map(|p| serde_json::json!({ "path": p }))
+            .collect();
     }
     if let Some(f) = fencing.fence {
         req["fence"] = f.into();
@@ -480,6 +572,10 @@ pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
                 .to_string()
         } else if reason == "superseded" {
             " (a newer attempt of this task holds the broker's fence)".to_string()
+        } else if reason == "workspace_too_large" {
+            " (the task's inputs exceed the largest workspace the job allows to be copied: \
+             submit with a larger --workspace-max)"
+                .to_string()
         } else if state == "expired" {
             format!(
                 " (a broker task without --timeout is ended after {} hours)",
@@ -490,6 +586,41 @@ pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
         };
         r.error = Some(format!(
             "broker: {state}: {reason}: {msg}{signal}{session}{hint}"
+        ));
+    }
+}
+
+/// A copied workspace is only worth its declared outputs: a success that
+/// does not list every one of them is a failure, whatever is in the
+/// directory (an input of the same name would otherwise be collected in its
+/// place).
+#[cfg(unix)]
+fn require_outputs(r: &mut TaskResult, result_file: &Path, outputs: &[String]) {
+    if !r.success {
+        return;
+    }
+    let v = std::fs::read(result_file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .unwrap_or_default();
+    let returned = |p: &str| {
+        v.get("outputs")
+            .and_then(|o| o.as_array())
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|e| e.get("path").and_then(|x| x.as_str()) == Some(p))
+            })
+    };
+    let missing: Vec<&str> = outputs
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !returned(p))
+        .collect();
+    if !missing.is_empty() {
+        r.success = false;
+        r.error = Some(format!(
+            "the broker returned no {} from the copied workspace (named by --collect)",
+            missing.join(", ")
         ));
     }
 }
@@ -513,6 +644,29 @@ pub async fn run(
     let Some(grants) = &task.broker else {
         return fail("failed to start: a broker task without broker grants".into());
     };
+    // The coordinator checked both at submit; a worker never sends a request
+    // whose lost files nobody was told about.
+    if let Err(e) = tiers::check_submit(
+        task.isolation,
+        task.workspace_copy.as_ref(),
+        &task.collect,
+        &grants.mcp_servers,
+    ) {
+        return fail(format!("failed to start: {e}"));
+    }
+    let outputs = match task.isolation {
+        Isolation::Microvm => match tiers::declared_outputs(&task.collect) {
+            Ok(o) => o,
+            Err(e) => return fail(format!("failed to start: {e}")),
+        },
+        _ => Vec::new(),
+    };
+    if task.isolation.needs_tiers() {
+        // Exactly the tier asked for, or nothing.
+        if let Err(e) = recheck(bin, task.isolation, &grants.policy_digest).await {
+            return fail(format!("failed to start: {e:#}"));
+        }
+    }
     let dir = control_dir(ws);
     let made = {
         use std::os::unix::fs::DirBuilderExt;
@@ -561,8 +715,10 @@ pub async fn run(
         }
         _ => None,
     };
-    let body = serde_json::to_vec(&request(task, grants, &ws, &worker, issued, fencing))
-        .unwrap_or_default();
+    let body = serde_json::to_vec(&request(
+        task, grants, &ws, &worker, issued, fencing, &outputs,
+    ))
+    .unwrap_or_default();
     if let Err(e) = std::fs::write(&req_file, body) {
         let _ = std::fs::remove_dir_all(&dir);
         return fail(format!(
@@ -592,6 +748,7 @@ pub async fn run(
         r.success = false;
     } else {
         apply_result(&mut r, &res_file);
+        require_outputs(&mut r, &res_file, &outputs);
     }
     let _ = std::fs::remove_dir_all(&dir);
     r
@@ -599,3 +756,5 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tiers_tests;

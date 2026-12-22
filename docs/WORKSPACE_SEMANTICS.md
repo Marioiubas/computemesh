@@ -61,6 +61,12 @@ earlier attempt wrote is visible to the next one.
    `--cache-max-bytes` (default 50 GiB) must hold the outputs of the
    tasks running at once plus their inputs; the default output limit is
    chosen below the default cache size.
+   *Proposal, not in 1.3.0:* an `--isolation microvm` task runs on a
+   **copy** of the workspace. Only the files `--collect` names come back,
+   and only if it exited 0; everything else it writes is discarded. Globs
+   and directories are therefore refused at submit, and a named file that
+   does not come back fails the task
+   ([ADR 0005](decisions/0005-isolation-tiers.md)).
 6. **Upload.** The worker asks the hub which blobs it lacks, uploads those
    and then the manifest, all as candidates of lease `L`, and reports the
    manifest digest in its result. Outputs identical to the task's own

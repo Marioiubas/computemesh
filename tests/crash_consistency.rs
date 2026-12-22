@@ -29,6 +29,7 @@ fn node(name: &str, slots: u32) -> NodeInfo {
         gpus: vec![],
         cpu_model: None,
         broker: None,
+        tiers: None,
     }
 }
 
@@ -186,6 +187,7 @@ async fn service_restarts_stay_consistent_across_coordinator_crashes() {
         inputs_from: vec![],
         isolation: Default::default(),
         broker: None,
+        workspace_copy: None,
     };
     // Pending: the only worker has 1 slot.
     let (id, _) = c.submit(spec).await.unwrap();

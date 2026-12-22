@@ -76,6 +76,14 @@ impl GlobPattern {
         &self.src
     }
 
+    /// No metacharacters: the pattern matches exactly one path, its own text.
+    pub fn is_literal(&self) -> bool {
+        self.segs.iter().all(|s| match s {
+            Seg::DoubleStar => false,
+            Seg::Toks(t) => t.iter().all(|t| matches!(t, Tok::Lit(_))),
+        })
+    }
+
     /// Does the pattern match this path?
     pub fn matches(&self, path: &RelPath) -> bool {
         let comps: Vec<&str> = path.components().collect();

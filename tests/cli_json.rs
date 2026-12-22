@@ -45,6 +45,7 @@ async fn mesh_with_worker() -> (Mesh, JoinHandle<anyhow::Result<()>>) {
         gpus: vec![],
         cpu_model: Some("Test CPU".into()),
         broker: None,
+        tiers: None,
     };
     let mut cfg = WorkerConfig::new(m.addr.to_string(), &m.fp, &m.creds.worker_token, info);
     cfg.heartbeat = Duration::from_millis(100);

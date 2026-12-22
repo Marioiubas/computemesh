@@ -8,7 +8,7 @@ use computemesh::cli_json::{self as out, Envelope};
 use computemesh::client::{Client, ServerError};
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
 use computemesh::gpu;
-use computemesh::isolation::{BrokerGrants, Isolation};
+use computemesh::isolation::{BrokerGrants, Isolation, WorkspaceCopy};
 use computemesh::protocol::{
     features, generate_token, JobSpec, JobView, WorkerView, MAX_REQUEST_ID,
 };
@@ -81,6 +81,8 @@ struct Conn {
 enum IsolationArg {
     Native,
     Broker,
+    Container,
+    Microvm,
 }
 
 impl From<IsolationArg> for Isolation {
@@ -88,6 +90,8 @@ impl From<IsolationArg> for Isolation {
         match a {
             IsolationArg::Native => Isolation::Native,
             IsolationArg::Broker => Isolation::Broker,
+            IsolationArg::Container => Isolation::Container,
+            IsolationArg::Microvm => Isolation::Microvm,
         }
     }
 }
@@ -271,7 +275,10 @@ enum Cmd {
         require_tags: Vec<String>,
         /// Where tasks run: `native` (the worker's user; trusted work) or
         /// `broker` (Sandbox's process sandbox, brokered egress and
-        /// credentials). A broker job waits for a worker that offers it.
+        /// credentials). `container` and `microvm` are proposed tiers that
+        /// no released Sandbox offers. A job runs in exactly the tier named:
+        /// it waits for a worker that offers it. `microvm` runs on a copy of
+        /// the workspace and returns only the files --collect names.
         /// A broker task without --timeout is ended after 24 hours.
         #[arg(long, value_enum, default_value = "native")]
         isolation: IsolationArg,
@@ -279,6 +286,14 @@ enum Cmd {
         /// `broker capabilities` on the workers; needed with --isolation broker).
         #[arg(long, value_name = "sha256:…")]
         broker_policy: Option<String>,
+        /// microvm: room for what a task writes, e.g. 2G (16M to 64G;
+        /// default 512M).
+        #[arg(long, value_name = "BYTES", value_parser = parse_bytes)]
+        workspace_scratch: Option<u64>,
+        /// microvm: largest workspace (inputs) to copy, e.g. 4G (at most
+        /// 64G; default 1G). A larger one is refused, not cut short.
+        #[arg(long, value_name = "BYTES", value_parser = parse_bytes)]
+        workspace_max: Option<u64>,
         /// Egress entry id of the broker policy the tasks may use (repeatable).
         #[arg(long = "broker-network", value_name = "ID")]
         broker_network: Vec<String>,
@@ -818,6 +833,8 @@ async fn run(cli: Cli) -> Result<i32> {
             require_tags,
             isolation,
             broker_policy,
+            workspace_scratch,
+            workspace_max,
             broker_network,
             broker_credentials,
             broker_mcp,
@@ -876,7 +893,25 @@ async fn run(cli: Cli) -> Result<i32> {
                     credentials: broker_credentials,
                     mcp_servers: broker_mcp,
                 }),
+                workspace_copy: (matches!(isolation, IsolationArg::Microvm)
+                    || workspace_scratch.is_some()
+                    || workspace_max.is_some())
+                .then_some(WorkspaceCopy {
+                    scratch_bytes: workspace_scratch,
+                    max_bytes: workspace_max,
+                }),
             };
+            // Before anything is uploaded; the coordinator checks it again.
+            computemesh::isolation::tiers::check_submit(
+                job.isolation,
+                job.workspace_copy.as_ref(),
+                &job.collect,
+                job.broker
+                    .as_ref()
+                    .map(|g| g.mcp_servers.as_slice())
+                    .unwrap_or_default(),
+            )
+            .map_err(anyhow::Error::msg)?;
             let mut job = job;
             if vram > 0 && gpus == 0 {
                 bail!("--vram is the VRAM each assigned GPU must have; it needs --gpus");
@@ -888,7 +923,11 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             if !job.isolation.is_native() || job.broker.is_some() {
                 // An older coordinator would drop these and run natively.
-                connect(&conn).await?.require_isolation()?;
+                let c = connect(&conn).await?;
+                c.require_isolation()?;
+                if job.isolation.needs_tiers() {
+                    c.require_isolation_tiers()?;
+                }
             }
             if let Some(r) = &request_id {
                 if r.is_empty() || r.len() > MAX_REQUEST_ID {
@@ -1046,6 +1085,15 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                     if let Some(b) = &w.info.broker {
                         println!("       broker isolation, policy {}", b.policy_digest);
+                    }
+                    if let Some(t) = &w.info.tiers {
+                        if w.info.broker.is_none() {
+                            println!("       broker policy {}", t.policy_digest);
+                        }
+                        println!("       {}", computemesh::isolation::tiers::describe(t));
+                        for u in t.unavailable.iter().filter(|_| hardware) {
+                            println!("       {} unavailable: {}", u.tier, u.reason);
+                        }
                     }
                 }
             }
@@ -1474,6 +1522,7 @@ async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
                 inputs_from: vec![],
                 isolation: Default::default(),
                 broker: None,
+                workspace_copy: None,
                 service: Some(service),
             };
             let mut client = connect(&conn).await?;

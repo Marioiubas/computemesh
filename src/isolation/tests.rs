@@ -35,6 +35,7 @@ fn node(name: &str, broker: Option<&str>) -> NodeInfo {
             policy_digest: d.into(),
             features: BrokerFeatures::default(),
         }),
+        tiers: None,
     }
 }
 
@@ -161,7 +162,15 @@ fn unusable_broker_claims_are_dropped() {
 fn the_request_matches_the_contract_fixture() {
     let t = task();
     let ws = std::path::Path::new("/var/cmesh/workspaces/job-1/task-0/lease-1");
-    let req = request(&t, &grants(), ws, "worker one", now(), Fencing::default());
+    let req = request(
+        &t,
+        &grants(),
+        ws,
+        "worker one",
+        now(),
+        Fencing::default(),
+        &[],
+    );
     let fixture: serde_json::Value = serde_json::from_str(REQUEST).unwrap();
     let keys = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
         v.as_object().unwrap().keys().cloned().collect()
@@ -204,14 +213,14 @@ fn fence_and_lease_are_added_only_when_decided() {
     let t = task();
     let ws = std::path::Path::new("/var/cmesh/workspaces/job-1/task-0/lease-1");
     let now = 1_800_000_000;
-    let plain = request(&t, &grants(), ws, "w", now, Fencing::default());
+    let plain = request(&t, &grants(), ws, "w", now, Fencing::default(), &[]);
     assert!(plain.get("fence").is_none() && plain.get("lease_expires_at").is_none());
     let both = BrokerFeatures {
         fencing: true,
         leases: true,
     };
     let (f, _) = lease::fencing(t.lease, both, now, not_after(&t, now), Some(8)).unwrap();
-    let fenced = request(&t, &grants(), ws, "w", now, f);
+    let fenced = request(&t, &grants(), ws, "w", now, f, &[]);
     assert_eq!(fenced["fence"], t.lease);
     assert_eq!(fenced["lease_expires_at"], now + 8);
     assert_eq!(fenced["not_after"], now + UNTIMED_WINDOW_SECS as i64 + 300);
@@ -326,6 +335,7 @@ fn the_probe_reads_capabilities_and_fails_closed() {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
+    let probe = |p: &std::path::Path| super::probe(p).map(|p| p.broker.expect("runs broker"));
     let info = probe(&fake("ok", CAPS)).unwrap();
     assert_eq!(info.policy_digest, DIGEST);
     // The published fixture advertises no features: nothing new is sent.

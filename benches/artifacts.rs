@@ -170,6 +170,7 @@ async fn mesh(workers: usize, slots: u32) -> Mesh {
             gpus: vec![],
             cpu_model: None,
             broker: None,
+            tiers: None,
         };
         let mut cfg = WorkerConfig::new(&addr, &fp, &creds.worker_token, info);
         cfg.state_dir = Some(wdir.path().to_path_buf());
@@ -218,6 +219,7 @@ fn job(command: &str, tasks: i64, inputs: Option<Digest>, collect: &[&str]) -> J
         service: None,
         isolation: Default::default(),
         broker: None,
+        workspace_copy: None,
     }
 }
 

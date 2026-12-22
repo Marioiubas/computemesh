@@ -372,7 +372,11 @@ ComputeMesh 1.x deliberately does **not** provide:
   isolation instead: its tasks run under Sandbox's `broker` (an OS sandbox
   with brokered egress and credentials) on workers that offer it, and
   never natively ([ADR 0003](decisions/0003-execution-backends.md)). That
-  sandbox shares the host kernel and does not isolate GPUs.
+  sandbox shares the host kernel and does not isolate GPUs. A proposal
+  ([ADR 0005](decisions/0005-isolation-tiers.md), not in 1.3.0) adds the
+  tiers `container` and `microvm`. No released Sandbox offers them, and
+  ComputeMesh makes no claim about their strength. Which tiers a worker
+  offers is the worker's own claim, like its tags.
 * **Multi-tenant isolation.** All admins share one namespace: anyone with
   the admin token can see, and cancel, every job and its output.
 * **Resource enforcement.** `--mem` and `--cpus` are scheduling

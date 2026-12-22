@@ -15,6 +15,24 @@ never quietly runs the work with weaker protection.
 | Services under `--isolation broker` | Refused at submit | Refused at submit | Refused at submit |
 | GPUs under `--isolation broker` | Refused at submit (the sandbox does not isolate GPUs) | Refused at submit | Refused at submit |
 
+### Isolation tiers beyond `broker` (proposal, not in 1.3.0)
+
+`--isolation container` and `--isolation microvm` name two further Sandbox
+tiers ([ADR 0005](decisions/0005-isolation-tiers.md)). **No released Sandbox
+offers either**, so today such a job waits. `cmesh status --hardware` shows
+what each worker's broker offers, its KVM state, and why the rest is
+unavailable.
+
+| | `broker` | `container` | `microvm` |
+|---|---|---|---|
+| Needs | Linux or macOS | What the broker reports | KVM usable by the worker's user |
+| Task runs in | The workspace itself | The workspace itself | A copy of it |
+| `--collect` | Patterns | Patterns | Exact file paths only |
+| MCP servers | Yes | As the broker accepts | Refused at submit |
+
+A job runs in exactly the tier it names. When no worker offers it, the job
+waits with the reason. It never runs in a weaker tier, nor in a stronger one.
+
 ### Broker jobs never fall back to native execution
 
 A broker job runs only on a worker whose broker serves the job's policy
