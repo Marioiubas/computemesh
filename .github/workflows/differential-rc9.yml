@@ -1,0 +1,106 @@
+name: Differential harness (1.3.0-rc.9)
+
+# Runs tests/differential-rc9 against the frozen, checksummed rc.9 Linux package (never a local build) and keeps a
+# complete artifact bundle for every scenario, whether it passed or failed. See tests/differential-rc9/README.md.
+
+on:
+  pull_request:
+    paths:
+      - "tests/differential-rc9/**"
+      - ".github/workflows/differential-rc9.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  differential:
+    name: rc.9 differential (${{ matrix.scenario }})
+    # The oldest supported runner, which the Linux package is built on.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      # Every scenario runs and keeps its bundle, whichever fails.
+      fail-fast: false
+      matrix:
+        scenario:
+          - cancel-running
+          - worker-kill
+          - stale-partition
+          - worker-stop
+          - publish-restart
+          - worker-loss-bound
+          - cancel-then-worker-kill
+          - service-replica-exit
+          - service-worker-kill
+          - service-coordinator-kill-before-commit
+          - service-coordinator-kill-after-commit
+          - service-coordinator-kill-before-start
+          - service-worker-kill-before-start
+          - service-worker-kill-while-committing
+          - service-commit-fails
+          - service-start-fails
+          - service-stop-during-backoff
+          - service-two-replicas-backoff
+          - service-stop-while-running
+    steps:
+      # The pull request's own head, not the merge commit, so the recorded harness revision is a real commit; full
+      # history, for the evidence commit the package is checked against.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      # Runs per scenario and retention: the head commit's trailers `Differential-Runs: N` (1 to 20, default 1) and
+      # `Differential-Milestone: true` (90 days instead of 30).
+      - name: Campaign settings
+        id: settings
+        run: |
+          trailer() { git log -1 --format="%(trailers:key=$1,valueonly)" | head -1 | tr -d ' '; }
+          runs=$(trailer Differential-Runs)
+          case "$runs" in ''|*[!0-9]*) runs=1 ;; esac
+          if [ "$runs" -lt 1 ] || [ "$runs" -gt 20 ]; then
+            echo "::error::Differential-Runs must be 1 to 20, got $runs"
+            exit 1
+          fi
+          days=30
+          if [ "$(trailer Differential-Milestone)" = true ]; then days=90; fi
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+          echo "days=$days" >> "$GITHUB_OUTPUT"
+          echo "runs=$runs days=$days"
+      - name: Check the harness's own bound
+        run: python3 tests/differential-rc9/test_harness.py
+      - name: Fetch and check the frozen package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tests/differential-rc9/fetch-candidate.sh "$RUNNER_TEMP/candidate"
+      - name: Run the scenario
+        id: harness
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/differential"
+          mkdir -p "$out"
+          echo "out=$out" >> "$GITHUB_OUTPUT"
+          # Logged outside $out: on exit run.sh kills every process whose command line names a file under it.
+          tests/differential-rc9/run.sh "$RUNNER_TEMP/candidate" "$out" \
+            "${{ matrix.scenario }}:${{ steps.settings.outputs.runs }}" 2>&1 | tee "$RUNNER_TEMP/output.txt"
+      - name: Complete the bundle
+        if: always() && steps.harness.outputs.out != ''
+        run: |
+          cp "$RUNNER_TEMP/output.txt" "${{ steps.harness.outputs.out }}/output.txt"
+          tests/differential-rc9/ci-bundle.sh "${{ steps.harness.outputs.out }}" "${{ steps.harness.outcome }}" \
+            "${{ matrix.scenario }}" "${{ steps.settings.outputs.runs }}" "${{ steps.settings.outputs.days }}"
+      - name: Upload the bundle
+        if: always() && steps.harness.outputs.out != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-rc9-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}
+          path: ${{ steps.harness.outputs.out }}
+          # Significant counterexamples are archived separately, in Chronos.
+          retention-days: ${{ steps.settings.outputs.days }}
+          if-no-files-found: error
+      # A run the harness could not finish, or whose fault missed its window, must be seen; the bundle is kept above.
+      - name: Every run must have exercised its scenario
+        run: |
+          cd "$RUNNER_TEMP/differential/${{ matrix.scenario }}"
+          grep -H . run-*/status
+          ! grep -Lx success run-*/status | grep .
