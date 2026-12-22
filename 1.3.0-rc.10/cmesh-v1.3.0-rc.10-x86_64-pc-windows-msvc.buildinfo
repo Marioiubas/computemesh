@@ -1,0 +1,19 @@
+name: cmesh-v1.3.0-rc.10-x86_64-pc-windows-msvc
+commit: 018cb4058e3af4fc0484c27a0a477e787154441c
+version: 1.3.0-rc.10
+target: x86_64-pc-windows-msvc
+source_date_epoch: 1797910966
+cargo_lock_sha256: 024a2325848f7fcbf6608eab7786b64f883383c220124371f319bc53f1a972ea
+rustflags: --remap-path-prefix=<checkout>=/build/computemesh --remap-path-prefix=<cargo-home>=/cargo -C link-arg=/Brepro
+binary_sha256: e39c3c10f60aeb04f076e6e185cdc0a842af509977725a078357e88bd342aa47
+rustc:
+  rustc 1.96.0 (ac68faa20 2026-05-25)
+  binary: rustc
+  commit-hash: ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96
+  commit-date: 2026-05-25
+  host: x86_64-pc-windows-msvc
+  release: 1.96.0
+  LLVM version: 22.1.2
+cargo: cargo 1.96.0 (30a34c682 2026-05-25)
+host: MINGW64_NT-10.0-26100 3.6.12-d25c02bd.x86_64 x86_64
+runner_image: win25-vs2026 20261213.340.1
