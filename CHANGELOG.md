@@ -8,6 +8,18 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A cancel that could not be saved no longer survives a restart in part.**
+  If storage refused writes while a job was cancelled, `cmesh cancel` said
+  `accepted but not persisted`, as documented, but once storage worked again
+  the tasks that had been running were saved as cancelled. After a
+  coordinator restart the job was back without them: a service had fewer
+  replicas or none, and a batch job finished with tasks missing. They now
+  run again, and a service replica that had started counts a restart. This
+  also repairs jobs left like that by 1.4.0 or earlier, at the first start
+  of the new version, unless they have finished since.
+
 ## [1.4.0] - 2026-12-22
 
 A small release: it shows how a job is isolated and helps keep credentials

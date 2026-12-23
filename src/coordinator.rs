@@ -1021,7 +1021,7 @@ async fn held_dispatches(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<He
                         sched, finished, ..
                     } = &mut *st;
                     if let Some(j) = sched.job(job) {
-                        ops.push(persist::task_op(j, slot));
+                        ops.push(persist::unstarted_task_op(j, slot));
                         if finished.check(j, &mut ops) {
                             done.push(job);
                         }
@@ -1578,7 +1578,11 @@ async fn serve_worker(
                         sched, finished, ..
                     } = &mut *st;
                     if let Some(j) = sched.job(job) {
-                        ops.push(persist::task_op(j, slot));
+                        ops.push(if decided.started == Some(false) {
+                            persist::unstarted_task_op(j, slot)
+                        } else {
+                            persist::task_op(j, slot)
+                        });
                         if j.is_finished() {
                             let v = j.view();
                             info!(
@@ -1609,7 +1613,7 @@ async fn serve_worker(
     let held: Vec<_> = st
         .sched
         .worker(id)
-        .map(|w| w.inflight.keys().copied().collect())
+        .map(|w| w.inflight.iter().map(|(&k, f)| (k, f.unsent)).collect())
         .unwrap_or_default();
     // Its leases are dead: nothing it uploaded can ever be published.
     let dead: Vec<Lease> = st
@@ -1638,9 +1642,13 @@ async fn serve_worker(
         let State {
             sched, finished, ..
         } = &mut *st;
-        for (job, slot) in held {
+        for ((job, slot), unsent) in held {
             if let Some(j) = sched.job(job) {
-                ops.push(persist::task_op(j, slot));
+                ops.push(if unsent {
+                    persist::unstarted_task_op(j, slot)
+                } else {
+                    persist::task_op(j, slot)
+                });
                 if finished.check(j, &mut ops) {
                     done.push(job);
                 }

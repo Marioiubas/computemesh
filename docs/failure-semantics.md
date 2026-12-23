@@ -262,7 +262,12 @@ The coordinator keeps running from memory. Each failed batch is logged.
   (1.0.1+, see above).
 * A `cancel` takes effect immediately and is then committed; if that commit
   fails the client gets `error: accepted but not persisted: …` and the
-  cancel does not survive a restart.
+  cancel does not survive a restart: the job continues, and the tasks the
+  cancel stopped run again. For a service replica that had started, this
+  counts as a restart. Cancel again once storage works to make it last. (Up
+  to 1.4.0 the tasks that were running when the job was cancelled stayed
+  cancelled after the restart. A coordinator that starts on such a state
+  directory runs them again, unless the job has finished since.)
 * A failed task-state write is logged; that task's progress is lost if the
   coordinator restarts.
 * If a job's finish mark fails to commit, the job shows `finished` but
@@ -380,12 +385,13 @@ persisted: it starts at once and, after a crash, runs again.
 - **A restart is counted when it becomes due, not when it starts.** A
   replica's restart is counted at the event that makes it due: its exit
   (`attempts`), the loss of its worker, or a coordinator restart that found
-  it `running` (`losses`). The next start comes later: after the restart
-  backoff, once a worker can take the replica, or never, if the service is
-  stopped first. So while a replica waits to start again, `restarts` already
-  includes that restart, and it keeps it if the service is stopped in the
-  gap. Example: a replica that starts 3 times, exits a 3rd time and is
-  stopped during the backoff shows `restarts` 3.
+  it `running` or stopped by a cancel that was never saved (`losses`). The
+  next start comes later: after the restart backoff, once a worker can take
+  the replica, or never, if the service is stopped first. So while a
+  replica waits to start again, `restarts` already includes that restart,
+  and it keeps it if the service is stopped in the gap. Example: a replica
+  that starts 3 times, exits a 3rd time and is stopped during the backoff
+  shows `restarts` 3.
 - **`restarts` never undercounts.** For every replica, `restarts` is at
   least its starts minus one, however often the coordinator or its workers
   crash. Each start follows a committed record, and every start but the

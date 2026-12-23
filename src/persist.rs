@@ -161,6 +161,38 @@ pub fn task_op(job: &Job, slot: usize) -> Op {
     }
 }
 
+/// [`task_op`] for a dispatch that ended without its process ever starting.
+/// If the job was cancelled meanwhile the task is stored as pending, not
+/// cancelled: should the cancel itself turn out not to be stored, [`restore`]
+/// then starts the replica without counting a restart. With the cancel
+/// stored, a pending task restores as cancelled anyway.
+pub fn unstarted_task_op(job: &Job, slot: usize) -> Op {
+    let mut op = task_op(job, slot);
+    if let Op::UpsertTask { status, .. } = &mut op {
+        if *status == StoredStatus::Cancelled {
+            *status = StoredStatus::Pending;
+        }
+    }
+    op
+}
+
+/// Status to restore a stored task with. Tasks are only ever cancelled with
+/// their job, so a cancelled task in a job without a cancel mark is one that
+/// a cancel stopped whose own commit failed (the client was told so). That
+/// cancel does not survive the restart, so the task was merely interrupted:
+/// like a running one it runs again, and for a service replica that counts
+/// as a restart.
+///
+/// A job with a finish mark is left alone: up to 1.4.0 such a job could
+/// finish with the task still cancelled, and an outcome reported as durable
+/// must not change.
+fn restored_status(stored: StoredStatus, cancelled: bool, finished: bool) -> TaskStatus {
+    match from_stored(stored) {
+        TaskStatus::Cancelled if !cancelled && !finished => TaskStatus::Running,
+        s => s,
+    }
+}
+
 /// Tracks each job's finish mark through two states:
 ///
 /// 1. **sent**: the `MarkFinished` op was queued (so it is written exactly
@@ -240,7 +272,11 @@ pub fn restore(storage: &Storage, epoch: u64) -> Result<(Scheduler, FinishMarks)
             for t in &stored.tasks {
                 tasks.push(RestoredTask {
                     slot: t.slot as usize,
-                    status: from_stored(t.status),
+                    status: restored_status(
+                        t.status,
+                        stored.cancelled,
+                        stored.finished_ms.is_some(),
+                    ),
                     attempts: t.attempts,
                     losses: t.losses,
                     last: t.last::<TaskResult>()?,
@@ -425,6 +461,91 @@ mod tests {
         let v = s.job(1).unwrap().view();
         assert_eq!((v.cancelled, v.finished), (5, true));
         assert_eq!(s.job(1).unwrap().finished_unix_ms, Some(20));
+    }
+
+    fn task(slot: u64, status: StoredStatus) -> Op {
+        Op::UpsertTask {
+            job_id: 1,
+            slot,
+            status,
+            attempts: 0,
+            losses: 0,
+            last_json: None,
+        }
+    }
+
+    fn restored(ops: &[Op]) -> Scheduler {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = Storage::open(&dir.path().join("s.db")).unwrap();
+        st.apply(ops).unwrap();
+        restore(&st, 2).unwrap().0
+    }
+
+    /// A cancel whose commit failed leaves tasks it stopped stored as
+    /// cancelled in a job that is not (1.4.0 and earlier wrote the same
+    /// rows). They run again; finished tasks keep their outcome.
+    #[test]
+    fn tasks_of_a_cancel_that_was_not_stored_run_again() {
+        let job = Op::insert_job_spec(1, &spec(3), 1).unwrap();
+        let rows = [
+            task(0, StoredStatus::Succeeded),
+            task(1, StoredStatus::Cancelled),
+        ];
+        let mut ops = vec![job];
+        ops.extend(rows);
+        let v = restored(&ops).job(1).unwrap().view();
+        assert_eq!((v.succeeded, v.pending, v.cancelled), (1, 2, 0));
+        assert_eq!(v.restarts, 0);
+
+        // With the cancel stored, everything unfinished stays cancelled.
+        ops.push(Op::MarkCancelled {
+            id: 1,
+            reason: None,
+        });
+        let v = restored(&ops).job(1).unwrap().view();
+        assert_eq!((v.succeeded, v.pending, v.cancelled), (1, 0, 2));
+        ops.pop();
+
+        // Finished under 1.4.0 with the task still cancelled: that outcome
+        // was reported as durable, so it stands.
+        ops.push(task(2, StoredStatus::Succeeded));
+        ops.push(Op::MarkFinished {
+            id: 1,
+            finished_ms: 5,
+        });
+        let v = restored(&ops).job(1).unwrap().view();
+        assert_eq!((v.succeeded, v.pending, v.cancelled), (2, 0, 1));
+        assert!(v.finished);
+    }
+
+    /// The same for a service: a replica that ran counts a restart (as
+    /// `restarts` never undercounts), one that never started does not.
+    #[test]
+    fn service_replicas_of_a_cancel_that_was_not_stored_run_again() {
+        let service: JobSpec = serde_json::from_value(serde_json::json!({
+            "name": "s", "command": "serve", "start": 1, "end": 1, "service": {}
+        }))
+        .unwrap();
+        let mut s = Scheduler::new();
+        let (id, _) = s.submit(service.clone()).unwrap();
+        let mut n = node();
+        n.features = vec![crate::protocol::features::SERVICES.into()];
+        s.add_worker(1, n);
+        assert_eq!(s.schedule().len(), 1);
+        s.cancel(id).unwrap();
+        let j = s.job(id).unwrap();
+
+        for (op, restarts) in [(task_op(j, 0), 1), (unstarted_task_op(j, 0), 0)] {
+            let mut ops = vec![Op::insert_job_spec(1, &service, 1).unwrap(), op];
+            let v = restored(&ops).job(1).unwrap().view();
+            assert_eq!((v.pending, v.cancelled, v.restarts), (1, 0, restarts));
+            ops.push(Op::MarkCancelled {
+                id: 1,
+                reason: None,
+            });
+            let v = restored(&ops).job(1).unwrap().view();
+            assert_eq!((v.pending, v.cancelled, v.restarts), (0, 1, 0));
+        }
     }
 
     /// Review 1.2: a cancel reason is stored with the cancel, so it
