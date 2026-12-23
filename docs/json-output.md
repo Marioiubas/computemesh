@@ -133,7 +133,7 @@ Running services only (stopped ones are finished jobs; see `status`).
 ```json
 {
   "schema": "computemesh.cli/v1", "kind": "doctor",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "checks": [{"section": "Machine", "level": "ok", "name": "cpu", "detail": "Apple M4, 10 logical CPUs"}, …]
 }
 ```

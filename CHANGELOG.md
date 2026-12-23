@@ -8,6 +8,18 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-23
+
+A bug-fix release for coordinators: it changes what happens after a cancel
+that storage could not save. Only the coordinator needs the upgrade. The
+wire protocol version, the database schema and the `--json` output are the
+same, so it works with 1.3 and 1.4 clients and workers, and a coordinator
+can go back to 1.4.0.
+
+**Before upgrading:** if a `cancel` reported `accepted but not persisted`,
+cancel that job again to keep it stopped. Otherwise the new version runs the
+tasks that cancel had stopped, unless the job has finished since.
+
 ### Fixed
 
 - **A cancel that could not be saved no longer survives a restart in part.**
@@ -18,7 +30,7 @@ the failure semantics only change in backward-compatible ways.
   replicas or none, and a batch job finished with tasks missing. They now
   run again, and a service replica that had started counts a restart. This
   also repairs jobs left like that by 1.4.0 or earlier, at the first start
-  of the new version, unless they have finished since.
+  of the new version, unless they have finished since. (#42, #43)
 
 ## [1.4.0] - 2026-12-22
 
