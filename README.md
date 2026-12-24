@@ -455,7 +455,7 @@ Read more:
 | Task exceeds `--timeout` | Process tree killed; counts as a failed attempt |
 | Worker crashes / disconnects | Its tasks are requeued at the front; no attempt used; after 5 such losses a task fails |
 | Worker freezes (no heartbeat for `--heartbeat-timeout`) | Evicted and treated like a disconnect |
-| Network partition | Coordinator evicts after 15 s, worker kills its tasks after 20 s; a task can briefly run twice |
+| Network partition | Coordinator evicts after 15 s, worker kills its tasks after 20 s; a task can run twice for up to 8 s (not with `--heartbeat-timeout 30`) |
 | Stale result (evicted worker, old attempt, before a restart) | Ignored: its lease no longer matches |
 | `cmesh cancel` | Pending tasks dropped, running tasks killed; nothing is retried |
 | Coordinator crash / restart | Acknowledged jobs survive; running tasks rerun; workers reconnect by themselves. A result accepted shortly before the crash may not be committed yet: its task reruns. `cmesh wait` returns only once the outcome is committed (`durable`) |

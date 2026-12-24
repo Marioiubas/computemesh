@@ -21,9 +21,10 @@ hold:
   (and possibly already shown by `cmesh status` or `cmesh job`) but not yet
   committed is lost in a crash: its task runs again after the restart and
   the new run's result is recorded instead, which can differ.
-* **Once a job reports `durable`**, its finish and every result before it
-  are committed, and a coordinator crash no longer changes them. `cmesh
-  wait` and `cmesh submit --wait` wait for this (since 1.0.1), not just for
+* **Once a job reports `durable`**, its finish and every one of its results
+  are committed, its outputs can be fetched, and a coordinator crash no
+  longer changes them. `cmesh wait` and `cmesh submit --wait` wait for this (since
+  1.0.1), not just for
   `finished`. "Committed" means it survives a crash or kill of the
   coordinator *process*; surviving power loss also needs `cmesh coordinator
   --durable-fsync` (see below).
@@ -35,7 +36,7 @@ So treat an outcome you saw before `durable` as provisional.
 | Parameter | Default | Set with |
 |---|---|---|
 | Worker heartbeat interval | 3 s | (library only) |
-| Coordinator evicts a silent worker after | 15 s | `cmesh coordinator --heartbeat-timeout` |
+| Coordinator evicts a silent worker after | 15 s, checked every quarter of that | `cmesh coordinator --heartbeat-timeout` (at least 5) |
 | Coordinator ping to each worker every | `heartbeat_timeout / 3`, clamped to 50 ms..5 s | derived |
 | Worker drops a silent coordinator after | 20 s | (library only) |
 | Worker reconnect backoff | 0.5 s doubling to 10 s | |
@@ -113,6 +114,15 @@ worker after 15 s and requeues its tasks. The worker notices after 20 s
 without hearing the coordinator's pings, kills its running tasks and
 reconnects. **In the window between the two, the same task can be running
 on two machines.** This is the main reason delivery is at-least-once.
+
+The window is up to 8 s with the defaults: the last heartbeat may have
+arrived 3 s before the connection broke, so the coordinator can evict after
+12 s, while the worker, which heard a ping just then, waits the full 20 s.
+With `cmesh coordinator --heartbeat-timeout 30` the worker gives up first,
+so a connection that breaks in both directions at once causes no overlap;
+in exchange, work on a machine that froze is moved after 30 s instead of 15.
+If only one direction breaks, or the worker's machine sleeps, a task can
+still run twice.
 
 A peer that is connected but stops *reading* is caught by the 30 s write
 deadline and dropped.
@@ -268,20 +278,31 @@ The coordinator keeps running from memory. Each failed batch is logged.
   to 1.4.0 the tasks that were running when the job was cancelled stayed
   cancelled after the restart. A coordinator that starts on such a state
   directory runs them again, unless the job has finished since.)
-* A failed task-state write is logged; that task's progress is lost if the
-  coordinator restarts.
-* If a job's finish mark fails to commit, the job shows `finished` but
-  never `durable`, so `cmesh wait` keeps waiting (it prints that it is
-  waiting for the commit) instead of reporting an outcome a restart could
-  still change. After the storage is fixed and the coordinator restarted,
-  tasks whose results were not written rerun, and the finish mark is
-  written again (the coordinator does this at start for every restored job
-  that is finished but unmarked), so the job becomes durable.
-* One bad batch does not discard others: a failed group commit is retried
-  batch by batch.
+* Everything else (task results, finish marks, deletions by retention) has
+  already happened in memory. If it cannot be saved, the coordinator logs
+  that, keeps it, and tries again every second until it can. No restart is
+  needed once storage works. If the coordinator stops before that, the
+  unsaved results are lost and those tasks run again.
+* Changes of one job are saved in order: while a result cannot be saved,
+  neither can the job's finish mark. The job shows `finished` but not
+  `durable`, so `cmesh wait` keeps waiting (it prints that it is waiting
+  for the commit) instead of reporting an outcome a restart could still
+  change.
+* One change that cannot be saved does not hold up other jobs.
 
-Fix the disk and restart the coordinator to get back to a state that is
-fully on disk.
+Up to 1.4.1 a failed write was not tried again. A job could then be reported
+`durable` although one of its results was missing, and after a restart that
+task ran again. A newer coordinator does not trust such a finish mark: the
+job is unfinished until the missing tasks have run and are saved.
+
+### Two coordinators on one state directory
+
+The second one is refused (`another coordinator is using the state
+directory`) before it changes anything there. It waits up to 5 s first, so a
+restart may overlap with the old process shutting down. The operating system
+drops the lock (`coordinator.lock`) with the process, so nothing needs
+cleaning up after a crash or kill. On a network file system without locks
+the coordinator only warns.
 
 ### Coordinator disk lost
 
@@ -312,6 +333,7 @@ Task by task:
 | What happens | Outputs |
 |---|---|
 | Task succeeds, outputs check out | Published after the result is committed, before the job is reported `durable`. `cmesh fetch` gets them. |
+| Publishing them fails | Logged and tried again until it works; the job is not `durable` before that. If the stored outputs are damaged or gone, the coordinator gives up, and `cmesh fetch` fails. |
 | Task succeeds, but the reported manifest or a blob is missing, invalid (e.g. a `../` path), or over the limit | The attempt is turned into a **failure** (`outputs rejected: …`) and retried like any other; never a success without outputs. |
 | Task succeeds, worker reports no outputs | Same: failed attempt, retried. |
 | Task fails (non-zero exit, timeout) | Nothing is collected; nothing is published. |

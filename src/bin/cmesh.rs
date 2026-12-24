@@ -156,7 +156,8 @@ enum Cmd {
         /// (default: ~/.computemesh).
         #[arg(long, env = "CMESH_STATE_DIR")]
         state_dir: Option<PathBuf>,
-        /// Seconds without a heartbeat before a worker is declared dead.
+        /// Seconds without a heartbeat before a worker is declared dead (at
+        /// least 5: workers send one every 3 seconds).
         #[arg(long, default_value_t = 15)]
         heartbeat_timeout: u64,
         /// Replace both tokens, locking out every existing worker and client.
@@ -714,7 +715,8 @@ async fn run(cli: Cli) -> Result<i32> {
             let mut cfg = CoordinatorConfig::new(&state_dir);
             cfg.artifacts.max_total_bytes = artifacts_max_bytes;
             cfg.artifacts.max_blob_bytes = artifacts_max_blob_bytes;
-            cfg.heartbeat_timeout = Duration::from_secs(heartbeat_timeout.max(1));
+            cfg.heartbeat_timeout =
+                Duration::from_secs(usable_heartbeat_timeout(heartbeat_timeout));
             cfg.rotate_credentials = rotate_credentials;
             cfg.max_finished_jobs = max_finished_jobs;
             cfg.finished_job_ttl = Duration::from_secs(finished_ttl_hours.saturating_mul(3600));
@@ -2160,6 +2162,20 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+/// Workers send a heartbeat every 3 seconds, so a shorter timeout drops
+/// healthy ones over and over until their tasks fail.
+const MIN_HEARTBEAT_TIMEOUT_SECS: u64 = 5;
+
+fn usable_heartbeat_timeout(secs: u64) -> u64 {
+    if secs < MIN_HEARTBEAT_TIMEOUT_SECS {
+        eprintln!(
+            "warning: --heartbeat-timeout {secs} would drop healthy workers, which send a \
+             heartbeat every 3 seconds; using {MIN_HEARTBEAT_TIMEOUT_SECS}"
+        );
+    }
+    secs.max(MIN_HEARTBEAT_TIMEOUT_SECS)
+}
+
 /// `cmesh coordinator --show-credentials`: prints what a fresh start prints,
 /// from the state directory, without starting.
 fn show_coordinator_credentials(state_dir: &std::path::Path) -> Result<i32> {
@@ -2239,6 +2255,13 @@ fn readable_coordinator_credentials(worker_dir: &std::path::Path) -> Option<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_timeout_has_a_floor() {
+        for (asked, used) in [(0, 5), (2, 5), (5, 5), (15, 15), (3600, 3600)] {
+            assert_eq!(usable_heartbeat_timeout(asked), used);
+        }
+    }
 
     fn finished(succeeded: usize, failed: usize, cancelled: usize) -> JobView {
         let mut j: JobView = serde_json::from_value(serde_json::json!({

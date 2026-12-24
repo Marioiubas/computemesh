@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -19,7 +19,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::artifacts::{BlobStore, Digest, GlobPattern, StoreConfig};
 use crate::hub::{self, Hub, HubConfig, LeaseInfo, Leases, OutputsCheck, Principal, Publication};
-use crate::persist::{self, Ack, FinishMarks, Persister};
+use crate::persist::{self, Ack, FinishMarks, Kept, Persister};
 use crate::protocol::{
     features, generate_token, read_msg, read_msg_max, send_msg, token_eq, DataPurpose, JobId,
     JobSpec, JobView, Lease, Msg, NodeInfo, TaskStatus, WorkerId, WorkerView, MAX_COLLECT_PATTERNS,
@@ -72,6 +72,14 @@ const REVOKE_SETTLE: Duration = Duration::from_secs(5);
 
 /// How often finished jobs are garbage-collected.
 const GC_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Locked by the running coordinator, inside the state directory. The file
+/// stays behind; only the lock counts, and the system drops it with the
+/// process.
+pub const LOCK_FILE: &str = "coordinator.lock";
+/// How long a start waits for a previous coordinator to let go of the state
+/// directory (a restart can overlap with the old process shutting down).
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 pub const STATE_DB: &str = "state.db";
 pub const CREDENTIALS_FILE: &str = "credentials.json";
@@ -298,67 +306,100 @@ impl Shared {
 
 /// Queues `ops` for storage. Call with the state lock held, so ops reach the
 /// database in transition order. If they carry the finish mark of the jobs
-/// in `finished`, they are sent acknowledged and those jobs are reported as
-/// `durable` once the commit succeeds.
+/// in `finished`, those jobs are reported as `durable` once it is committed.
 fn persist_ops(shared: &Arc<Shared>, ops: Vec<Op>, finished: Vec<JobId>) {
-    persist_and_publish(shared, ops, finished, Vec::new());
+    if finished.is_empty() {
+        shared.persister.send(ops);
+        return;
+    }
+    let saved = shared.persister.send_kept(ops).saved;
+    tokio::spawn(durable_once_saved(Arc::downgrade(shared), saved, finished));
+}
+
+/// Flags the jobs in `finished` durable once `saved` resolves. Holds no
+/// strong reference while it waits, which can take as long as storage is
+/// broken, so it does not keep a stopped coordinator alive.
+async fn durable_once_saved(shared: Weak<Shared>, saved: Ack, finished: Vec<JobId>) {
+    let r = ack_result(saved).await;
+    if let Some(shared) = shared.upgrade() {
+        let _ = mark_durable(&shared, r, &finished);
+    }
 }
 
 /// [`persist_ops`] that also publishes accepted outputs once the batch
 /// holding their results has been committed (or has failed: the in-memory
-/// result references them either way). Publication happens before the jobs
-/// in `finished` are flagged durable, so a client that waits for `durable`
-/// can always fetch the outputs.
+/// result references them either way, and the commit is tried again). A job
+/// is not reported `durable` before all its outputs are published, so a
+/// client that waits for `durable` can always fetch them.
 fn persist_and_publish(
     shared: &Arc<Shared>,
+    st: &mut State,
     ops: Vec<Op>,
     finished: Vec<JobId>,
     pubs: Vec<(JobId, Lease, Digest)>,
 ) {
-    if finished.is_empty() && pubs.is_empty() {
-        shared.persister.send(ops);
-        return;
+    if pubs.is_empty() {
+        return persist_ops(shared, ops, finished);
     }
-    let ack = shared.persister.send_acked(ops);
-    let shared = shared.clone();
+    for p in &pubs {
+        st.finished.publication_started(p.0);
+    }
+    let Kept { tried, saved } = shared.persister.send_kept(ops);
+    let weak = Arc::downgrade(shared);
+    if !finished.is_empty() {
+        tokio::spawn(durable_once_saved(weak.clone(), saved, finished));
+    }
     tokio::spawn(async move {
-        let r = ack_result(ack).await;
-        if !pubs.is_empty() {
-            publish_outputs(&shared, pubs).await;
+        let _ = tried.await;
+        for (job, lease, outputs) in pubs {
+            publish_outputs(&weak, job, lease, outputs).await;
+            if let Some(shared) = weak.upgrade() {
+                shared.lock().finished.publication_ended(job);
+            }
         }
-        let _ = mark_durable(&shared, r, &finished);
     });
 }
 
-/// Pins accepted outputs `job:<id>` and releases their candidates. A job
-/// deleted meanwhile has its pins dropped again (job GC may have run
-/// between the result and this).
-async fn publish_outputs(shared: &Arc<Shared>, pubs: Vec<(JobId, Lease, Digest)>) {
-    let hub = shared.hub.clone();
-    let jobs: Vec<JobId> = pubs.iter().map(|p| p.0).collect();
+/// Pins accepted outputs `job:<id>` and releases their candidates, trying
+/// again as long as the artifact store refuses. Gives up only if the outputs
+/// are damaged or gone: `cmesh fetch` then reports that, which beats a job
+/// that never becomes durable. A job deleted meanwhile has its pins dropped
+/// again (job GC may have run between the result and this).
+async fn publish_outputs(shared: &Weak<Shared>, job: JobId, lease: Lease, outputs: Digest) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let Some(s) = shared.upgrade() else { return };
+        let hub = s.hub.clone();
+        let r = tokio::task::spawn_blocking(move || hub.publish(job, lease, &outputs)).await;
+        let Err(e) = r.unwrap_or_else(|e| Err(anyhow::anyhow!("internal error: {e}"))) else {
+            break;
+        };
+        if s.lock().sched.job(job).is_none() {
+            break;
+        }
+        if !hub::publish_may_succeed_later(&e) {
+            error!(
+                job,
+                lease, "outputs cannot be published, they are lost: {e:#}"
+            );
+            break;
+        }
+        error!(job, lease, "cannot publish outputs, trying again: {e:#}");
+        drop(s);
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(30));
+    }
+    let Some(s) = shared.upgrade() else { return };
+    let gone = s.lock().sched.job(job).is_none();
+    let hub = s.hub.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        for (job, lease, outputs) in pubs {
-            if let Err(e) = hub.publish(job, lease, &outputs) {
-                error!(job, lease, "cannot publish outputs: {e}");
-            }
+        // Published or not, the lease no longer needs its candidates.
+        hub.release_lease(lease);
+        if gone {
+            let _ = hub.store.unpin(&hub::job_owner(job));
         }
     })
     .await;
-    let gone: Vec<JobId> = {
-        let st = shared.lock();
-        jobs.into_iter()
-            .filter(|j| st.sched.job(*j).is_none())
-            .collect()
-    };
-    if !gone.is_empty() {
-        let hub = shared.hub.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for j in gone {
-                let _ = hub.store.unpin(&hub::job_owner(j));
-            }
-        })
-        .await;
-    }
 }
 
 async fn ack_result(ack: Ack) -> Result<(), String> {
@@ -368,11 +409,11 @@ async fn ack_result(ack: Ack) -> Result<(), String> {
     }
 }
 
-/// Waits for the commit of a batch holding the finish marks of `finished`
-/// and flags them durable if it succeeded. Returns the commit outcome.
-async fn settle_durable(shared: &Shared, ack: Ack, finished: &[JobId]) -> Result<(), String> {
-    let r = ack_result(ack).await;
-    mark_durable(shared, r, finished)
+/// Waits for the commit of a cancel, which may carry the finish marks of
+/// `finished`, and flags those durable if it succeeded. A cancel that fails
+/// is not tried again: the client is told, and a restart undoes it.
+async fn settle_cancel(shared: &Shared, ack: Ack, finished: &[JobId]) -> Result<(), String> {
+    mark_durable(shared, ack_result(ack).await, finished)
 }
 
 fn mark_durable(shared: &Shared, r: Result<(), String>, finished: &[JobId]) -> Result<(), String> {
@@ -383,11 +424,9 @@ fn mark_durable(shared: &Shared, r: Result<(), String>, finished: &[JobId]) -> R
                 st.finished.mark_durable(id);
             }
         }
-        Err(e) if !finished.is_empty() => error!(
-            jobs = ?finished,
-            "finish of jobs not committed; they stay non-durable until the \
-             coordinator restarts with working storage: {e}"
-        ),
+        Err(e) if !finished.is_empty() => {
+            error!(jobs = ?finished, "finish of jobs not saved, they stay non-durable: {e}")
+        }
         Err(_) => {}
     }
     r
@@ -559,8 +598,13 @@ pub struct Coordinator {
 impl Coordinator {
     /// Loads (or creates) the identity, credentials and database in
     /// `cfg.state_dir`, restores unfinished work and binds the listener.
+    ///
+    /// Fails without changing anything there if another coordinator uses the
+    /// directory or the address is taken.
     pub async fn bind(addr: impl ToSocketAddrs, cfg: CoordinatorConfig) -> Result<Self> {
         create_private_dir(&cfg.state_dir)?;
+        let lock = lock_state_dir(&cfg.state_dir).await?;
+        let listener = TcpListener::bind(addr).await?;
         let identity = ServerIdentity::load_or_create(&cfg.state_dir)?;
         let (creds, credentials_created) =
             Credentials::load_or_create(&cfg.state_dir, cfg.rotate_credentials)?;
@@ -612,7 +656,8 @@ impl Coordinator {
             creds.worker_token.clone(),
             cfg.shared_worker_token,
         );
-        let persister = Persister::spawn(storage)?;
+        // The lock is released once the last change is written.
+        let persister = Persister::spawn_guarded(storage, lock)?;
         info!(
             epoch,
             restored,
@@ -631,7 +676,6 @@ impl Coordinator {
             }
         }
 
-        let listener = TcpListener::bind(addr).await?;
         let (held_tx, held_rx) = mpsc::unbounded_channel();
         Ok(Self {
             listener,
@@ -789,11 +833,11 @@ impl Coordinator {
     }
 }
 
-/// Queues the pending `last_used` updates and waits for the commit of
-/// everything queued so far (batches commit in order).
+/// Queues the pending `last_used` updates and waits until everything queued
+/// so far is committed. Fails if something could not be saved.
 async fn flush_storage(shared: &Shared) -> Result<()> {
     let touched = shared.tokens().take_dirty();
-    let ack = shared.persister.send_acked(touched.into_iter().collect());
+    let ack = shared.persister.flush(touched.into_iter().collect());
     ack_result(ack).await.map_err(anyhow::Error::msg)
 }
 
@@ -807,6 +851,40 @@ impl Drop for FlushOnDrop {
         if let Some(op) = self.0.tokens().take_dirty() {
             self.0.persister.send(vec![op]);
         }
+    }
+}
+
+/// Makes sure no other coordinator uses the state directory. Two would each
+/// run its jobs, and delete each other's uploads.
+async fn lock_state_dir(dir: &Path) -> Result<std::fs::File> {
+    let path = dir.join(LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            // Some network file systems have no locks.
+            Err(std::fs::TryLockError::Error(e)) => {
+                warn!(
+                    "cannot lock {}: {e}; make sure no other coordinator uses this directory",
+                    path.display()
+                );
+                return Ok(file);
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "another coordinator is using the state directory {}",
+                dir.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1333,7 +1411,7 @@ async fn handle_conn(shared: Arc<Shared>, tcp: TcpStream, addr: SocketAddr) -> R
                 let resp = match ack {
                     None => resp,
                     // Only acknowledge once the change is durable.
-                    Some((ack, finished)) => match settle_durable(&shared, ack, &finished).await {
+                    Some((ack, finished)) => match settle_cancel(&shared, ack, &finished).await {
                         Ok(()) => resp,
                         Err(e) => Msg::Error {
                             message: format!("accepted but not persisted: {e}"),
@@ -1598,7 +1676,7 @@ async fn serve_worker(
                         }
                     }
                     handle_dep_events(&shared, &mut st, &mut ops, &mut done);
-                    persist_and_publish(&shared, ops, done, pubs);
+                    persist_and_publish(&shared, &mut st, ops, done, pubs);
                 }
                 dispatch(&mut st);
             }
@@ -1986,7 +2064,7 @@ async fn token_request(shared: &Shared, req: Msg) -> Msg {
 }
 
 /// Answers one admin request. A returned ack must be awaited (with
-/// [`settle_durable`] for the jobs listed beside it) before replying.
+/// [`settle_cancel`] for the jobs listed beside it) before replying.
 fn handle_client(shared: &Arc<Shared>, req: Msg) -> (Msg, Option<(Ack, Vec<JobId>)>) {
     let mut st = shared.lock();
     match req {
@@ -2115,8 +2193,22 @@ fn handle_client(shared: &Arc<Shared>, req: Msg) -> (Msg, Option<(Ack, Vec<JobId
                     sched, finished, ..
                 } = &mut *st;
                 if let Some(j) = sched.job(id) {
-                    if finished.check(j, &mut ops) {
+                    if finished.check_cancel(j, &mut ops) {
                         done.push(id);
+                    }
+                }
+                // If this repeats a cancel that was not saved, the cancels
+                // of dependent jobs were lost with it.
+                for j in sched.cancelled_dependents(id) {
+                    let from = ops.len();
+                    ops.push(Op::MarkCancelled {
+                        id: j.id,
+                        reason: j.cancel_reason.clone(),
+                    });
+                    if !finished.is_marked(j.id) && finished.check_cancel(j, &mut ops) {
+                        done.push(j.id);
+                    } else {
+                        ops.truncate(from);
                     }
                 }
                 // Jobs depending on it are cancelled with it, in the same

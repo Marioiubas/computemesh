@@ -31,7 +31,7 @@
 //! same worker ran both.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1888,6 +1888,27 @@ impl Scheduler {
             .map(|w| w.id)
     }
 
+    /// Jobs that were cancelled because `id` was, directly or through other
+    /// jobs, oldest first. None if `id` succeeded: whatever cancelled them
+    /// was something else, which may not be saved.
+    pub fn cancelled_dependents(&self, id: JobId) -> Vec<&Job> {
+        if self.jobs.get(&id).is_none_or(Job::all_succeeded) {
+            return Vec::new();
+        }
+        let mut young: Vec<&Job> = self
+            .jobs
+            .values()
+            .filter(|j| j.id > id && j.cancelled && j.cancel_reason.is_some())
+            .collect();
+        young.sort_unstable_by_key(|j| j.id);
+        let mut gone = HashSet::from([id]);
+        // A job only depends on older ones, so one pass finds them all.
+        young.retain(|j| {
+            j.spec.dependencies().iter().any(|d| gone.contains(d)) && gone.insert(j.id)
+        });
+        young
+    }
+
     /// Unfinished jobs that no connected worker could ever run.
     pub fn unschedulable_jobs(&self) -> Vec<JobId> {
         if self.workers.is_empty() {
@@ -2601,6 +2622,26 @@ mod tests {
         assert_eq!(v.succeeded, 3);
         assert!(s.jobs[&1].finished_unix_ms.unwrap() >= s.jobs[&1].created_unix_ms);
         check_invariants(&s);
+    }
+
+    /// Job 3 runs after jobs 1 and 2. Job 1 succeeded and job 2 was
+    /// cancelled, so only job 2 may answer for the cancel of job 3.
+    #[test]
+    fn successful_dependency_did_not_cancel_its_dependents() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("a", 1, 0, &[]));
+        let (a, _) = s.submit(job(1)).unwrap();
+        let run = s.schedule().remove(0);
+        let (b, _) = s.submit(job(1)).unwrap();
+        let (c, _) = s.submit(after(1, &[a, b])).unwrap();
+        let (d, _) = s.submit(after(1, &[c])).unwrap();
+        accept(&mut s, &run, true);
+        s.cancel(b);
+        let ids = |s: &Scheduler, id| -> Vec<JobId> {
+            s.cancelled_dependents(id).iter().map(|j| j.id).collect()
+        };
+        assert_eq!(ids(&s, b), [c, d]);
+        assert!(ids(&s, a).is_empty());
     }
 
     #[test]

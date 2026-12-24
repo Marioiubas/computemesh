@@ -11,19 +11,22 @@
 //! * Whatever is queued when the thread wakes up is committed in a single
 //!   transaction (group commit), so throughput doesn't depend on fsync count.
 //! * A submission is only acknowledged to the client after its batch commits.
+//! * A change that already happened in memory and cannot be saved is tried
+//!   again until it can, and nothing later of the same job overtakes it.
 //!
 //! Only state that must survive a restart is stored: job specs, cancel marks
 //! (with the reason of a cancel the coordinator decided), finish marks, and task rows that left the initial state. Running tasks are
 //! never persisted as running: after a restart their worker connections are
 //! gone, so they are pending again (at-least-once execution).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc as std_mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::oneshot;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::protocol::{JobId, JobSpec, TaskResult, TaskStatus};
 use crate::scheduler::{Job, RestoredTask, Scheduler};
@@ -40,11 +43,55 @@ pub const LEASE_EPOCH_SHIFT: u32 = 40;
 /// `meta` key holding the next job id to hand out.
 pub const NEXT_JOB_KEY: &str = "next_job";
 
+/// How often changes that could not be saved are tried again.
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 pub type Ack = oneshot::Receiver<Result<(), String>>;
+
+/// Answers of [`Persister::send_kept`].
+pub struct Kept {
+    /// Outcome of the first attempt to commit.
+    pub tried: Ack,
+    /// Resolves once the batch is committed, however many attempts that
+    /// takes. An error means it never will be.
+    pub saved: Ack,
+}
 
 struct Batch {
     ops: Vec<Op>,
-    ack: Option<oneshot::Sender<Result<(), String>>>,
+    /// The change already happened in memory, so a failed commit is tried
+    /// again until it succeeds. Otherwise the sender is told about the
+    /// failure and the batch is dropped.
+    keep: bool,
+    /// Fails if anything sent earlier is still unsaved.
+    flush: bool,
+    /// Its failure is in the log already.
+    logged: bool,
+    tried: Option<oneshot::Sender<Result<(), String>>>,
+    saved: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+impl Batch {
+    fn jobs(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.ops.iter().filter_map(Op::job_id)
+    }
+
+    fn touches(&self, jobs: &HashSet<JobId>) -> bool {
+        !jobs.is_empty() && self.jobs().any(|j| jobs.contains(&j))
+    }
+
+    fn committed(self) {
+        self.finish(Ok(()));
+    }
+
+    fn finish(mut self, r: Result<(), String>) {
+        if let Some(t) = self.tried.take() {
+            let _ = t.send(r.clone());
+        }
+        if let Some(t) = self.saved.take() {
+            let _ = t.send(r);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -54,65 +101,303 @@ pub struct Persister {
 
 impl Persister {
     pub fn spawn(storage: Storage) -> Result<Self> {
+        Self::spawn_guarded(storage, ())
+    }
+
+    /// [`Self::spawn`] that drops `guard` only once every change has been
+    /// written and the database is closed.
+    pub fn spawn_guarded<G: Send + 'static>(storage: Storage, guard: G) -> Result<Self> {
         let (tx, rx) = std_mpsc::channel::<Batch>();
         thread::Builder::new()
             .name("cmesh-storage".into())
-            .spawn(move || run(storage, rx))
+            .spawn(move || {
+                run(storage, rx);
+                drop(guard);
+            })
             .context("starting storage thread")?;
         Ok(Self { tx })
     }
 
-    /// Queues ops without waiting for the commit.
+    /// Queues ops without waiting for the commit. If it fails it is tried
+    /// again until it succeeds.
     pub fn send(&self, ops: Vec<Op>) {
-        if !ops.is_empty() && self.tx.send(Batch { ops, ack: None }).is_err() {
-            error!("storage thread is gone; state change not persisted");
+        if !ops.is_empty() {
+            self.queue(Batch {
+                ops,
+                keep: true,
+                flush: false,
+                logged: false,
+                tried: None,
+                saved: None,
+            });
         }
     }
 
-    /// Queues ops and returns a receiver that resolves once they are durable.
-    pub fn send_acked(&self, ops: Vec<Op>) -> Ack {
-        let (ack, rx) = oneshot::channel();
-        if let Err(e) = self.tx.send(Batch {
+    /// [`Self::send`] that also tells how it went.
+    pub fn send_kept(&self, ops: Vec<Op>) -> Kept {
+        let (tried, tried_rx) = oneshot::channel();
+        let (saved, saved_rx) = oneshot::channel();
+        self.queue(Batch {
             ops,
-            ack: Some(ack),
-        }) {
-            if let Some(ack) = e.0.ack {
-                let _ = ack.send(Err("storage thread is gone".into()));
-            }
+            keep: true,
+            flush: false,
+            logged: false,
+            tried: Some(tried),
+            saved: Some(saved),
+        });
+        Kept {
+            tried: tried_rx,
+            saved: saved_rx,
         }
+    }
+
+    /// Queues ops and returns a receiver that resolves once they are
+    /// committed or have failed. A failed batch is **not** tried again: the
+    /// caller must undo the change or report that it was not saved.
+    pub fn send_acked(&self, ops: Vec<Op>) -> Ack {
+        self.acked(ops, false)
+    }
+
+    /// [`Self::send_acked`] that also fails if anything sent before it could
+    /// not be saved.
+    pub fn flush(&self, ops: Vec<Op>) -> Ack {
+        self.acked(ops, true)
+    }
+
+    fn acked(&self, ops: Vec<Op>, flush: bool) -> Ack {
+        let (tried, rx) = oneshot::channel();
+        self.queue(Batch {
+            ops,
+            keep: false,
+            flush,
+            logged: false,
+            tried: Some(tried),
+            saved: None,
+        });
         rx
+    }
+
+    fn queue(&self, b: Batch) {
+        if let Err(e) = self.tx.send(b) {
+            error!("storage thread is gone; state change not persisted");
+            e.0.finish(Err("storage thread is gone".into()));
+        }
     }
 }
 
-fn run(mut storage: Storage, rx: std_mpsc::Receiver<Batch>) {
-    while let Ok(first) = rx.recv() {
-        let mut batches = vec![first];
-        while batches.len() < MAX_GROUP {
+fn run(storage: Storage, rx: std_mpsc::Receiver<Batch>) {
+    let mut w = Writer {
+        storage,
+        unsaved: Vec::new(),
+        retry_at: Instant::now(),
+        down: None,
+    };
+    loop {
+        let first = if w.unsaved.is_empty() {
+            match rx.recv() {
+                Ok(b) => Some(b),
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(w.retry_at.saturating_duration_since(Instant::now())) {
+                Ok(b) => Some(b),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+        let mut batches: Vec<Batch> = first.into_iter().collect();
+        while !batches.is_empty() && batches.len() < MAX_GROUP {
             match rx.try_recv() {
                 Ok(b) => batches.push(b),
                 Err(_) => break,
             }
         }
-        let all: Vec<Op> = batches.iter().flat_map(|b| b.ops.iter().cloned()).collect();
-        if storage.apply(&all).is_ok() {
-            for b in batches {
-                if let Some(ack) = b.ack {
-                    let _ = ack.send(Ok(()));
+        // Someone waiting for an answer deserves a real attempt now;
+        // everything else can wait for the next retry.
+        let due = Instant::now() >= w.retry_at;
+        if due || batches.iter().any(|b| !b.keep) {
+            w.retry(due);
+        }
+        w.write(batches);
+    }
+    w.retry(true);
+    if !w.unsaved.is_empty() {
+        error!(
+            batches = w.unsaved.len(),
+            "stopping with state changes that could not be saved; the tasks they \
+             belong to run again after a restart"
+        );
+        for b in w.unsaved {
+            b.finish(Err("not saved before the coordinator stopped".into()));
+        }
+    }
+}
+
+/// Writes batches in the order they were sent, per job: a batch is never
+/// committed while an earlier one of the same job is unsaved. So a job's
+/// finish mark can never be on disk without all of its results.
+struct Writer {
+    storage: Storage,
+    /// Kept batches that failed, oldest first.
+    unsaved: Vec<Batch>,
+    retry_at: Instant,
+    /// Why storage as a whole refused the last write, if it did.
+    down: Option<String>,
+}
+
+enum Outcome {
+    Committed,
+    /// This batch cannot be written (now); others may well be.
+    Failed(String),
+    /// Nothing can be written now (locked, full, broken).
+    Down(String),
+}
+
+/// Commits `ops` in one transaction, remembering in `down` whether storage
+/// works at all.
+fn try_apply<'a>(
+    storage: &mut Storage,
+    down: &mut Option<String>,
+    ops: impl IntoIterator<Item = &'a Op>,
+) -> Outcome {
+    let e = match storage.apply(ops) {
+        Ok(()) => {
+            *down = None;
+            return Outcome::Committed;
+        }
+        Err(e) => e,
+    };
+    let msg = format!("{e:#}");
+    if crate::storage::is_unavailable(&e) {
+        *down = Some(msg.clone());
+        Outcome::Down(msg)
+    } else {
+        *down = None;
+        Outcome::Failed(msg)
+    }
+}
+
+impl Writer {
+    /// Tries to save what failed earlier. Changes that fail for reasons of
+    /// their own are only tried one by one if `each` is set.
+    fn retry(&mut self, each: bool) {
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let mut saved = 0;
+        while !self.unsaved.is_empty() {
+            // In groups: a nearly full disk may have room for some of them.
+            let n = self.unsaved.len().min(MAX_GROUP);
+            let group = self.unsaved[..n].iter().flat_map(|b| &b.ops);
+            match try_apply(&mut self.storage, &mut self.down, group) {
+                Outcome::Committed => {
+                    saved += n;
+                    self.unsaved.drain(..n).for_each(Batch::committed);
+                }
+                Outcome::Down(_) => break,
+                Outcome::Failed(_) => {
+                    if !each {
+                        // Leaves `retry_at` alone, or a steady stream of
+                        // requests would put off trying them one by one.
+                        return;
+                    }
+                    let batches = std::mem::take(&mut self.unsaved);
+                    self.write_each(batches);
+                    break;
                 }
             }
-            continue;
         }
-        // One bad op must not discard unrelated transitions: retry each
-        // batch on its own so only the offending one is lost.
-        warn!("group commit failed; retrying batches individually");
-        for b in batches {
-            let r = storage.apply(&b.ops).map_err(|e| format!("{e:#}"));
-            if let Err(e) = &r {
-                error!("failed to persist state change: {e}");
+        if saved > 0 {
+            info!(
+                batches = saved,
+                "storage works again; earlier state changes are saved"
+            );
+        }
+        self.retry_at = Instant::now() + RETRY_INTERVAL;
+    }
+
+    fn write(&mut self, batches: Vec<Batch>) {
+        if batches.is_empty() {
+            return;
+        }
+        // The common case: everything in one transaction.
+        if self.unsaved.is_empty() {
+            let all = batches.iter().flat_map(|b| &b.ops);
+            match try_apply(&mut self.storage, &mut self.down, all) {
+                Outcome::Committed => {
+                    batches.into_iter().for_each(Batch::committed);
+                    return;
+                }
+                // One bad op must not discard unrelated transitions.
+                Outcome::Failed(_) => {
+                    warn!("group commit failed; retrying batches individually");
+                }
+                Outcome::Down(e) => error!("storage refuses writes: {e}"),
             }
-            if let Some(ack) = b.ack {
-                let _ = ack.send(r);
+        }
+        self.write_each(batches);
+    }
+
+    /// Commits each batch on its own. Kept batches that fail, or that follow
+    /// an unsaved one of the same job, end up in `unsaved`.
+    fn write_each(&mut self, batches: Vec<Batch>) {
+        let mut behind: HashSet<JobId> = self.unsaved.iter().flat_map(Batch::jobs).collect();
+        for mut b in batches {
+            let r = if let Some(e) = &self.down {
+                Err(e.clone())
+            } else if b.touches(&behind) {
+                Err("an earlier change of the same job is not saved yet".to_string())
+            } else if b.flush && !self.unsaved.is_empty() {
+                Err("earlier state changes are not saved".to_string())
+            } else {
+                self.write_one(&mut b)
+            };
+            match r {
+                Ok(()) => b.committed(),
+                Err(e) if b.keep => {
+                    behind.extend(b.jobs());
+                    if let Some(t) = b.tried.take() {
+                        let _ = t.send(Err(e));
+                    }
+                    if self.unsaved.is_empty() {
+                        self.retry_at = Instant::now() + RETRY_INTERVAL;
+                    }
+                    self.unsaved.push(b);
+                }
+                Err(e) => b.finish(Err(e)),
             }
+        }
+    }
+
+    fn write_one(&mut self, b: &mut Batch) -> Result<(), String> {
+        let e = match try_apply(&mut self.storage, &mut self.down, &b.ops) {
+            Outcome::Committed => return Ok(()),
+            Outcome::Down(e) => return Err(e),
+            Outcome::Failed(e) => e,
+        };
+        if !std::mem::replace(&mut b.logged, true) {
+            error!("failed to persist state change: {e}");
+        }
+        if !b.keep {
+            return Err(e);
+        }
+        // Rows of a job that is not in the database can never be written.
+        // Give up on those, not on the rest of the batch.
+        let storage = &self.storage;
+        let before = b.ops.len();
+        b.ops.retain(|op| {
+            op.job_id()
+                .is_none_or(|j| storage.has_job(j).unwrap_or(true))
+        });
+        if b.ops.len() == before {
+            return Err(e);
+        }
+        if let Some(t) = b.saved.take() {
+            let _ = t.send(Err(e));
+        }
+        match try_apply(&mut self.storage, &mut self.down, &b.ops) {
+            Outcome::Committed => Ok(()),
+            Outcome::Failed(e) | Outcome::Down(e) => Err(e),
         }
     }
 }
@@ -193,27 +478,27 @@ fn restored_status(stored: StoredStatus, cancelled: bool, finished: bool) -> Tas
     }
 }
 
-/// Tracks each job's finish mark through two states:
+/// Tracks what must be on disk before a finished job is reported with
+/// `JobView.durable = true`:
 ///
-/// 1. **sent**: the `MarkFinished` op was queued (so it is written exactly
-///    once), and
-/// 2. **durable**: the batch holding it has committed. Ops are committed in
-///    the order they were queued, so every result of the job queued before
-///    the mark is committed too (unless its own batch failed, which is
-///    logged).
-///
-/// Only durable jobs are reported with `JobView.durable = true`.
+/// 1. its finish mark. `sent` means the `MarkFinished` op was queued (so it
+///    is written once), `durable` that it has committed. The storage thread
+///    never commits it before an earlier change of the same job, so every
+///    result of the job is committed too;
+/// 2. the outputs of its accepted results, which are published after the
+///    commit (`publishing` counts those still under way).
 #[derive(Default)]
 pub struct FinishMarks {
     sent: HashSet<JobId>,
     durable: HashSet<JobId>,
+    publishing: HashMap<JobId, usize>,
 }
 
 impl FinishMarks {
     /// Appends a `MarkFinished` op if `job` just finished. Returns true if
     /// it did: the caller must then queue `ops` with
-    /// [`Persister::send_acked`] and call [`Self::mark_durable`] once the
-    /// commit succeeds.
+    /// [`Persister::send_kept`] or [`Persister::send_acked`] and call
+    /// [`Self::mark_durable`] once they are committed.
     pub fn check(&mut self, job: &Job, ops: &mut Vec<Op>) -> bool {
         if job.is_finished() && self.sent.insert(job.id) {
             ops.push(Op::MarkFinished {
@@ -235,11 +520,43 @@ impl FinishMarks {
         }
     }
 
+    /// Like [`Self::check`] for a job that is being cancelled, but repeats a
+    /// mark that has not committed: it may have been sent with an earlier
+    /// cancel that failed, and is then gone. (Only a cancel may repeat it.
+    /// The mark without the cancel would make a lost cancel permanent.)
+    pub fn check_cancel(&mut self, job: &Job, ops: &mut Vec<Op>) -> bool {
+        if !self.durable.contains(&job.id) {
+            self.sent.remove(&job.id);
+        }
+        self.check(job, ops)
+    }
+
+    /// Outputs of `id` are about to be published.
+    pub fn publication_started(&mut self, id: JobId) {
+        *self.publishing.entry(id).or_default() += 1;
+    }
+
+    /// One publication of `id` is over.
+    pub fn publication_ended(&mut self, id: JobId) {
+        if let Some(n) = self.publishing.get_mut(&id) {
+            *n -= 1;
+            if *n == 0 {
+                self.publishing.remove(&id);
+            }
+        }
+    }
+
     /// Is the finish mark of `id` committed?
-    pub fn is_durable(&self, id: JobId) -> bool {
+    pub fn is_marked(&self, id: JobId) -> bool {
         self.durable.contains(&id)
     }
 
+    /// Is the finish mark of `id` committed, and are its outputs published?
+    pub fn is_durable(&self, id: JobId) -> bool {
+        self.durable.contains(&id) && !self.publishing.contains_key(&id)
+    }
+
+    /// Forgets a deleted job (its publications still end on their own).
     pub fn forget(&mut self, id: JobId) {
         self.sent.remove(&id);
         self.durable.remove(&id);
@@ -292,7 +609,17 @@ pub fn restore(storage: &Storage, epoch: u64) -> Result<(Scheduler, FinishMarks)
                     tasks,
                 )
                 .map_err(anyhow::Error::msg)?;
-            if let Some(ms) = stored.finished_ms {
+            // Up to 1.4.1 a finish mark could be saved although a result was
+            // not. Such a job is not finished: the task runs again, and the
+            // job gets a new mark after that.
+            let finished = sched.job(stored.id).is_some_and(Job::is_finished);
+            if stored.finished_ms.is_some() && !finished {
+                warn!(
+                    job = stored.id,
+                    "job was marked finished but results are missing; running those tasks again"
+                );
+            }
+            if let Some(ms) = stored.finished_ms.filter(|_| finished) {
                 sched.set_finished_unix_ms(stored.id, ms);
                 // Read back from disk, so already committed.
                 marks.sent.insert(stored.id);
@@ -677,5 +1004,96 @@ mod tests {
         let jobs = st.load_all().unwrap();
         assert_eq!(jobs.len(), 1);
         assert!(jobs[0].cancelled);
+    }
+
+    fn result(job_id: JobId, slot: u64, output: &str) -> Op {
+        Op::UpsertTask {
+            job_id,
+            slot,
+            status: StoredStatus::Succeeded,
+            attempts: 0,
+            losses: 0,
+            last_json: Some(format!("\"{output}\"")),
+        }
+    }
+
+    /// Job 1 has a change that can never be saved, job 2 was only caught by
+    /// a lock. Client requests keep arriving faster than the retry interval.
+    #[test]
+    fn steady_requests_do_not_put_off_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let mut st = Storage::open(&path).unwrap();
+        for id in [1, 2] {
+            st.apply(&[Op::insert_job_spec(id, &spec(2), 1).unwrap()])
+                .unwrap();
+        }
+        let p = Persister::spawn(st).unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.busy_timeout(Duration::from_secs(10)).unwrap();
+        other
+            .execute_batch(
+                "CREATE TRIGGER t BEFORE INSERT ON tasks WHEN NEW.job_id = 1
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;
+                 BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+        let _bad = p.send_kept(vec![result(1, 0, "x")]);
+        let mut good = p.send_kept(vec![result(2, 0, "x")]);
+        // Longer than a commit waits for a lock.
+        thread::sleep(Duration::from_millis(5500));
+        other.execute_batch("ROLLBACK").unwrap();
+        let start = Instant::now();
+        while good.saved.try_recv().is_err() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never saved");
+            let ack = p.send_acked(vec![Op::SetMeta {
+                key: "k".into(),
+                value: "v".into(),
+            }]);
+            ack.blocking_recv().unwrap().unwrap();
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// A damaged page stops the writes that touch it, not all of them, and
+    /// the error a client gets does not quote another job's output.
+    #[test]
+    fn a_damaged_page_stops_only_its_own_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let long = |mark: &str| format!("{mark}{}", "z".repeat(400));
+        {
+            let mut st = Storage::open(&path).unwrap();
+            let mut ops: Vec<Op> = (1..=2)
+                .map(|i| Op::insert_job_spec(i, &spec(400), 1).unwrap())
+                .collect();
+            ops.extend((0..300).map(|s| result(1, s, &long("JOB1MARK"))));
+            ops.extend((0..300).map(|s| result(2, s, &long("JOB2MARK"))));
+            st.apply(&ops).unwrap();
+        }
+        let c = rusqlite::Connection::open(&path).unwrap();
+        let size: u32 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let size = size as usize;
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        drop(c);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let page = bytes
+            .chunks(size)
+            // A leaf of the index: an inner page would affect job 2 as well.
+            .position(|p| p[0] == 0x0a && p.windows(8).any(|w| w == b"JOB1MARK"))
+            .unwrap();
+        bytes[page * size] = 0x55;
+        std::fs::write(&path, &bytes).unwrap();
+        let p = Persister::spawn(Storage::open(&path).unwrap()).unwrap();
+        let bad = p.send_kept((0..300).map(|s| result(1, s, "SECRET")).collect());
+        let e = bad.tried.blocking_recv().unwrap().unwrap_err();
+        assert!(!e.contains("SECRET"), "{e}");
+        for id in 10..13 {
+            let good = p.send_kept(vec![result(2, id, "new")]);
+            let submit = p.send_acked(vec![Op::insert_job_spec(id, &spec(1), 1).unwrap()]);
+            good.tried.blocking_recv().unwrap().unwrap();
+            submit.blocking_recv().unwrap().unwrap();
+        }
     }
 }

@@ -268,7 +268,7 @@ both directions.
 | `replica_status` | W→C | 1.3u | `job`, `slot`, `lease`, `state: ReplicaState`, `port: u16?` *opt*. Applied only from the worker holding that lease |
 
 Timing: the coordinator evicts a silent worker after `--heartbeat-timeout`
-(default 15 s). A worker drops a silent coordinator after 20 s, then
+(default 15 s, at least 5). A worker drops a silent coordinator after 20 s, then
 reconnects with backoff from 0.5 s, doubling to 10 s.
 
 ### 3.3 `JobSpec` (the job you submit)
@@ -674,8 +674,9 @@ Make the command safe to repeat:
   lease. Anything else is silently dropped as stale. `abort` is fenced the
   same way.
 - A **half-open network partition** can run one task on two machines for
-  the window between eviction (15 s) and the worker noticing (20 s). Only
-  the current lease's result and outputs are recorded or published.
+  the window between eviction (15 s) and the worker noticing (20 s), up to
+  8 s with the defaults and none with `--heartbeat-timeout 30`. Only the
+  current lease's result and outputs are recorded or published.
 - **A coordinator restart** turns running tasks back into pending ones.
   Workers kill their tasks and reconnect, and the work is redone. A result
   that was accepted but not yet committed can be lost and replaced by a
@@ -701,8 +702,9 @@ There is no "don't retry this error" classification yet.
 - **Wait for `finished && durable`** when the feature is announced, and
   for just `finished` otherwise. `Client::is_complete` implements this,
   and so do `cmesh wait` and `submit --wait`.
-- If the finish mark fails to commit (a storage error), `durable` never
-  becomes true and `cmesh wait` waits indefinitely. Put an outer timeout
+- While a result or the finish mark cannot be saved, or outputs cannot be
+  published, `durable` stays false and `cmesh wait` waits. The coordinator
+  keeps trying, for as long as storage is broken. Put an outer timeout
   around your adapter.
 - Committed means it survives a crash of the coordinator **process**. It
   survives power loss only if the coordinator runs with `--durable-fsync`.
@@ -737,9 +739,9 @@ There is no "don't retry this error" classification yet.
   - Jobs that depend on it are cancelled in the same batch.
 - A task that succeeds during the window between the cancel and the abort
   stays `Cancelled`, and its outputs are never published.
-- **Cancelling is not reported by exit code.** `cmesh wait` exits `0`
-  for a job **a user cancelled**, because `cancel_reason` is null and no
-  task failed. Check `cancelled > 0` yourself.
+- `cmesh wait` exits `2` for a cancelled job (1.3 and newer; 1.2 exited
+  `0` if a user had cancelled it). Over the protocol, check
+  `cancelled > 0`: `cancel_reason` is null if a user cancelled.
 - Cancelling a finished job: the request is accepted (it is not an error
   for a known id).
 

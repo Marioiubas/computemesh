@@ -364,13 +364,26 @@ impl Storage {
 
     /// Apply a batch of writes in ONE transaction. If any op fails, nothing
     /// from the batch is written and the error is returned.
-    pub fn apply(&mut self, ops: &[Op]) -> Result<()> {
+    pub fn apply<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>) -> Result<()> {
         let tx = self.conn.transaction()?;
-        for (i, op) in ops.iter().enumerate() {
-            apply_one(&tx, op).with_context(|| format!("op {i} of batch: {op:?}"))?;
+        for (i, op) in ops.into_iter().enumerate() {
+            // Not the op itself: it can hold a task's output, and clients get
+            // to see this message.
+            apply_one(&tx, op).with_context(|| match op.job_id() {
+                Some(id) => format!("op {i} of batch (job {id})"),
+                None => format!("op {i} of batch"),
+            })?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Is there a row for job `id`?
+    pub fn has_job(&self, id: u64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM jobs WHERE id = ?1")?
+            .exists([to_i64(id, "job id")?])?)
     }
 
     pub fn insert_job(&mut self, id: u64, spec_json: &str, created_ms: u64) -> Result<()> {
@@ -551,7 +564,24 @@ impl Storage {
 
     /// Atomically increment and return the restart epoch (1 on first call).
     /// Call once per coordinator start.
+    ///
+    /// Always flushed to disk, whatever [`OpenOptions::durable_fsync`] says:
+    /// leases are numbered from the epoch, so if a power loss took it back,
+    /// the next start would hand out leases that workers still hold.
     pub fn bump_epoch(&mut self) -> Result<u64> {
+        let sync: i64 = self
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        // On macOS a plain fsync may leave data in the drive's cache.
+        self.conn.pragma_update(None, "fullfsync", "ON")?;
+        let next = self.increment_epoch();
+        self.conn.pragma_update(None, "fullfsync", "OFF")?;
+        self.conn.pragma_update(None, "synchronous", sync)?;
+        next
+    }
+
+    fn increment_epoch(&mut self) -> Result<u64> {
         let tx = self.conn.transaction()?;
         let cur: Option<String> = tx
             .query_row("SELECT value FROM meta WHERE key = ?1", [META_EPOCH], |r| {
@@ -586,7 +616,47 @@ impl Storage {
     }
 }
 
+/// Did a write fail because the database as a whole cannot be written now
+/// (locked by another process, disk full, I/O error, read-only)? Any other
+/// failure is about the write itself; that includes a damaged page, which
+/// only stops the writes that touch it.
+pub fn is_unavailable(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<rusqlite::Error>())
+        .filter_map(rusqlite::Error::sqlite_error_code)
+        .any(|c| {
+            matches!(
+                c,
+                DatabaseBusy
+                    | DatabaseLocked
+                    | DiskFull
+                    | SystemIoFailure
+                    | ReadOnly
+                    | CannotOpen
+                    | OutOfMemory
+                    | NotADatabase
+            )
+        })
+}
+
 impl Op {
+    /// The job this op writes to, if any.
+    pub fn job_id(&self) -> Option<u64> {
+        match self {
+            Op::InsertJob { id, .. }
+            | Op::MarkCancelled { id, .. }
+            | Op::MarkFinished { id, .. }
+            | Op::DeleteJob { id } => Some(*id),
+            Op::UpsertTask { job_id, .. } | Op::InsertSubmission { job_id, .. } => Some(*job_id),
+            Op::SetMeta { .. }
+            | Op::InsertWorkerToken { .. }
+            | Op::RevokeWorkerToken { .. }
+            | Op::TouchWorkerTokens { .. }
+            | Op::DeleteWorkerTokens { .. } => None,
+        }
+    }
+
     /// The two ops that persist the id counters; append them to a batch to
     /// update the counters atomically with other writes.
     pub fn set_next_ids(next_job: u64, next_lease: u64) -> [Op; 2] {

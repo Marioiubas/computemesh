@@ -588,11 +588,15 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                     drop(workspace);
                 }
             },
+            // On time, not at the next heartbeat: the coordinator gives this
+            // worker's tasks away meanwhile. Messages already here come first.
+            _ = tokio::time::sleep_until((last_inbound + cfg.idle_timeout).into()),
+                if in_rx.is_empty() =>
+            {
+                warn!("coordinator silent for {:?}, reconnecting", cfg.idle_timeout);
+                break;
+            }
             _ = heartbeat.tick() => {
-                if last_inbound.elapsed() > cfg.idle_timeout {
-                    warn!("coordinator silent for {:?}, reconnecting", cfg.idle_timeout);
-                    break;
-                }
                 if out_tx.send(Msg::Heartbeat { running: running.len() as u32 }).is_err() {
                     break;
                 }

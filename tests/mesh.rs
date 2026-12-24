@@ -518,6 +518,30 @@ async fn coordinator_announces_its_features() {
     }
 }
 
+/// The worker notices a silent coordinator on time, not at its next
+/// heartbeat (here 30 s away).
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_leaves_a_silent_coordinator_on_time() {
+    // Pings every 5 s, so to this worker it looks silent.
+    let m = coordinator(Duration::from_secs(60)).await;
+    let mut cfg = worker_cfg(&m, node("w", 1, &[]));
+    cfg.heartbeat = Duration::from_secs(30);
+    cfg.idle_timeout = Duration::from_millis(500);
+    let _w = tokio::spawn(worker::run(cfg));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+    let first = c.status().await.unwrap().0[0].id;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let workers = c.status().await.unwrap().0;
+        if workers.iter().any(|w| w.id != first) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still in its first session");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn completion_becomes_durable_after_commit_and_across_restart() {
     let first = coordinator(Duration::from_secs(5)).await;
@@ -2294,6 +2318,8 @@ async fn second_cancel_lasts_after_one_that_did_not_commit() {
     c.cancel(id).await.unwrap_err();
     drop(lock);
     c.cancel(id).await.unwrap();
+    // `cmesh wait` returns too: the finish mark was lost with the first cancel.
+    wait_until(&mut c, id, Duration::from_secs(10), |v| v.durable).await;
 
     let second = restart_after_failed_cancel(&first, c).await;
     let mut c = client(&second).await;

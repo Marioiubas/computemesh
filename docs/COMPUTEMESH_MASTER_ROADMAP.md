@@ -130,7 +130,7 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 | 1.3 worker without `--broker` | Runs native jobs only. Broker jobs are not placed on it. |
 | 1.3 worker with a missing or broken `--broker` | Refuses to start. |
 | 1.0–1.2 database opened by 1.3 | Migrated to schema 4. Tested with a real database written by the 1.2.1 binary (`tests/upgrade.rs`): jobs, stored output and pending work survive the SQLite 3.50 → 3.54 upgrade. |
-| 1.3 database opened by 1.0–1.2 | Refused (`min_version` 1.3.0). Back up the state directory before upgrading. |
+| 1.3 database opened by 1.0–1.2 | Refused (its schema version is newer). Back up the state directory before upgrading. |
 | `--json` consumers | `computemesh.cli/v1` only grows compatibly. Fields are added; none are removed or renamed. |
 | Commands with their own `--isolation` or `--broker-*` option | From 1.3.0-rc.11 they need `--` before them (`cmesh submit -- docker run --isolation …`); without it `cmesh` refuses them (exit 2). Every other command line works as in 1.2. |
 | Older clients, 1.3 coordinator | Plain jobs work. Clients up to 1.3.0-rc.10 still drop misplaced isolation options and run the job natively, which the coordinator cannot detect. Upgrade the clients too. |

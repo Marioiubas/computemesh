@@ -1105,6 +1105,17 @@ pub fn publication(outcome: crate::scheduler::Completion, r: &TaskResult) -> Pub
     }
 }
 
+/// After [`Hub::publish`] failed: is it worth trying again? Not if the
+/// output manifest is gone or damaged.
+pub fn publish_may_succeed_later(e: &anyhow::Error) -> bool {
+    use crate::artifacts::ArtifactError as E;
+    match e.downcast_ref::<E>() {
+        Some(E::Io(io)) => io.kind() != std::io::ErrorKind::NotFound,
+        Some(E::Index(_)) | None => true,
+        Some(_) => false,
+    }
+}
+
 /// Startup reconciliation of pins with the restored jobs. Blocking.
 ///
 /// * `candidate:<lease>` owners whose lease produced a committed, successful

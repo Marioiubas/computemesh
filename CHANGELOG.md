@@ -29,6 +29,35 @@ the failure semantics only change in backward-compatible ways.
   transcodes a folder of clips, one per task, and checks each result against
   its source. (#4)
 
+### Changed
+
+- `cmesh coordinator --heartbeat-timeout` below 5 is raised to 5, with a
+  warning. Workers send a heartbeat every 3 seconds, so 1 or 2 dropped
+  healthy workers until their tasks failed.
+
+### Fixed
+
+- **A job reported as saved could lose a result.** If a task's result could
+  not be saved (disk full, database locked) and storage then recovered, the
+  job was still reported `durable` and `cmesh wait` exited 0. After a
+  coordinator restart that task ran again, and the job could end as failed.
+  The coordinator now keeps what it could not save and tries again until it
+  can, and never saves a job's finish before all its results. No restart is
+  needed after storage recovers. A job left incomplete like this by an older
+  version runs its missing tasks again before it counts as finished.
+- **`durable` now waits until every output can be fetched.** A `cmesh fetch`
+  right after `cmesh wait` could fail with `not authorized` if an earlier
+  task had many outputs, and a failed publication was never tried again.
+- **Two coordinators on one state directory.** The second one is refused
+  before it changes anything. It used to delete uploads of the first even if
+  it could not start, and on another port both ran the same jobs.
+- Cancelling a job again after a cancel that could not be saved now makes it
+  and the jobs that depend on it `durable`, so `cmesh wait` returns.
+- A `--request-id` is free again even if deleting its old job failed at first.
+- A worker leaves a silent coordinator after 20 seconds, not up to 23.
+- The coordinator's restart counter is always flushed to disk, so leases stay
+  unique after a power loss without `--durable-fsync` too.
+
 ## [1.4.1] - 2026-12-23
 
 A bug-fix release for coordinators: it changes what happens after a cancel

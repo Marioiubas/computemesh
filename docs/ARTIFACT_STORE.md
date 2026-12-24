@@ -187,7 +187,7 @@ file still growing cannot exceed them), and opens each file with
 `O_NOFOLLOW`.
 
 **Residual risk.** Collection assumes the task has finished. A process that
-keeps running (possible on Windows, where only the shell is killed) could
+keeps running (one that left the task's process group, for example) could
 swap a directory for a symlink between the walk's type check and its
 `read_dir`; a full defence needs `openat`-style traversal and is future
 work. Hard links *into* the workspace are collected as ordinary files: they

@@ -251,14 +251,18 @@ State lives in `<state-dir>/state.db` (SQLite, WAL mode).
   without writing every lease to disk.
 * **Group commit.** The storage thread takes everything queued when it wakes
   up (up to 1,024 batches) and commits it as one transaction. If that
-  transaction fails, each batch is retried on its own so one bad op only
-  loses its own batch.
+  transaction fails, each batch is written on its own. A state change that
+  still fails is kept and tried again every second, and later changes of the
+  same job wait behind it. Requests that a client is waiting for (submit,
+  cancel, tokens) are not tried again: the client is told.
 * **Acknowledgements.** `Submit` and `CancelJob` are answered only after
   their batch commits. Task completions are not acknowledged to anyone; a
   crash can lose the last few, and those tasks run again. The batch holding
-  a job's finish mark is sent acknowledged, and only when it commits does
-  the job report `durable` (1.0.1+); batches commit in queue order, so the
-  job's earlier results are on disk by then.
+  a job's finish mark is sent acknowledged, and only when it commits and
+  the job's outputs are published does the job report `durable` (1.0.1+);
+  the batches of a job commit in order, so its results are on disk by then.
+* **One coordinator per state directory.** A running coordinator holds a
+  lock on `coordinator.lock` in it until its last write is done.
 * **Durability level.** Default `synchronous=NORMAL`: committed data
   survives a process crash or kill; the last transactions can be lost on
   power loss or kernel crash, but the database is never corrupted.
@@ -287,11 +291,11 @@ anything about connections. Finished jobs are deleted after
 
 ## Platform notes
 
-Process-group cleanup (killing the whole tree a task started) is Unix-only.
-On Windows the worker runs `cmd /C` and only that shell is killed on
-timeout, cancel or disconnect; child processes it started keep running.
-CI runs the full test suite on Linux and macOS and builds plus runs the
-unit tests on Windows; the end-to-end tests are Unix-only.
+On timeout, cancel or disconnect the worker kills the whole process tree a
+task started: its process group on Unix, a Job Object on Windows, where
+tasks run under `cmd /C`. See [platforms.md](platforms.md) for the limits.
+CI runs the full test suite on Linux and macOS. On Windows it runs the unit
+tests and `tests/windows.rs`, which covers the main paths end to end.
 
 ## Alternatives considered
 
