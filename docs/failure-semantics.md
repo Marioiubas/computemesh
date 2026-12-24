@@ -66,10 +66,22 @@ kill the run it was meant for.
 ### A task exits non-zero
 
 Counts as one failed attempt. The task goes to the **back** of its job's
-queue and is retried, possibly on another machine, until it has failed
-`--attempts` times (default 3); then it is `Failed`. `$CMESH_ATTEMPT` tells
-the task which attempt it is (1-based, counting failures and losses). The
-last 8 KiB of stdout and stderr of the latest attempt is kept: `cmesh job
+queue and is retried until it has failed `--attempts` times (default 3);
+then it is `Failed`. A retry goes to a machine the task has not failed on
+yet. If those are all busy it waits for one, because a machine that lacks a
+tool or has a full disk fails tasks at once and would otherwise use up every
+attempt. It returns to a machine it failed on only if:
+
+* no other connected machine could take it: none meets the job's
+  requirements, or services hold the room it needs; or
+* no such retry could be placed for 10 minutes. Then one goes back, and
+  the wait starts again.
+
+The coordinator forgets where a task failed when it restarts, and a worker
+that reconnects counts as new. Services restart wherever there is room.
+
+`$CMESH_ATTEMPT` tells the task which attempt it is (1-based, counting
+failures and losses). The last 8 KiB of stdout and stderr of the latest attempt is kept: `cmesh job
 <id> --failed --output`.
 
 A command that cannot be started at all (for example a `--cwd` that doesn't

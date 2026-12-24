@@ -686,7 +686,7 @@ Make the command safe to repeat:
 
 | Event | Effect |
 |---|---|
-| Non-zero exit, timeout, failure to start, rejected outputs | Counts as a failed attempt (`TaskView.attempts += 1`). The task goes to the **back** of the queue until `max_attempts` (default 3), then becomes `Failed` |
+| Non-zero exit, timeout, failure to start, rejected outputs | Counts as a failed attempt (`TaskView.attempts += 1`). The task goes to the **back** of the queue until `max_attempts` (default 3), then becomes `Failed`. Retries avoid workers the task already failed on while another could take it |
 | Worker crash, disconnect or eviction | Counts as a loss, not an attempt. The task goes to the **front** of the queue. After 5 losses (`MAX_LOSSES`) a batch task is `Failed`. Services are never failed this way |
 | Coordinator restart | Requeued. Counts as neither an attempt nor a loss |
 

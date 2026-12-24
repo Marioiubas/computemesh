@@ -31,6 +31,15 @@ the failure semantics only change in backward-compatible ways.
 
 ### Changed
 
+- **A failed task is retried on another machine.** It used to go to whichever
+  worker had the most free slots, which was often the one that had just
+  failed it: with one healthy worker and one that lacked a tool, 88 of 100
+  tasks used up their three attempts and failed. A retry now avoids the
+  workers that task failed on, and waits if the others are busy and one of
+  them could take it. If none can be placed for 10 minutes, one goes back
+  to a worker it failed on. A job whose command fails everywhere still fails
+  after `--attempts` attempts, but can take longer to do so if the other
+  workers are busy.
 - `cmesh coordinator --heartbeat-timeout` below 5 is raised to 5, with a
   warning. Workers send a heartbeat every 3 seconds, so 1 or 2 dropped
   healthy workers until their tasks failed.

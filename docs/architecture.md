@@ -161,7 +161,11 @@ Measured: about 234 ns per complete+schedule round with 1,000,000 tasks
 pending, versus about 15 ms in v0.1 ([benchmarks.md](benchmarks.md)).
 
 Placement is "least loaded eligible worker" (most free slots, then lowest
-id). Jobs are served oldest first; if a job's head task fits nowhere, that
+id). A task that failed skips the workers it failed on while another one
+could take it, now or once the batch work there ends. Such retries are
+queued in groups that failed on the same workers, and only the head of each
+group is looked at, so the cost grows with the number of groups, not of
+retries. Jobs are served oldest first; if a job's head task fits nowhere, that
 job is skipped for this round, so a younger job with smaller tasks can use
 capacity an older job with big tasks is waiting for. This is a deliberate,
 documented priority inversion that avoids head-of-line blocking.

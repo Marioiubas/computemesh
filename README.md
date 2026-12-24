@@ -451,7 +451,7 @@ Read more:
 
 | Event | What happens |
 |---|---|
-| Task exits non-zero | Retried (back of the queue) until `--attempts` failures, then `Failed` |
+| Task exits non-zero | Retried (back of the queue, on another machine if one can take it) until `--attempts` failures, then `Failed` |
 | Task exceeds `--timeout` | Process tree killed; counts as a failed attempt |
 | Worker crashes / disconnects | Its tasks are requeued at the front; no attempt used; after 5 such losses a task fails |
 | Worker freezes (no heartbeat for `--heartbeat-timeout`) | Evicted and treated like a disconnect |

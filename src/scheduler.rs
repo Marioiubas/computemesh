@@ -171,6 +171,20 @@ pub struct RestoredTask {
     pub last: Option<TaskResult>,
 }
 
+/// How long retries wait for a worker they have not failed on while none of
+/// them gets one. Then a single one goes back to a worker it failed on, and
+/// the wait starts again: a broken machine uses up few attempts, and no
+/// retry waits for ever beside an idle one.
+const RETRY_WAIT: Duration = Duration::from_secs(600);
+
+/// Pending tasks that failed on the same workers.
+#[derive(Debug)]
+struct Retries {
+    queue: VecDeque<usize>,
+    /// When one of them was last placed (or the first one queued).
+    since: Instant,
+}
+
 #[derive(Debug)]
 pub struct Job {
     pub id: JobId,
@@ -183,8 +197,16 @@ pub struct Job {
     /// Set by [`Scheduler::cancel`]: nothing of this job is ever requeued.
     pub cancelled: bool,
     /// Pending task slots in dispatch order. Invariant: contains exactly the
-    /// slots whose status is `Pending`, each once.
+    /// slots whose status is `Pending` and that are not in `retries`, each
+    /// once.
     pending: VecDeque<usize>,
+    /// Pending batch tasks that already failed, in queue order, grouped by
+    /// the workers they failed on (sorted). Everything in a group can go to
+    /// the same workers, so scheduling only looks at its first task.
+    retries: BTreeMap<Vec<WorkerId>, Retries>,
+    /// Workers each unfinished batch task has failed on, sorted. Not saved:
+    /// after a restart workers have new ids anyway.
+    failed_on: HashMap<usize, Vec<WorkerId>>,
     /// Task count per status (indexed by `status_idx`).
     counts: [usize; 5],
     /// Tasks whose `worker` is set (resources still reserved).
@@ -226,6 +248,8 @@ impl Job {
             finished_unix_ms: None,
             cancelled: false,
             pending,
+            retries: BTreeMap::new(),
+            failed_on: HashMap::new(),
             counts,
             held: 0,
             cancel_reason: None,
@@ -332,7 +356,36 @@ impl Job {
 
     /// Number of queued (pending) tasks.
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.retries.values().map(|r| r.queue.len()).sum::<usize>()
+    }
+
+    /// Is any task queued?
+    fn has_queued(&self) -> bool {
+        !self.pending.is_empty() || !self.retries.is_empty()
+    }
+
+    /// Queues a pending task: at the front if its worker was lost (it has
+    /// already waited once), else at the back.
+    fn enqueue(&mut self, slot: usize, front: bool) {
+        let q = match self.failed_on.get(&slot) {
+            Some(workers) => {
+                let new = || Retries {
+                    queue: VecDeque::new(),
+                    since: Instant::now(),
+                };
+                &mut self
+                    .retries
+                    .entry(workers.clone())
+                    .or_insert_with(new)
+                    .queue
+            }
+            None => &mut self.pending,
+        };
+        if front {
+            q.push_front(slot);
+        } else {
+            q.push_back(slot);
+        }
     }
 
     /// Tasks that have left their initial state, in the form
@@ -390,6 +443,34 @@ pub struct InFlight {
     /// its start record commits (CM13-04). Its worker has not been told to
     /// start it, so losing the worker loses nothing that ran (CM13-05).
     pub unsent: bool,
+    /// A service replica: it holds its resources until the service stops.
+    pub service: bool,
+}
+
+/// Picks the worker for a task that has failed on `failed_on` before: the
+/// one with the most free slots (then the lowest id) that it has not failed
+/// on. If none of those is free, any other, but only if none could take the
+/// task even once the batch work there has ended, or if it is `overdue`.
+///
+/// A worker that has completed other tasks of the job is no exception: it
+/// may lack what only some of them need.
+///
+/// `None` if nothing is free, or it should wait for a better worker.
+fn place(
+    workers: &HashMap<WorkerId, Worker>,
+    spec: &JobSpec,
+    failed_on: &[WorkerId],
+    overdue: bool,
+) -> Option<WorkerId> {
+    let fits = || workers.values().filter(|w| w.fits_now(spec));
+    let load = |w: &&Worker| (w.free_slots(), Reverse(w.id));
+    let new = |w: &&Worker| !failed_on.contains(&w.id);
+    if let Some(w) = fits().filter(new).max_by_key(load) {
+        return Some(w.id);
+    }
+    let any = fits().max_by_key(load)?;
+    let wait = !overdue && workers.values().any(|w| new(&w) && w.fits_later(spec));
+    (!wait).then_some(any.id)
 }
 
 #[derive(Debug)]
@@ -432,6 +513,23 @@ impl Worker {
             && (spec.mem_mb == 0 || self.free_mem_mb() >= spec.mem_mb)
             && self.eligible(spec)
             && self.pick_gpus(spec).is_some()
+    }
+
+    /// Could this worker run a task of `spec` once its batch tasks have
+    /// ended? Services do not end, so what they hold does not count.
+    fn fits_later(&self, spec: &JobSpec) -> bool {
+        let services = || self.inflight.values().filter(|f| f.service);
+        let slots: u32 = services().map(|f| f.cpus).sum();
+        let mem: u64 = services().map(|f| f.mem_mb).sum();
+        let gpus = self
+            .info
+            .usable_gpus()
+            .iter()
+            .filter(|g| gpu_fits(g, spec) && !services().any(|f| f.gpus.contains(&g.index)));
+        self.eligible(spec)
+            && self.info.slots.saturating_sub(slots) >= spec.cpus.max(1)
+            && (spec.mem_mb == 0 || self.info.mem_mb.saturating_sub(mem) >= spec.mem_mb)
+            && (spec.gpus == 0 || gpus.count() >= spec.gpus as usize)
     }
 
     /// The free GPUs a task of `spec` would get here right now, or `None`
@@ -603,6 +701,8 @@ pub struct Scheduler {
     /// Pending-queue elements examined by `schedule` (cost probe for tests
     /// and metrics; never reset).
     queue_touches: u64,
+    /// [`RETRY_WAIT`], shorter in tests.
+    retry_wait: Duration,
     /// Service replicas waiting out their restart backoff: `Pending`, but
     /// not in their job's queue until the time passes.
     delayed: BTreeSet<(Instant, JobId, usize)>,
@@ -893,6 +993,7 @@ impl Scheduler {
             next_job: next_job.max(1),
             next_lease: next_lease.max(1),
             queue_touches: 0,
+            retry_wait: RETRY_WAIT,
             delayed: BTreeSet::new(),
         }
     }
@@ -1108,12 +1209,12 @@ impl Scheduler {
                 // A service keeps its replicas whatever happens to workers.
                 if job.tasks[slot].losses >= MAX_LOSSES && job.spec.service.is_none() {
                     job.set_status(slot, TaskStatus::Failed);
+                    job.failed_on.remove(&slot);
                 } else if job.cancelled {
                     job.set_status(slot, TaskStatus::Cancelled);
                 } else {
                     job.set_status(slot, TaskStatus::Pending);
-                    // Lost work goes to the front: it has already waited once.
-                    job.pending.push_front(slot);
+                    job.enqueue(slot, true);
                     self.ready.insert(job_id);
                     requeued += 1;
                 }
@@ -1224,7 +1325,7 @@ impl Scheduler {
         }
         let deps = job.spec.dependencies();
         if deps.is_empty() {
-            if !job.pending.is_empty() && job.runnable() {
+            if job.has_queued() && job.runnable() {
                 self.ready.insert(id);
             }
             return;
@@ -1283,7 +1384,7 @@ impl Scheduler {
             self.events.push(DepEvent::NeedsInputs(id));
             return;
         }
-        if !job.pending.is_empty() && job.runnable() {
+        if job.has_queued() && job.runnable() {
             self.ready.insert(id);
         }
         self.events.push(DepEvent::Released(id));
@@ -1469,9 +1570,12 @@ impl Scheduler {
     fn cancel_inner(&mut self, id: JobId) -> Option<(Vec<(WorkerId, Abort)>, bool)> {
         let job = self.jobs.get_mut(&id)?;
         job.cancelled = true;
-        while let Some(slot) = job.pending.pop_front() {
+        let retries = std::mem::take(&mut job.retries);
+        let retries = retries.into_values().flat_map(|r| r.queue);
+        for slot in std::mem::take(&mut job.pending).into_iter().chain(retries) {
             job.set_status(slot, TaskStatus::Cancelled);
         }
+        job.failed_on.clear();
         if job.spec.service.is_some() {
             // Replicas waiting out a restart backoff are pending but not
             // queued; their `delayed` entries are skipped once cancelled.
@@ -1578,9 +1682,19 @@ impl Scheduler {
                 job.set_status(slot, TaskStatus::Failed);
             } else {
                 job.set_status(slot, TaskStatus::Pending);
-                job.pending.push_back(slot);
+                let on = job.failed_on.entry(slot).or_default();
+                if let Err(i) = on.binary_search(&from) {
+                    on.insert(i, from);
+                }
+                job.enqueue(slot, false);
                 self.ready.insert(r.job);
             }
+        }
+        if matches!(
+            job.tasks[slot].status,
+            TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Cancelled
+        ) {
+            job.failed_on.remove(&slot);
         }
         job.tasks[slot].last = Some(Box::new(r));
         if job.mark_finished_if_done() {
@@ -1597,6 +1711,12 @@ impl Scheduler {
     /// satisfy the job's tag/memory requirements and have enough free slots
     /// and unreserved memory right now, pick the one with the most free
     /// slots (ties broken by lowest id, so runs are reproducible).
+    ///
+    /// A task that failed goes to a worker it has not failed on, as long as
+    /// one is connected that could take it once the batch work there ends:
+    /// a machine that lacks a tool fails tasks at once, so it is usually the
+    /// least loaded one, and would otherwise use up every attempt. It does
+    /// not wait for ever ([`RETRY_WAIT`]).
     ///
     /// All tasks of a job have identical requirements, so when a job's head
     /// task fits no worker the rest of that job is skipped for this round and
@@ -1619,7 +1739,7 @@ impl Scheduler {
             let (_, job_id, slot) = first;
             if let Some(job) = self.jobs.get_mut(&job_id) {
                 if !job.cancelled && job.tasks[slot].status == TaskStatus::Pending {
-                    job.pending.push_back(slot);
+                    job.enqueue(slot, false);
                     self.ready.insert(job_id);
                 }
             }
@@ -1638,68 +1758,97 @@ impl Scheduler {
             };
             let need = job.spec.cpus.max(1);
             let inputs = job.inputs();
-            while free > 0 {
-                let Some(&slot) = job.pending.front() else {
-                    break;
+            // Tasks that never failed first, then retries.
+            let mut group: Option<Vec<WorkerId>> = None;
+            loop {
+                while free > 0 {
+                    let failed_on = group.as_deref().unwrap_or(&[]);
+                    let mut retries = group.as_ref().and_then(|g| job.retries.get_mut(g));
+                    let front = match &retries {
+                        None => job.pending.front(),
+                        Some(r) => r.queue.front(),
+                    };
+                    let Some(&slot) = front else {
+                        break;
+                    };
+                    let overdue = retries
+                        .as_ref()
+                        .is_some_and(|r| now.saturating_duration_since(r.since) >= self.retry_wait);
+                    self.queue_touches += 1;
+                    let Some(wid) = place(&self.workers, &job.spec, failed_on, overdue) else {
+                        break;
+                    };
+                    match &mut retries {
+                        None => job.pending.pop_front(),
+                        Some(r) => {
+                            r.since = now;
+                            r.queue.pop_front()
+                        }
+                    };
+                    let lease = self.next_lease;
+                    self.next_lease += 1;
+                    let w = self.workers.get_mut(&wid).expect("worker exists");
+                    let gpus = w.pick_gpus(&job.spec).expect("fits_now checked the gpus");
+                    w.reserve(
+                        (job_id, slot),
+                        InFlight {
+                            lease,
+                            cpus: need,
+                            mem_mb: job.spec.mem_mb,
+                            gpus: gpus.clone(),
+                            service: job.spec.service.is_some(),
+                            unsent: job.spec.service.is_some(),
+                        },
+                    );
+                    free -= need as u64;
+                    job.set_status(slot, TaskStatus::Running);
+                    job.held += 1;
+                    let task = &mut job.tasks[slot];
+                    task.worker = Some(wid);
+                    task.lease = lease;
+                    task.replica = None;
+                    task.endpoint = None;
+                    let spec = &job.spec;
+                    out.push(Assignment {
+                        worker: wid,
+                        task: TaskSpec {
+                            job: job_id,
+                            slot,
+                            index: task.index,
+                            attempt: task.attempts + task.losses + 1,
+                            lease,
+                            command: spec.render(job_id, task.index),
+                            cpus: need,
+                            timeout_secs: spec.timeout_secs,
+                            cwd: spec.cwd.clone(),
+                            env: spec.env.clone(),
+                            inputs,
+                            collect: spec.collect.clone(),
+                            max_output_bytes: spec.max_output_bytes,
+                            gpus,
+                            service: spec.service.clone(),
+                            isolation: spec.isolation,
+                            broker: spec.broker.clone(),
+                        },
+                    });
+                }
+                // Next group of retries.
+                let after = match &group {
+                    None => Bound::Unbounded,
+                    Some(g) => Bound::Excluded(g.clone()),
                 };
-                self.queue_touches += 1;
-                let best = self
-                    .workers
-                    .values()
-                    .filter(|w| w.fits_now(&job.spec))
-                    .max_by_key(|w| (w.free_slots(), Reverse(w.id)))
-                    .map(|w| w.id);
-                let Some(wid) = best else {
+                if let Some(g) = &group {
+                    if job.retries.get(g).is_some_and(|r| r.queue.is_empty()) {
+                        job.retries.remove(g);
+                    }
+                }
+                let next = job.retries.range((after, Bound::Unbounded)).next();
+                group = next.map(|(g, _)| g.clone());
+                if group.is_none() || free == 0 {
                     break;
-                };
-                job.pending.pop_front();
-                let lease = self.next_lease;
-                self.next_lease += 1;
-                let w = self.workers.get_mut(&wid).expect("worker exists");
-                let gpus = w.pick_gpus(&job.spec).expect("fits_now checked the gpus");
-                w.reserve(
-                    (job_id, slot),
-                    InFlight {
-                        lease,
-                        cpus: need,
-                        mem_mb: job.spec.mem_mb,
-                        gpus: gpus.clone(),
-                        unsent: job.spec.service.is_some(),
-                    },
-                );
-                free -= need as u64;
-                job.set_status(slot, TaskStatus::Running);
-                job.held += 1;
-                let task = &mut job.tasks[slot];
-                task.worker = Some(wid);
-                task.lease = lease;
-                task.replica = None;
-                task.endpoint = None;
-                let spec = &job.spec;
-                out.push(Assignment {
-                    worker: wid,
-                    task: TaskSpec {
-                        job: job_id,
-                        slot,
-                        index: task.index,
-                        attempt: task.attempts + task.losses + 1,
-                        lease,
-                        command: spec.render(job_id, task.index),
-                        cpus: need,
-                        timeout_secs: spec.timeout_secs,
-                        cwd: spec.cwd.clone(),
-                        env: spec.env.clone(),
-                        inputs,
-                        collect: spec.collect.clone(),
-                        max_output_bytes: spec.max_output_bytes,
-                        gpus,
-                        service: spec.service.clone(),
-                        isolation: spec.isolation,
-                        broker: spec.broker.clone(),
-                    },
-                });
+                }
             }
-            if job.pending.is_empty() {
+            if !job.has_queued() {
                 self.ready.remove(&job_id);
             }
         }
@@ -1888,6 +2037,17 @@ impl Scheduler {
             .map(|w| w.id)
     }
 
+    /// Have some retries waited so long for another worker that
+    /// [`Self::schedule`] may now send one back to a worker it failed on?
+    /// Nothing else may trigger that, so the coordinator asks regularly.
+    pub fn retry_overdue(&self) -> bool {
+        self.ready
+            .iter()
+            .filter_map(|id| self.jobs.get(id))
+            .flat_map(|j| j.retries.values())
+            .any(|r| r.since.elapsed() >= self.retry_wait)
+    }
+
     /// Jobs that were cancelled because `id` was, directly or through other
     /// jobs, oldest first. None if `id` succeeded: whatever cancelled them
     /// was something else, which may not be saved.
@@ -1958,7 +2118,7 @@ impl Scheduler {
                 from.join(", ")
             )];
         }
-        if job.pending.is_empty() {
+        if !job.has_queued() {
             return Vec::new();
         }
         let infos: Vec<&NodeInfo> = self.workers.values().map(|w| &w.info).collect();
@@ -2530,6 +2690,22 @@ mod tests {
             for &slot in &job.pending {
                 assert!(queued.insert(slot), "slot queued twice");
                 assert_eq!(job.tasks[slot].status, TaskStatus::Pending);
+                assert!(!job.failed_on.contains_key(&slot), "retry in wrong queue");
+            }
+            for (on, r) in &job.retries {
+                assert!(!r.queue.is_empty(), "empty retry group kept");
+                for slot in &r.queue {
+                    assert!(queued.insert(*slot), "slot queued twice");
+                    assert_eq!(job.tasks[*slot].status, TaskStatus::Pending);
+                    assert_eq!(job.failed_on.get(slot), Some(on));
+                }
+            }
+            for slot in job.failed_on.keys() {
+                let t = &job.tasks[*slot];
+                assert!(
+                    matches!(t.status, TaskStatus::Pending | TaskStatus::Running),
+                    "finished task remembers workers"
+                );
             }
             // Service replicas waiting out a restart backoff are pending but
             // not queued; each is in `delayed` once.
@@ -2548,12 +2724,12 @@ mod tests {
             assert_eq!(queued.len() + waiting.len(), job.count(TaskStatus::Pending));
             assert_eq!(
                 s.ready.contains(&job.id),
-                !job.pending.is_empty() && job.runnable()
+                job.has_queued() && job.runnable()
             );
             assert_eq!(job.finished_at.is_some(), job.is_finished());
             assert_eq!(job.finished_unix_ms.is_some(), job.is_finished());
             if job.cancelled {
-                assert!(job.pending.is_empty(), "cancelled job has queued work");
+                assert!(!job.has_queued(), "cancelled job has queued work");
             }
             // Dependencies.
             if job.is_finished() {
@@ -2624,6 +2800,198 @@ mod tests {
         check_invariants(&s);
     }
 
+    /// Runs everything until nothing is left to do. Tasks fail on the
+    /// workers in `broken`, which answer before the others do.
+    fn run_with_broken(s: &mut Scheduler, broken: &[WorkerId]) {
+        let mut running = Vec::new();
+        loop {
+            running.extend(s.schedule());
+            check_invariants(s);
+            if running.is_empty() {
+                return;
+            }
+            let i = running
+                .iter()
+                .position(|a: &Assignment| broken.contains(&a.worker))
+                .unwrap_or(0);
+            let a = running.remove(i);
+            accept(s, &a, !broken.contains(&a.worker));
+        }
+    }
+
+    #[test]
+    fn broken_worker_does_not_use_up_the_attempts() {
+        for broken in [vec![1], vec![2], vec![1, 3]] {
+            let mut s = Scheduler::new();
+            for id in 1..=3 {
+                s.add_worker(id, node("w", 4, 0, &[]));
+            }
+            let mut spec = job(100);
+            spec.max_attempts = 3;
+            let (id, _) = s.submit(spec).unwrap();
+            run_with_broken(&mut s, &broken);
+            let v = s.job(id).unwrap().view();
+            assert_eq!((v.succeeded, v.failed), (100, 0), "broken {broken:?}");
+        }
+    }
+
+    #[test]
+    fn task_that_fails_everywhere_still_fails() {
+        for workers in 1..=3 {
+            let mut s = Scheduler::new();
+            for id in 1..=workers {
+                s.add_worker(id, node("w", 2, 0, &[]));
+            }
+            let mut spec = job(10);
+            spec.max_attempts = 5;
+            let (id, _) = s.submit(spec).unwrap();
+            let all: Vec<_> = (1..=workers).collect();
+            run_with_broken(&mut s, &all);
+            let j = s.job(id).unwrap();
+            assert_eq!(j.view().failed, 10);
+            assert!(j.tasks.iter().all(|t| t.attempts == 5));
+        }
+    }
+
+    #[test]
+    fn retry_waits_for_another_worker_only_while_there_is_one() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("bad", 4, 0, &[]));
+        s.add_worker(2, node("good", 1, 0, &[]));
+        // Batch work fills worker 2; it will end, so the retry waits for it.
+        let mut on_good = job(1);
+        on_good.max_attempts = 1;
+        let blocker = {
+            s.workers.get_mut(&1).unwrap().busy_slots = 4;
+            s.submit(on_good).unwrap();
+            let a = s.schedule();
+            s.workers.get_mut(&1).unwrap().busy_slots = 0;
+            a.into_iter().next().unwrap()
+        };
+        assert_eq!(blocker.worker, 2);
+        s.submit(job(1)).unwrap();
+        let a = s.schedule().remove(0);
+        assert_eq!(a.worker, 1);
+        accept(&mut s, &a, false);
+        assert!(s.schedule().is_empty(), "worker 1 failed it already");
+        check_invariants(&s);
+        // Another job is not held up by the waiting retry.
+        s.submit(job(1)).unwrap();
+        assert_eq!(s.schedule()[0].worker, 1);
+        // Worker 2 leaves: back to worker 1 rather than waiting for ever.
+        s.remove_worker(2);
+        let a = s.schedule();
+        assert!(a.iter().any(|a| a.task.attempt == 2 && a.worker == 1));
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn retry_does_not_wait_for_a_worker_full_of_services() {
+        let mut s = Scheduler::new();
+        s.add_worker(2, service_node("host", 1));
+        s.submit(service(1)).unwrap();
+        assert_eq!(s.schedule()[0].worker, 2);
+        s.add_worker(1, node("w", 1, 0, &[]));
+        s.submit(job(1)).unwrap();
+        let a = s.schedule().remove(0);
+        accept(&mut s, &a, false);
+        assert_eq!(s.schedule()[0].worker, 1, "worker 2 never gets free");
+        check_invariants(&s);
+    }
+
+    /// Worker 2 always has some batch work, so it could take the retry
+    /// "later" but never has the room. Worker 1, where it failed, is idle.
+    #[test]
+    fn retry_does_not_wait_for_ever_beside_an_idle_worker() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("idle", 4, 0, &[]));
+        s.add_worker(2, node("busy", 4, 0, &["x"]));
+        let stream = |s: &mut Scheduler| {
+            let mut j = job(1);
+            j.require_tags = vec!["x".into()];
+            s.submit(j).unwrap();
+        };
+        for _ in 0..8 {
+            stream(&mut s);
+        }
+        let mut running: VecDeque<_> = s.schedule().into();
+        let mut big = job(1);
+        big.cpus = 4;
+        let (id, _) = s.submit(big).unwrap();
+        let a = s.schedule().remove(0);
+        assert_eq!((a.worker, a.task.job), (1, id));
+        accept(&mut s, &a, false);
+        for _ in 0..100 {
+            running.extend(s.schedule());
+            assert!(running.iter().all(|a| a.task.job != id));
+            let a = running.pop_front().unwrap();
+            accept(&mut s, &a, true);
+            stream(&mut s);
+        }
+        assert!(!s.retry_overdue());
+        s.retry_wait = Duration::ZERO;
+        assert!(s.retry_overdue());
+        let again = s.schedule().into_iter().find(|a| a.task.job == id);
+        assert_eq!(again.expect("waited long enough").worker, 1);
+        assert!(!s.retry_overdue());
+        check_invariants(&s);
+    }
+
+    /// Only one retry per wait goes back to a broken worker.
+    #[test]
+    fn overdue_retries_go_back_one_at_a_time() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("bad", 4, 0, &[]));
+        s.add_worker(2, node("good", 1, 0, &[]));
+        s.submit(job(20)).unwrap();
+        let mut n = 0;
+        loop {
+            let bad: Vec<_> = s.schedule().into_iter().filter(|a| a.worker == 1).collect();
+            if bad.is_empty() {
+                break;
+            }
+            for a in bad {
+                accept(&mut s, &a, false);
+                n += 1;
+            }
+        }
+        assert_eq!(n, 19, "every task but the one on worker 2 failed once");
+        s.retry_wait = Duration::from_millis(5);
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(s.schedule().len(), 1);
+        s.retry_wait = RETRY_WAIT;
+        assert!(s.schedule().is_empty());
+        check_invariants(&s);
+    }
+
+    /// Worker 1 has many slots but lacks a tool that every other task
+    /// needs. Worker 2 is healthy, and busy until worker 1 has nothing left
+    /// to do.
+    #[test]
+    fn partly_broken_worker_does_not_use_up_the_attempts() {
+        let mut s = Scheduler::new();
+        s.add_worker(2, node("good", 1, 0, &[]));
+        s.submit(job(1)).unwrap();
+        let busy = s.schedule().remove(0);
+        s.add_worker(1, node("partly", 32, 0, &[]));
+        let (id, _) = s.submit(job(100)).unwrap();
+        let ok = |a: &Assignment| a.worker == 2 || a.task.slot.is_multiple_of(2);
+        let mut running: VecDeque<_> = s.schedule().into();
+        while let Some(a) = running.pop_front() {
+            accept(&mut s, &a, ok(&a));
+            running.extend(s.schedule());
+        }
+        assert_eq!(s.job(id).unwrap().count(TaskStatus::Pending), 50);
+        accept(&mut s, &busy, true);
+        running.extend(s.schedule());
+        while let Some(a) = running.pop_front() {
+            accept(&mut s, &a, ok(&a));
+            running.extend(s.schedule());
+        }
+        assert!(s.job(id).unwrap().all_succeeded());
+        check_invariants(&s);
+    }
+
     /// Job 3 runs after jobs 1 and 2. Job 1 succeeded and job 2 was
     /// cancelled, so only job 2 may answer for the cancel of job 3.
     #[test]
@@ -2642,6 +3010,32 @@ mod tests {
         };
         assert_eq!(ids(&s, b), [c, d]);
         assert!(ids(&s, a).is_empty());
+    }
+
+    /// A long queue of waiting retries must not be walked on every event.
+    #[test]
+    fn waiting_retries_cost_nothing_per_event() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, node("bad", 8, 0, &[]));
+        s.add_worker(2, node("good", 1, 0, &[]));
+        s.submit(job(20_000)).unwrap();
+        let mut good = None;
+        let mut bad = Vec::new();
+        for _ in 0..15_000 {
+            for a in s.schedule() {
+                if a.worker == 2 {
+                    good = Some(a);
+                } else {
+                    bad.push(a);
+                }
+            }
+            accept(&mut s, &bad.pop().unwrap(), false);
+        }
+        let before = s.queue_touches();
+        accept(&mut s, &good.unwrap(), true);
+        s.schedule();
+        assert!(s.queue_touches() - before < 20);
+        check_invariants(&s);
     }
 
     #[test]

@@ -949,10 +949,12 @@ async fn housekeeping(shared: Arc<Shared>) {
                 }
             }
             // Service replicas whose restart backoff has passed.
+            // Or retries that have waited long enough for another worker.
             if st
                 .sched
                 .next_restart_due()
                 .is_some_and(|t| t <= std::time::Instant::now())
+                || st.sched.retry_overdue()
             {
                 dispatch(&mut st);
             }
