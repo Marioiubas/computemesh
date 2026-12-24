@@ -301,9 +301,13 @@ job downloaded nothing (both workers had them cached).
   globs relative to the workspace (`*`, `?`, `[a-z]`, `**`); quote them.
   `--max-output-bytes` caps what one task may return. `--input` and
   `--cwd` are mutually exclusive.
-* `cmesh fetch JOB [--out DIR] [--task INDEX] [--force]` writes each task's
-  outputs to `DIR/<task index>/<path>`, verifying every file, never writing
-  outside `DIR`, never overwriting without `--force`.
+* `cmesh fetch JOB [--out DIR] [--task INDEX] [--flatten] [--force]` writes
+  each task's outputs to `DIR/<task index>/<path>`, verifying every file,
+  never writing outside `DIR`, never overwriting without `--force`. With
+  `--flatten` it writes them to `DIR/<file name>`, which suits rendered
+  frames: `out/frame_3.png` instead of `out/3/renders/frame_3.png`. If two
+  outputs have the same file name, it lists them and fetches nothing;
+  `--force` then keeps the one from the highest task index.
 * `cmesh artifacts status` / `cmesh artifacts gc` inspect and clean the
   coordinator's store (`<state-dir>/artifacts`, `--artifacts-max-bytes`).
   Workers keep a cache in `--state-dir` (default `~/.computemesh/worker`,
@@ -375,7 +379,7 @@ See [examples/pipeline](examples/pipeline) and
 | `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (shared or per-worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces`, `--env-allow NAME,...`, `--gpus N\|none`, `--gpu-ids 0,2` |
 | `cmesh submit` | Submit one task per index | `--json`, `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--gpus`, `--vram` (MiB), `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `--allow-secret-env NAME`, `--refuse-secret-env`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G), `--after JOB`, `--inputs-from JOB` |
 | `cmesh service run\|list\|stop` | Long-running, health-checked replicas (1.3, [docs/services.md](docs/services.md)) | `--json`, `-r/--replicas`, `--port`, `--health http:/path\|tcp\|exec:CMD`, `--start-period` (60), `--runtime llama.cpp --model FILE`, plus `--cpus`, `--mem`, `--gpus`, `--vram`, `--require`, `--input`, `-e` |
-| `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--force` |
+| `cmesh fetch <id>` | Download a job's outputs | `-o/--out DIR`, `--task INDEX`, `--flatten` (files directly in `DIR`), `--force` |
 | `cmesh artifacts status` / `gc` | Inspect / clean the coordinator's artifact store | `gc --min-idle-secs` (300) |
 | `cmesh status` | Workers and jobs, and why stuck jobs wait | `--hardware` (CPU model, GPU driver and compute capability), `--json` |
 | `cmesh doctor` | Check this machine's setup and, with `-c -f [-t]`, its connection to a coordinator (1.3) | `--state-dir`, `--json`; exits 1 if a check failed |

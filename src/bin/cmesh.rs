@@ -369,7 +369,8 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
-    /// Download a job's collected outputs to DIR/<task index>/<path>.
+    /// Download a job's collected outputs to DIR/<task index>/<path>, or
+    /// with --flatten to DIR/<file name>.
     Fetch {
         #[command(flatten)]
         conn: Conn,
@@ -380,7 +381,13 @@ enum Cmd {
         /// Only this task index.
         #[arg(long)]
         task: Option<i64>,
-        /// Overwrite files that already exist.
+        /// Write every file to DIR/<file name>, without the task index and
+        /// the directories of its path. Refused, with a list, if two outputs
+        /// have the same file name.
+        #[arg(long)]
+        flatten: bool,
+        /// Overwrite files that already exist. With --flatten also accept
+        /// equal file names and keep the one from the highest task index.
         #[arg(long)]
         force: bool,
     },
@@ -1259,6 +1266,7 @@ async fn run(cli: Cli) -> Result<i32> {
             id,
             out,
             task,
+            flatten,
             force,
         } => {
             let mut client = connect(&conn).await?;
@@ -1268,7 +1276,13 @@ async fn run(cli: Cli) -> Result<i32> {
             if !job.finished {
                 eprintln!("note: job {id} is still running; fetching the outputs published so far");
             }
-            let r = transfer::fetch_job(&mut client, id, &out, task, force).await?;
+            let (r, left_out) = if flatten {
+                let r = transfer::fetch_job_flat(&mut client, id, &out, task, force).await?;
+                (r.fetched, r.left_out)
+            } else {
+                let r = transfer::fetch_job(&mut client, id, &out, task, force).await?;
+                (r, 0)
+            };
             println!(
                 "fetched {} files ({}) from {} task(s) into {}",
                 r.files,
@@ -1276,6 +1290,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 r.tasks,
                 out.display()
             );
+            if left_out > 0 {
+                eprintln!(
+                    "note: left out {left_out} file(s) whose name another output also has; \
+                     kept the one from the highest task index (--force)"
+                );
+            }
             if r.without_outputs > 0 {
                 println!(
                     "{} task(s) have no outputs (not finished, failed, cancelled, or the job collects nothing)",

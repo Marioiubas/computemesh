@@ -834,6 +834,171 @@ async fn fetch_refuses_to_write_outside_its_directory() {
     );
 }
 
+/// File names below `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Issue #3: `cmesh fetch --flatten` writes `DIR/<file name>`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flat_fetch_writes_every_file_directly_into_the_directory() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let (_w, _d) = artifact_worker(&m, "w", 2);
+    let mut c = client(&m).await;
+    let mut j = job(
+        "mkdir -p frames/deep && echo {i} > frames/frame_{i}.png && \
+         echo log {i} > frames/deep/log_{i}.txt && chmod +x frames/deep/log_{i}.txt",
+        3,
+    );
+    j.collect = vec!["frames/**".into()];
+    let (id, _) = c.submit(j).await.unwrap();
+    assert_eq!(wait_durable(&mut c, id).await.succeeded, 3);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let r = transfer::fetch_job_flat(&mut c, id, &out, None, false)
+        .await
+        .unwrap();
+    assert_eq!((r.fetched.tasks, r.fetched.files, r.left_out), (3, 6, 0));
+    assert_eq!(
+        names(&out),
+        [
+            "frame_1.png",
+            "frame_2.png",
+            "frame_3.png",
+            "log_1.txt",
+            "log_2.txt",
+            "log_3.txt"
+        ]
+    );
+    assert_eq!(std::fs::read(out.join("frame_2.png")).unwrap(), b"2\n");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |n: &str| std::fs::metadata(out.join(n)).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode("log_2.txt"), mode("frame_2.png")), (0o755, 0o644));
+
+    // Files that exist already need --force, as without --flatten.
+    let e = transfer::fetch_job_flat(&mut c, id, &out, None, false)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("already exists"), "{e:#}");
+    std::fs::write(out.join("frame_2.png"), b"old").unwrap();
+    transfer::fetch_job_flat(&mut c, id, &out, None, true)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(out.join("frame_2.png")).unwrap(), b"2\n");
+
+    // --task still selects one task.
+    let one = tmp.path().join("one");
+    let r = transfer::fetch_job_flat(&mut c, id, &one, Some(2), false)
+        .await
+        .unwrap();
+    assert_eq!((r.fetched.tasks, r.fetched.files), (1, 2));
+    assert_eq!(names(&one), ["frame_2.png", "log_2.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flat_fetch_refuses_equal_file_names_before_writing_anything() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let (_w, _d) = artifact_worker(&m, "w", 2);
+    let mut c = client(&m).await;
+    let mut j = job(
+        "mkdir -p a b && echo result {i} > a/result.json && echo own > b/own_{i}.txt",
+        3,
+    );
+    j.collect = vec!["a/*".into(), "b/*".into()];
+    let (id, _) = c.submit(j).await.unwrap();
+    assert_eq!(wait_durable(&mut c, id).await.succeeded, 3);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let e = transfer::fetch_job_flat(&mut c, id, &out, None, false)
+        .await
+        .unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("result.json: 1/a/result.json, 2/a/result.json, 3/a/result.json"),
+        "{e}"
+    );
+    assert!(e.contains("--force") && !e.contains("own_1.txt"), "{e}");
+    assert!(!out.exists(), "wrote something before refusing");
+
+    // --force keeps the highest task index, and says how many it left out.
+    let r = transfer::fetch_job_flat(&mut c, id, &out, None, true)
+        .await
+        .unwrap();
+    assert_eq!((r.fetched.tasks, r.fetched.files, r.left_out), (3, 4, 2));
+    assert_eq!(
+        names(&out),
+        ["own_1.txt", "own_2.txt", "own_3.txt", "result.json"]
+    );
+    assert_eq!(
+        std::fs::read(out.join("result.json")).unwrap(),
+        b"result 3\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flat_fetch_stays_in_its_directory_and_never_merges_names() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let (_w, _d) = artifact_worker(&m, "w", 1);
+    let mut c = client(&m).await;
+    let mut j = job("mkdir -p sub && echo data > sub/file.txt", 1);
+    j.collect = vec!["sub/*.txt".into()];
+    let (id, _) = c.submit(j).await.unwrap();
+    wait_durable(&mut c, id).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("victim"), b"untouched").unwrap();
+    // A planted symlink under the file's name, or as the directory itself.
+    let out = tmp.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::os::unix::fs::symlink(outside.join("victim"), out.join("file.txt")).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    // A directory under the file's name is not replaced either.
+    let taken = tmp.path().join("taken");
+    std::fs::create_dir_all(taken.join("file.txt")).unwrap();
+    for dir in [&out, &link, &taken] {
+        transfer::fetch_job_flat(&mut c, id, dir, None, true)
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(names(&outside), ["victim"]);
+    assert_eq!(std::fs::read(outside.join("victim")).unwrap(), b"untouched");
+
+    // Two tasks whose names differ only by Unicode normalisation: both
+    // files where the filesystem keeps them apart, otherwise an error.
+    let mut j = job(
+        "if [ {i} = 1 ]; then n=$(printf 'caf\\303\\251'); else n=$(printf 'cafe\\314\\201'); fi; \
+         mkdir out && echo {i} > \"out/$n.txt\"",
+        2,
+    );
+    j.collect = vec!["out/*".into()];
+    let (id, _) = c.submit(j).await.unwrap();
+    assert_eq!(wait_durable(&mut c, id).await.succeeded, 2);
+    std::fs::write(tmp.path().join("caf\u{e9}"), b"x").unwrap();
+    let conflates = tmp.path().join("cafe\u{301}").exists();
+    for force in [false, true] {
+        let out = tempfile::tempdir().unwrap();
+        let r = transfer::fetch_job_flat(&mut c, id, out.path(), None, force).await;
+        if conflates {
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains("refusing to merge"), "{e}");
+            assert_eq!(names(out.path()).len(), 1);
+        } else {
+            assert_eq!(r.unwrap().fetched.files, 2);
+            assert_eq!(names(out.path()).len(), 2);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn outputs_over_the_limit_fail_the_attempt() {
     let m = coordinator(Duration::from_secs(5)).await;

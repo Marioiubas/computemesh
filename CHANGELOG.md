@@ -8,6 +8,16 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+
+- **`cmesh fetch --flatten`** writes every output to `DIR/<file name>`,
+  without the task index and the directories of its path, so a render gives
+  `out/frame_0001.png`, `out/frame_0002.png`, … If two outputs have the
+  same file name, it lists them and fetches nothing; with `--force` it keeps
+  the one from the highest task index and says how many it left out. The
+  default layout is unchanged, and any coordinator with artifacts (1.1 or
+  newer) works. (#3)
+
 ## [1.4.1] - 2026-12-23
 
 A bug-fix release for coordinators: it changes what happens after a cancel

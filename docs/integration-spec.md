@@ -648,7 +648,8 @@ bookkeeping only.
   `error: "collecting outputs: …"` and is retried. A success **with no
   usable outputs** becomes a failed attempt (`outputs rejected: …`).
 - Retrieving outputs: `cmesh fetch` writes them to
-  `<out>/<task index>/<path>`.
+  `<out>/<task index>/<path>`. Adapters should keep this default:
+  `--flatten` (after 1.4) drops the task index and refuses equal file names.
 
 ### 5.5 Idempotency requirement
 
@@ -881,7 +882,7 @@ not `-t`**: argv is visible to other users.
 | `cmesh job <id>` | `--failed`, `-o/--output`, `--limit N` | Summary, then `  task <idx> <status> failures <n> exit <code\|-> <dur>  <worker>`, plus `      error: …` and `stdout:`/`stderr:` blocks with `-o` | 0 |
 | `cmesh status` | | Worker table and job table | 0 |
 | `cmesh cancel <id>` | | `cancelled job <id> (…)` | 0 |
-| `cmesh fetch <id>` | `-o/--out DIR` (`./cmesh-job-<id>`), `--task IDX`, `--force` | `fetched N files (SIZE) from T task(s) into DIR`, plus a note if some tasks have no outputs | 0, or **2** if no task had outputs and at least one lacked them |
+| `cmesh fetch <id>` | `-o/--out DIR` (`./cmesh-job-<id>`), `--task IDX`, `--flatten` (after 1.4), `--force` | `fetched N files (SIZE) from T task(s) into DIR`, plus a note if some tasks have no outputs | 0, or **2** if no task had outputs and at least one lacked them |
 | `cmesh service run [flags] -- CMD…` | See the service table below | `started service <id> (<n> replicas); see \`cmesh service list\`` | 0 |
 | `cmesh service list` | | `  ID NAME READY RESTARTS ENDPOINTS` rows (unfinished services only), or `no services running` | 0 |
 | `cmesh service stop <id>` | | `stopped service <id>`. Errors if the job isn't a service | 0 |

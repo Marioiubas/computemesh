@@ -652,45 +652,57 @@ pub async fn fetch_outputs(
 ) -> Result<FetchReport> {
     let manifest = conn.get_manifest(digest).await?;
     let mut report = FetchReport::default();
-    // Files written by this fetch, by on-disk identity: two manifest paths
-    // the filesystem maps to one file (Unicode NFC/NFD on macOS) must not
-    // silently overwrite each other, even with --force.
-    let mut written = std::collections::HashSet::new();
+    let mut written = WrittenFiles::new();
     for e in manifest.entries() {
-        if root
-            .file_id(&e.path)
-            .is_some_and(|id| written.contains(&id))
-        {
-            bail!(
-                "{}: this filesystem treats the name as the same file as another output \
-                 of the task (Unicode normalisation or case folding); refusing to merge \
-                 them. Fetch to a filesystem that distinguishes them (e.g. Linux ext4)",
-                e.path
-            );
-        }
-        let mut out = root.open_file(&e.path, force)?;
-        let size = conn.get_begin(e.digest, false, 0).await?;
-        if size != e.size {
-            bail!("{}: hub has {size} bytes, manifest says {}", e.path, e.size);
-        }
-        let mut h = Hasher::new();
-        while let Some(c) = conn.next_chunk().await? {
-            if h.len() + c.len() as u64 > size {
-                bail!("{}: hub sent more than {size} bytes", e.path);
-            }
-            h.update(c);
-            out.file.write_all(c)?;
-        }
-        let (actual, n) = h.finish();
-        if actual != e.digest || n != size {
-            bail!("{}: download corrupted (digest mismatch)", e.path);
-        }
-        out.finish(e.executable)?;
-        written.extend(root.file_id(&e.path));
+        fetch_file(conn, e, root, &e.path, force, &mut written).await?;
         report.files += 1;
-        report.bytes += size;
+        report.bytes += e.size;
     }
     Ok(report)
+}
+
+/// Files written by one fetch, by on-disk identity: two manifest paths the
+/// filesystem maps to one file (Unicode NFC/NFD on macOS) must not silently
+/// overwrite each other, even with `--force`.
+type WrittenFiles = std::collections::HashSet<(u64, u64)>;
+
+/// Downloads the blob of `e` to `path` below `root`, verified before it
+/// gets its final name.
+async fn fetch_file(
+    conn: &mut DataConn,
+    e: &Entry,
+    root: &SafeDir,
+    path: &RelPath,
+    force: bool,
+    written: &mut WrittenFiles,
+) -> Result<()> {
+    if root.file_id(path).is_some_and(|id| written.contains(&id)) {
+        bail!(
+            "{path}: this filesystem treats the name as the same file as another output \
+             (Unicode normalisation or case folding); refusing to merge \
+             them. Fetch to a filesystem that distinguishes them (e.g. Linux ext4)"
+        );
+    }
+    let mut out = root.open_file(path, force)?;
+    let size = conn.get_begin(e.digest, false, 0).await?;
+    if size != e.size {
+        bail!("{path}: hub has {size} bytes, manifest says {}", e.size);
+    }
+    let mut h = Hasher::new();
+    while let Some(c) = conn.next_chunk().await? {
+        if h.len() + c.len() as u64 > size {
+            bail!("{path}: hub sent more than {size} bytes");
+        }
+        h.update(c);
+        out.file.write_all(c)?;
+    }
+    let (actual, n) = h.finish();
+    if actual != e.digest || n != size {
+        bail!("{path}: download corrupted (digest mismatch)");
+    }
+    out.finish(e.executable)?;
+    written.extend(root.file_id(path));
+    Ok(())
 }
 
 /// A directory that files are written into without ever leaving it.
@@ -918,33 +930,11 @@ pub async fn fetch_job(
     task: Option<i64>,
     force: bool,
 ) -> Result<FetchJobReport> {
-    client.require_artifacts()?;
-    let mut todo = Vec::new();
-    let mut report = FetchJobReport::default();
-    let mut offset = 0;
-    loop {
-        let (_, tasks, truncated) = client
-            .job_tasks_from(job, false, false, offset, None)
-            .await?;
-        offset += tasks.len();
-        for t in tasks {
-            if task.is_some_and(|i| i != t.index) {
-                continue;
-            }
-            match (t.status, t.last.as_ref().and_then(|r| r.outputs)) {
-                (crate::protocol::TaskStatus::Succeeded, Some(md)) => todo.push((t.index, md)),
-                _ => report.without_outputs += 1,
-            }
-        }
-        if !truncated {
-            break;
-        }
-    }
-    if let Some(i) = task {
-        if todo.is_empty() && report.without_outputs == 0 {
-            bail!("job {job} has no task with index {i}");
-        }
-    }
+    let (todo, without_outputs) = published_outputs(client, job, task).await?;
+    let mut report = FetchJobReport {
+        without_outputs,
+        ..Default::default()
+    };
     if todo.is_empty() {
         return Ok(report);
     }
@@ -960,6 +950,149 @@ pub async fn fetch_job(
         report.bytes += r.bytes;
     }
     Ok(report)
+}
+
+/// The outputs manifest of every task of `job` (or only task `task`) that
+/// has published one, by task index, and how many tasks have none.
+async fn published_outputs(
+    client: &mut crate::client::Client,
+    job: crate::protocol::JobId,
+    task: Option<i64>,
+) -> Result<(Vec<(i64, Digest)>, usize)> {
+    client.require_artifacts()?;
+    let mut todo = Vec::new();
+    let mut without_outputs = 0;
+    let mut offset = 0;
+    loop {
+        let (_, tasks, truncated) = client
+            .job_tasks_from(job, false, false, offset, None)
+            .await?;
+        offset += tasks.len();
+        for t in tasks {
+            if task.is_some_and(|i| i != t.index) {
+                continue;
+            }
+            match (t.status, t.last.as_ref().and_then(|r| r.outputs)) {
+                (crate::protocol::TaskStatus::Succeeded, Some(md)) => todo.push((t.index, md)),
+                _ => without_outputs += 1,
+            }
+        }
+        if !truncated {
+            break;
+        }
+    }
+    if let Some(i) = task {
+        if todo.is_empty() && without_outputs == 0 {
+            bail!("job {job} has no task with index {i}");
+        }
+    }
+    todo.sort_by_key(|(index, _)| *index);
+    Ok((todo, without_outputs))
+}
+
+/// What [`fetch_job_flat`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlatFetchReport {
+    pub fetched: FetchJobReport,
+    /// Outputs not written because another one with the same file name was
+    /// kept instead (only with `force`).
+    pub left_out: usize,
+}
+
+/// Like [`fetch_job`], but writes every file to `out/<file name>`, without
+/// the task index and the directories of its path. File names used by more
+/// than one output are an error that lists them, before anything is
+/// written; with `force` the output of the highest task index is kept
+/// (within one task, the last path). Names that differ only in case count
+/// as the same, so the result does not depend on the filesystem.
+pub async fn fetch_job_flat(
+    client: &mut crate::client::Client,
+    job: crate::protocol::JobId,
+    out: &Path,
+    task: Option<i64>,
+    force: bool,
+) -> Result<FlatFetchReport> {
+    let (todo, without_outputs) = published_outputs(client, job, task).await?;
+    let mut report = FlatFetchReport {
+        fetched: FetchJobReport {
+            tasks: todo.len(),
+            without_outputs,
+            ..Default::default()
+        },
+        left_out: 0,
+    };
+    if todo.is_empty() {
+        return Ok(report);
+    }
+    let mut conn = client.data_connector().connect().await?;
+    let mut outputs = Vec::new();
+    for (index, md) in todo {
+        let m = conn
+            .get_manifest(md)
+            .await
+            .with_context(|| format!("task {index}"))?;
+        outputs.extend(m.entries().iter().map(|e| (index, e.clone())));
+    }
+    let total = outputs.len();
+    let keep = plan_flat(outputs, force)?;
+    report.left_out = total - keep.len();
+    let root = SafeDir::create(out)?;
+    let mut written = WrittenFiles::new();
+    for (index, e) in keep {
+        let name = RelPath::parse(e.path.file_name())?;
+        fetch_file(&mut conn, &e, &root, &name, force, &mut written)
+            .await
+            .with_context(|| format!("task {index}"))?;
+        report.fetched.files += 1;
+        report.fetched.bytes += e.size;
+    }
+    Ok(report)
+}
+
+/// Chooses the outputs a flat fetch writes: all of them, or an error if two
+/// have the same file name. With `force` the last one of each name.
+/// `outputs` is ordered by task index, then path, and so is the result.
+fn plan_flat(outputs: Vec<(i64, Entry)>, force: bool) -> Result<Vec<(i64, Entry)>> {
+    const MAX_NAMES: usize = 10;
+    const MAX_PATHS: usize = 3;
+    let mut by_name = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (i, (_, e)) in outputs.iter().enumerate() {
+        let name = e.path.file_name().to_lowercase();
+        by_name.entry(name).or_default().push(i);
+    }
+    let clashes: Vec<&Vec<usize>> = by_name.values().filter(|v| v.len() > 1).collect();
+    if !clashes.is_empty() && !force {
+        let mut msg = format!(
+            "{} file name(s) are used by more than one output, so nothing was fetched:",
+            clashes.len()
+        );
+        for at in clashes.iter().take(MAX_NAMES) {
+            let paths: Vec<String> = at
+                .iter()
+                .take(MAX_PATHS)
+                .map(|&i| format!("{}/{}", outputs[i].0, outputs[i].1.path))
+                .collect();
+            let name = outputs[at[0]].1.path.file_name();
+            msg += &format!("\n  {name}: {}", paths.join(", "));
+            if at.len() > MAX_PATHS {
+                msg += &format!(" and {} more", at.len() - MAX_PATHS);
+            }
+        }
+        if clashes.len() > MAX_NAMES {
+            msg += &format!("\n  and {} more name(s)", clashes.len() - MAX_NAMES);
+        }
+        msg += "\nFetch without --flatten to keep every file, or add --force to keep only \
+                the one from the highest task index";
+        bail!(msg);
+    }
+    let last: std::collections::HashSet<usize> =
+        by_name.values().filter_map(|v| v.last().copied()).collect();
+    Ok(outputs
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| last.contains(i))
+        .map(|(_, o)| o)
+        .collect())
 }
 
 /// Human-readable byte count (`1.5 MiB`).
@@ -981,6 +1114,54 @@ pub fn fmt_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flat_plan_lists_clashes_and_with_force_keeps_the_last() {
+        let out = |task: i64, path: &str| {
+            let e = Entry {
+                digest: Digest::of_bytes(path.as_bytes()),
+                executable: false,
+                path: RelPath::parse(path).unwrap(),
+                size: 1,
+            };
+            (task, e)
+        };
+        let shown = |v: &[(i64, Entry)]| -> Vec<String> {
+            v.iter().map(|(t, e)| format!("{t}/{}", e.path)).collect()
+        };
+        // No clash: everything, in order.
+        let v = vec![out(1, "a/x.png"), out(2, "a/y.png"), out(10, "x.txt")];
+        assert_eq!(plan_flat(v.clone(), false).unwrap(), v);
+        assert_eq!(plan_flat(v.clone(), true).unwrap(), v);
+
+        // Within one task, across tasks, and names that differ in case.
+        let v = vec![
+            out(1, "a/x.png"),
+            out(1, "b/x.png"),
+            out(2, "Log.txt"),
+            out(9, "log.txt"),
+            out(10, "only.txt"),
+        ];
+        let e = plan_flat(v.clone(), false).unwrap_err().to_string();
+        assert!(e.starts_with("2 file name(s)"), "{e}");
+        assert!(e.contains("x.png: 1/a/x.png, 1/b/x.png\n"), "{e}");
+        assert!(e.contains("Log.txt: 2/Log.txt, 9/log.txt\n"), "{e}");
+        assert!(!e.contains("only.txt"), "{e}");
+        assert_eq!(
+            shown(&plan_flat(v, true).unwrap()),
+            ["1/b/x.png", "9/log.txt", "10/only.txt"]
+        );
+
+        // Long lists are cut.
+        let many: Vec<_> = (1..=5)
+            .flat_map(|t| (0..12).map(move |n| (t, format!("f{n:02}"))))
+            .map(|(t, n)| out(t, &n))
+            .collect();
+        let e = plan_flat(many, false).unwrap_err().to_string();
+        assert!(e.contains("f00: 1/f00, 2/f00, 3/f00 and 2 more"), "{e}");
+        assert!(e.contains("and 2 more name(s)"), "{e}");
+        assert!(!e.contains("f10"), "{e}");
+    }
 
     #[test]
     fn input_args_parse_and_reject_traversal() {
