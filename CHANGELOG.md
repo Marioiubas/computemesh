@@ -25,6 +25,9 @@ the failure semantics only change in backward-compatible ways.
 - **Homebrew:** `brew install Marioiubas/tap/computemesh` installs the release
   binary on macOS and Linux. `scripts/homebrew_formula.py` writes the formula
   from a release's `SHA256SUMS`. (#5)
+- **Example:** [examples/ffmpeg-transcode](examples/ffmpeg-transcode/)
+  transcodes a folder of clips, one per task, and checks each result against
+  its source. (#4)
 
 ## [1.4.1] - 2026-12-23
 

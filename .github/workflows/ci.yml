@@ -33,6 +33,15 @@ jobs:
           OUT="$RUNNER_TEMP/render-out" sh examples/render-like/run.sh
           OUT="$RUNNER_TEMP/pipeline-out" sh examples/pipeline/run.sh 6
           OUT="$RUNNER_TEMP/sweep-out" sh examples/python-sweep/run.sh
+      # Without ffmpeg the example skips and exits 0, so install it and look
+      # for the example's last line. One platform is enough for this.
+      - name: Run the ffmpeg example
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
+          CMESH="$PWD/target/debug/cmesh" OUT="$RUNNER_TEMP/transcode-out" \
+            sh examples/ffmpeg-transcode/run.sh | tee "$RUNNER_TEMP/transcode.log"
+          grep '^4 clips in ' "$RUNNER_TEMP/transcode.log"
       # install.sh against a release packaged the way release.yml does it:
       # a good archive installs, a wrong checksum is refused.
       - name: Test install.sh
