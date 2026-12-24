@@ -10,6 +10,7 @@
 # reviewers rebuilding independently. Writes into <out-dir>:
 #   cmesh-v<version>-<target>.tar.gz   (.zip for Windows)
 #   cmesh-v<version>-<target>.buildinfo  (inputs that determine the bytes)
+#   cmesh-v<version>-<target>.deb        (Linux only, from the .tar.gz)
 set -eu
 
 # Pinned so a rebuild uses the same compiler as the release. Changing it is
@@ -71,6 +72,9 @@ bin="$CARGO_TARGET_DIR/$target/release/$exe"
 
 "$python" "$root/scripts/package_release.py" "$name" "$bin" "$out" \
     README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE
+case $target in
+*-linux-gnu) "$python" "$root/scripts/package_deb.py" "$out/$name.tar.gz" "$out" ;;
+esac
 
 {
     echo "name: $name"

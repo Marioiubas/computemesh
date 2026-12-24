@@ -110,8 +110,8 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          for f in cmesh-*.tar.gz cmesh-*.zip; do sha256sum "$f" > "$f.sha256"; done
-          sha256sum cmesh-*.tar.gz cmesh-*.zip > SHA256SUMS
+          for f in cmesh-*.tar.gz cmesh-*.zip cmesh-*.deb; do sha256sum "$f" > "$f.sha256"; done
+          sha256sum cmesh-*.tar.gz cmesh-*.zip cmesh-*.deb > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create draft release (never published by this workflow)

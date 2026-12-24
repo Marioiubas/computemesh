@@ -1,0 +1,16 @@
+Package: computemesh
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Marioiubas <217915568+Marioiubas@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: libc6 (>= @GLIBC@), libgcc-s1
+Section: utils
+Priority: optional
+Homepage: https://github.com/Marioiubas/computemesh
+Description: turn the computers you own into one compute cluster
+ ComputeMesh runs batch jobs and services on machines you already have. A
+ coordinator holds the queue, and workers run shell commands on every machine
+ that joins. If a machine disappears, its tasks run again on the others.
+ .
+ This package has the cmesh command and a systemd unit for the worker, which
+ is not started until it is configured.

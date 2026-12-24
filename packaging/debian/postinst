@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if command -v systemd-sysusers > /dev/null 2>&1; then
+        systemd-sysusers computemesh.conf
+    fi
+    # A running worker is not restarted: that would stop its tasks.
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+    fi
+fi

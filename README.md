@@ -81,6 +81,9 @@ curl -fsSL https://raw.githubusercontent.com/Marioiubas/computemesh/main/install
 cargo install --locked computemesh
 ```
 
+Debian and Ubuntu: releases after 1.4.1 also have a `.deb`, with a systemd
+unit for the worker. See [docs/packaging.md](docs/packaging.md).
+
 Windows: download `cmesh-<version>-x86_64-pc-windows-msvc.zip` from the
 [releases page](https://github.com/Marioiubas/computemesh/releases). To
 read the installer before running it, download

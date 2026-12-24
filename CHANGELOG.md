@@ -17,6 +17,13 @@ the failure semantics only change in backward-compatible ways.
   the one from the highest task index and says how many it left out. The
   default layout is unchanged, and any coordinator with artifacts (1.1 or
   newer) works. (#3)
+- **`.deb` packages** for x86_64 and arm64, attached to each release and
+  built from its archives, byte for byte reproducible. They install `cmesh`
+  and a systemd unit, `cmesh-worker`, that runs the worker as its own user
+  `computemesh` once `/etc/computemesh/worker.env` exists. See
+  [docs/packaging.md](docs/packaging.md). (#5)
+- `scripts/homebrew_formula.py` writes a Homebrew formula from a release's
+  `SHA256SUMS`, for a tap. (#5)
 
 ## [1.4.1] - 2026-12-23
 

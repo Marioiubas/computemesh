@@ -1,0 +1,24 @@
+# Runs `cmesh worker` as the user `computemesh`. Installed by the .deb, but
+# neither enabled nor started: it needs /etc/computemesh/worker.env first
+# (see docs/packaging.md).
+[Unit]
+Description=ComputeMesh worker
+Documentation=https://github.com/Marioiubas/computemesh/blob/main/docs/packaging.md
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/computemesh/worker.env
+
+[Service]
+User=computemesh
+# Read by systemd as root, so the file with the token can be root-only.
+EnvironmentFile=/etc/computemesh/worker.env
+Environment=CMESH_WORKER_STATE_DIR=/var/lib/computemesh/worker
+StateDirectory=computemesh
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/computemesh
+ExecStart=/usr/bin/cmesh worker $CMESH_WORKER_ARGS
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

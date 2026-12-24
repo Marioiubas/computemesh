@@ -13,6 +13,9 @@ on:
       - "src/**"
       - "scripts/build-release.sh"
       - "scripts/package_release.py"
+      - "scripts/package_deb.py"
+      - "scripts/test-deb.sh"
+      - "packaging/**"
       - ".github/workflows/reproducible.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
@@ -75,6 +78,11 @@ jobs:
               exit 1
             fi
           done
+      # Install the .deb and run a job through its systemd worker.
+      - name: Test the .deb
+        if: endsWith(matrix.target, '-linux-gnu')
+        timeout-minutes: 5
+        run: sudo sh first/scripts/test-deb.sh out-first/cmesh-*.deb
       - uses: actions/upload-artifact@v4
         with:
           name: repro-${{ matrix.target }}
@@ -93,7 +101,7 @@ jobs:
       - name: SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum cmesh-*.tar.gz cmesh-*.zip > SHA256SUMS
+          sha256sum cmesh-*.tar.gz cmesh-*.zip cmesh-*.deb > SHA256SUMS
           cat SHA256SUMS
           echo
           grep -h '^binary_sha256\|^name\|^commit' *.buildinfo
