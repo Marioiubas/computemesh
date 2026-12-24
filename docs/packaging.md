@@ -59,18 +59,24 @@ credentials, and they do not belong in a system log.
 
 ## Homebrew
 
-There is no published tap yet. `scripts/homebrew_formula.py` writes the
-formula, which installs the prebuilt release archives on macOS and Linux. To
-publish it, create the repository `Marioiubas/homebrew-tap` once. Then, after
-each release:
+```sh
+brew install Marioiubas/tap/computemesh
+```
+
+This installs the prebuilt release archive on macOS and Linux (x86_64 and
+arm64). `brew upgrade` finds new versions once the tap has them.
+
+The formula is in
+[Marioiubas/homebrew-tap](https://github.com/Marioiubas/homebrew-tap), and
+`scripts/homebrew_formula.py` writes it. After each release, with a checkout
+of the tap next to this one:
 
 ```sh
 gh release download v<version> --repo Marioiubas/computemesh --pattern SHA256SUMS
 python3 scripts/homebrew_formula.py SHA256SUMS > ../homebrew-tap/Formula/computemesh.rb
 ```
 
-After the formula is committed and pushed there,
-`brew install Marioiubas/tap/computemesh` works.
+Then commit and push it there.
 
 ## How the packages are built
 

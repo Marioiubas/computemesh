@@ -22,8 +22,9 @@ the failure semantics only change in backward-compatible ways.
   and a systemd unit, `cmesh-worker`, that runs the worker as its own user
   `computemesh` once `/etc/computemesh/worker.env` exists. See
   [docs/packaging.md](docs/packaging.md). (#5)
-- `scripts/homebrew_formula.py` writes a Homebrew formula from a release's
-  `SHA256SUMS`, for a tap. (#5)
+- **Homebrew:** `brew install Marioiubas/tap/computemesh` installs the release
+  binary on macOS and Linux. `scripts/homebrew_formula.py` writes the formula
+  from a release's `SHA256SUMS`. (#5)
 
 ## [1.4.1] - 2026-12-23
 

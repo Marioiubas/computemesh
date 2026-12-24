@@ -77,6 +77,9 @@ One binary, `cmesh`, for every role. Install it on each machine:
 # checked against the release's SHA-256, installed to ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/Marioiubas/computemesh/main/install.sh | sh
 
+# Homebrew, on macOS and Linux
+brew install Marioiubas/tap/computemesh
+
 # Any platform with Rust 1.89+
 cargo install --locked computemesh
 ```
