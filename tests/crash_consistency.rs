@@ -354,7 +354,9 @@ async fn confirmed_submits_survive_coordinator_kills() {
     for round in 0..5u64 {
         let coord = m.coordinator().await;
         let mut c = m.client().await;
+        let (first, confirmed_one) = tokio::sync::oneshot::channel();
         let submits = tokio::spawn(async move {
+            let mut first = Some(first);
             let mut done = Vec::new();
             for i in 0.. {
                 let key = format!("{round}-{i}");
@@ -362,16 +364,25 @@ async fn confirmed_submits_survive_coordinator_kills() {
                     .submit_with_id(job(&key, "true", 3), Some(key.clone()))
                     .await
                 {
-                    Ok((id, _)) => done.push((key, id)),
+                    Ok((id, _)) => {
+                        done.push((key, id));
+                        if let Some(first) = first.take() {
+                            let _ = first.send(());
+                        }
+                    }
                     Err(_) => return (done, key),
                 }
             }
             unreachable!()
         });
+        // The first confirmation waits for the disk, which can take a while.
+        tokio::time::timeout(Duration::from_secs(20), confirmed_one)
+            .await
+            .expect("no submit was confirmed")
+            .expect("the first submit failed");
         tokio::time::sleep(Duration::from_millis(100 + 37 * round)).await;
         crash(coord).await;
         let (done, unanswered) = submits.await.unwrap();
-        assert!(!done.is_empty(), "killed before the first submit");
         confirmed.extend(done);
 
         let coord = m.coordinator().await;
