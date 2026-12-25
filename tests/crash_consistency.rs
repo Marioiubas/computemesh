@@ -1,4 +1,5 @@
-//! CM13-04: service restart accounting across real coordinator crashes.
+//! What survives real coordinator crashes and a disk that is really full:
+//! service restart accounting (CM13-04), batch jobs and submits.
 //!
 //! The coordinator is the real `cmesh` binary, killed with SIGKILL, so
 //! nothing queued for storage survives (an in-process abort would let the
@@ -8,11 +9,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use computemesh::client::Client;
 use computemesh::coordinator::{Coordinator, CoordinatorConfig};
-use computemesh::protocol::{JobId, JobSpec, NodeInfo, ServiceSpec};
+use computemesh::protocol::{JobId, JobSpec, JobView, NodeInfo, ServiceSpec};
+use computemesh::transfer;
 use computemesh::worker::{self, WorkerConfig};
 use tokio::process::{Child, Command};
 
@@ -32,6 +35,23 @@ fn node(name: &str, slots: u32) -> NodeInfo {
     }
 }
 
+/// A free port for a coordinator that is restarted on it. It is below the
+/// range systems take ports from on their own, so no other connection can
+/// get it while the coordinator is down.
+fn restart_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 10_000 + (std::process::id().wrapping_mul(97).wrapping_add(n) % 20_000) as u16;
+        // Not by listening on it: a task started at that moment would hold a
+        // copy of the listener until it runs its command.
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
+}
+
 struct Mesh {
     dir: PathBuf,
     addr: String,
@@ -41,16 +61,11 @@ struct Mesh {
 }
 
 impl Mesh {
-    /// Creates the state (identity, credentials) in-process, then frees the
-    /// address for the binary.
+    /// Creates the state (identity, credentials) in-process, on another port
+    /// than the binary gets.
     async fn new(dir: &Path) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr = format!("127.0.0.1:{port}");
-        let c = Coordinator::bind(&addr, CoordinatorConfig::new(dir))
+        let addr = format!("127.0.0.1:{}", restart_port());
+        let c = Coordinator::bind("127.0.0.1:0", CoordinatorConfig::new(dir))
             .await
             .unwrap();
         let m = Mesh {
@@ -95,8 +110,18 @@ impl Mesh {
     }
 
     fn worker(&self, info: NodeInfo) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        self.worker_with(info, None)
+    }
+
+    /// With a state directory the worker can also collect outputs.
+    fn worker_with(
+        &self,
+        info: NodeInfo,
+        state: Option<&Path>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let mut cfg = WorkerConfig::new(self.addr.clone(), &self.fp, &self.worker_token, info);
         cfg.heartbeat = Duration::from_millis(100);
+        cfg.state_dir = state.map(Path::to_path_buf);
         tokio::spawn(worker::run(cfg))
     }
 }
@@ -223,4 +248,478 @@ async fn service_restarts_stay_consistent_across_coordinator_crashes() {
     }
     let _ = coord.start_kill();
     let _ = coord.wait().await;
+}
+
+fn job(name: &str, command: &str, n: i64) -> JobSpec {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "command": command, "start": 1, "end": n, "max_attempts": 1
+    }))
+    .unwrap()
+}
+
+async fn until(c: &mut Client, id: JobId, f: impl Fn(&JobView) -> bool) -> JobView {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let v = c.job(id).await.unwrap();
+        if f(&v) {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "condition never held: {v:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Slots of job `id` whose success is on disk. Call without a coordinator.
+fn saved(dir: &Path, id: JobId) -> Vec<i64> {
+    let c = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+    let mut q = c
+        .prepare("SELECT slot FROM tasks WHERE job_id = ?1 AND status = 'succeeded'")
+        .unwrap();
+    let rows = q.query_map([id as i64], |r| r.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// A batch job with outputs outlives several kills at different stages. A
+/// task whose result was saved never runs again, everything else does, and
+/// all outputs are there in the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_job_survives_coordinator_kills() {
+    const TASKS: usize = 24;
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, x) = (tmp.path().join("state"), tmp.path().join("x"));
+    std::fs::create_dir(&x).unwrap();
+    let m = Mesh::new(&dir).await;
+    let mut coord = m.coordinator().await;
+    let _w = m.worker_with(node("w", 4), Some(&tmp.path().join("worker")));
+    let mut c = m.client().await;
+    let mut spec = job(
+        "batch",
+        &format!(
+            "echo r >> {}/runs{{i}}; sleep 0.2; echo result {{i}} > out.txt",
+            x.display()
+        ),
+        TASKS as i64,
+    );
+    spec.collect = vec!["out.txt".into()];
+    let (id, _) = c.submit(spec).await.unwrap();
+    let ran = |slot: i64| starts(&x.join(format!("runs{}", slot + 1)));
+
+    // Task results are saved after the client can see them, so what must
+    // survive is what is on disk after the kill.
+    let mut kept = std::collections::BTreeMap::new();
+    let stages = [1, TASKS / 3, 2 * TASKS / 3, TASKS];
+    for at in stages {
+        until(&mut c, id, |v| v.succeeded >= at).await;
+        crash(coord).await;
+        let on_disk = saved(&dir, id);
+        for slot in kept.keys() {
+            assert!(on_disk.contains(slot), "result of {slot} was lost");
+        }
+        for slot in on_disk {
+            kept.entry(slot).or_insert_with(|| ran(slot));
+        }
+        coord = m.coordinator().await;
+        c = m.client().await;
+    }
+    let v = until(&mut c, id, |v| v.durable).await;
+    assert_eq!((v.succeeded, v.failed, v.cancelled), (TASKS, 0, 0));
+    assert!(kept.len() >= TASKS / 2, "kills came too early: {kept:?}");
+    for (slot, n) in kept {
+        assert_eq!(ran(slot), n, "saved task {slot} ran again");
+    }
+    for slot in 0..TASKS as i64 {
+        assert!((1..=1 + stages.len()).contains(&ran(slot)), "task {slot}");
+    }
+    let out = tmp.path().join("out");
+    let r = transfer::fetch_job(&mut c, id, &out, None, false)
+        .await
+        .unwrap();
+    assert_eq!(r.files, TASKS);
+    for i in 1..=TASKS {
+        let got = std::fs::read_to_string(out.join(i.to_string()).join("out.txt")).unwrap();
+        assert_eq!(got, format!("result {i}\n"));
+    }
+    crash(coord).await;
+}
+
+/// The coordinator is killed while a client submits as fast as it can.
+/// Every submit it confirmed exists afterwards, and repeating the one that
+/// got no answer, with its request id, never creates a second job.
+#[tokio::test(flavor = "multi_thread")]
+async fn confirmed_submits_survive_coordinator_kills() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let m = Mesh::new(&dir).await;
+    let mut confirmed: Vec<(String, JobId)> = Vec::new();
+    for round in 0..5u64 {
+        let coord = m.coordinator().await;
+        let mut c = m.client().await;
+        let submits = tokio::spawn(async move {
+            let mut done = Vec::new();
+            for i in 0.. {
+                let key = format!("{round}-{i}");
+                match c
+                    .submit_with_id(job(&key, "true", 3), Some(key.clone()))
+                    .await
+                {
+                    Ok((id, _)) => done.push((key, id)),
+                    Err(_) => return (done, key),
+                }
+            }
+            unreachable!()
+        });
+        tokio::time::sleep(Duration::from_millis(100 + 37 * round)).await;
+        crash(coord).await;
+        let (done, unanswered) = submits.await.unwrap();
+        assert!(!done.is_empty(), "killed before the first submit");
+        confirmed.extend(done);
+
+        let coord = m.coordinator().await;
+        let mut c = m.client().await;
+        let again = job(&unanswered, "true", 3);
+        let (id, _) = c
+            .submit_with_id(again, Some(unanswered.clone()))
+            .await
+            .unwrap();
+        confirmed.push((unanswered, id));
+        for (key, id) in &confirmed {
+            assert_eq!(&c.job(*id).await.unwrap().name, key);
+        }
+        crash(coord).await;
+    }
+    let db = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n as usize, confirmed.len(), "a job nobody knows about");
+}
+
+/// A small file system of its own, so that a test can fill it up. macOS can
+/// mount one without root; elsewhere `CMESH_TEST_SMALL_DISK` names an empty
+/// directory on one (CI mounts a tmpfs), and without it the test is skipped.
+struct SmallDisk {
+    dir: PathBuf,
+    /// Held while a test uses the directory that all of them share. `None`
+    /// for a disk of its own, which is unmounted again on drop.
+    shared: Option<std::sync::MutexGuard<'static, ()>>,
+    /// Keeps the disk full until told to stop.
+    keeper: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+}
+
+static SHARED_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl SmallDisk {
+    fn new(tmp: &Path) -> Option<Self> {
+        if let Some(dir) = std::env::var_os("CMESH_TEST_SMALL_DISK") {
+            let guard = SHARED_DISK.lock().unwrap_or_else(|e| e.into_inner());
+            return Some(Self {
+                dir: dir.into(),
+                shared: Some(guard),
+                keeper: None,
+            });
+        }
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipped: CMESH_TEST_SMALL_DISK is not set");
+            return None;
+        }
+        let (image, dir) = (tmp.join("small.dmg"), tmp.join("small"));
+        std::fs::create_dir(&dir).unwrap();
+        let hdiutil = |args: &[&std::ffi::OsStr]| {
+            // "Resource busy" happens now and then on a busy machine.
+            for _ in 0..5 {
+                let out = std::process::Command::new("hdiutil")
+                    .args(args)
+                    .output()
+                    .unwrap();
+                if out.status.success() {
+                    return;
+                }
+                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            panic!("hdiutil {args:?} keeps failing");
+        };
+        let s = std::ffi::OsStr::new;
+        hdiutil(&[
+            s("create"),
+            s("-quiet"),
+            s("-size"),
+            s("24m"),
+            s("-fs"),
+            s("HFS+"),
+            s("-volname"),
+            s("cmesh-test"),
+            image.as_os_str(),
+        ]);
+        hdiutil(&[
+            s("attach"),
+            s("-quiet"),
+            s("-nobrowse"),
+            s("-mountpoint"),
+            dir.as_os_str(),
+            image.as_os_str(),
+        ]);
+        Some(Self {
+            dir,
+            shared: None,
+            keeper: None,
+        })
+    }
+
+    fn filler(&self) -> PathBuf {
+        self.dir.join("filler")
+    }
+
+    /// Takes every byte that is left, now and until [`Self::free`]: a file
+    /// system may give back the space of deleted files a little later.
+    fn fill(&mut self) {
+        let file = self.filler();
+        take_all(&file);
+        if self.keeper.is_none() {
+            let (stop, stopped) = std::sync::mpsc::channel();
+            let keep = std::thread::spawn(move || {
+                let pause = Duration::from_millis(5);
+                while stopped.recv_timeout(pause) == Err(RecvTimeoutError::Timeout) {
+                    take_all(&file);
+                }
+            });
+            self.keeper = Some((stop, keep));
+        }
+    }
+
+    fn free(&mut self) {
+        if let Some((stop, keep)) = self.keeper.take() {
+            drop(stop);
+            let _ = keep.join();
+        }
+        let _ = std::fs::remove_file(self.filler());
+    }
+}
+
+fn take_all(file: &Path) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap();
+    for size in [1 << 20, 4096, 1] {
+        let block = vec![0u8; size];
+        let e = loop {
+            if let Err(e) = f.write_all(&block) {
+                break e;
+            }
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+    }
+}
+
+impl Drop for SmallDisk {
+    fn drop(&mut self) {
+        self.free();
+        if self.shared.is_some() {
+            let _ = std::fs::remove_dir_all(self.dir.join("state"));
+        } else {
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.dir)
+                .status();
+        }
+    }
+}
+
+/// Submits until the disk is really full for the database too: its log
+/// keeps the space it has, so the first few still fit. Returns the names of
+/// the refused jobs.
+async fn submit_until_full(disk: &mut SmallDisk, c: &mut Client, marker: &Path) -> Vec<String> {
+    let mut refused = Vec::new();
+    let mut in_a_row = 0;
+    for i in 0..5000 {
+        disk.fill();
+        let name = format!("refused-{}-{i}", starts(marker));
+        let command = format!("echo {name} >> {}", marker.display());
+        match c.submit(job(&name, &command, 1)).await {
+            Ok(_) => in_a_row = 0,
+            Err(e) => {
+                let e = format!("{e:#}");
+                assert!(e.contains("job not saved, nothing was run"), "{e}");
+                refused.push(name);
+                in_a_row += 1;
+                if in_a_row == 3 {
+                    return refused;
+                }
+            }
+        }
+    }
+    panic!("the disk never got full");
+}
+
+/// The coordinator's disk fills up while a job runs. Submits are refused,
+/// the job finishes but is not reported durable, and once there is space
+/// everything is saved without a restart. With a kill instead, unsaved
+/// results are lost, and those tasks run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_disk_loses_nothing_that_was_confirmed() {
+    const TASKS: usize = 16;
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut disk) = SmallDisk::new(tmp.path()) else {
+        return;
+    };
+    let dir = disk.dir.join("state");
+    let marker = tmp.path().join("ran");
+    let m = Mesh::new(&dir).await;
+    let mut coord = m.coordinator().await;
+    let _w = m.worker_with(node("w", 4), Some(&tmp.path().join("worker")));
+    let mut c = m.client().await;
+    let mut all_refused = Vec::new();
+
+    for kill in [false, true] {
+        let x = tmp.path().join(format!("x{kill}"));
+        std::fs::create_dir(&x).unwrap();
+        // Much more output than the space a refused submit can leave free.
+        let big = "head -c 8000 /dev/zero | tr '\\0' x";
+        let spec = job(
+            "big",
+            &format!(
+                "while [ ! -f {x}/gate ]; do sleep 0.05; done; \
+                 echo r >> {x}/runs{{i}}; {big}; {big} >&2",
+                x = x.display()
+            ),
+            TASKS as i64,
+        );
+        let (id, _) = c.submit(spec).await.unwrap();
+        until(&mut c, id, |v| v.running == 4).await;
+        let refused = submit_until_full(&mut disk, &mut c, &marker).await;
+        all_refused.extend(refused);
+        std::fs::write(x.join("gate"), "").unwrap();
+        until(&mut c, id, |v| v.finished).await;
+        // Longer than the retry interval.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let v = c.job(id).await.unwrap();
+        assert_eq!((v.succeeded, v.durable), (TASKS, false));
+
+        let ran = |i: usize| starts(&x.join(format!("runs{i}")));
+        let mut expect = vec![1; TASKS];
+        if kill {
+            crash(coord).await;
+            disk.free();
+            let on_disk = saved(&dir, id);
+            assert!(on_disk.len() < TASKS, "nothing was lost");
+            for (slot, n) in expect.iter_mut().enumerate() {
+                *n = if on_disk.contains(&(slot as i64)) {
+                    1
+                } else {
+                    2
+                };
+            }
+            coord = m.coordinator().await;
+            c = m.client().await;
+        } else {
+            disk.free();
+        }
+        let v = until(&mut c, id, |v| v.durable).await;
+        assert_eq!(v.succeeded, TASKS);
+        let got: Vec<usize> = (1..=TASKS).map(ran).collect();
+        assert_eq!(got, expect, "runs per task");
+
+        // Reported durable, so a kill changes nothing.
+        crash(coord).await;
+        assert_eq!(saved(&dir, id).len(), TASKS);
+        coord = m.coordinator().await;
+        c = m.client().await;
+        let v = c.job(id).await.unwrap();
+        assert!(v.durable && v.succeeded == TASKS, "{v:?}");
+        assert_eq!((1..=TASKS).map(ran).collect::<Vec<_>>(), expect);
+    }
+
+    // Submits work again, and no refused job exists or ever ran.
+    let (id, _) = c.submit(job("after", "true", 1)).await.unwrap();
+    until(&mut c, id, |v| v.durable).await;
+    crash(coord).await;
+    let db = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+    let ok: String = db
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ok, "ok");
+    let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+    for name in &all_refused {
+        assert!(!ran.lines().any(|l| l == name), "{name} ran");
+        let n: i64 = db
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE json_extract(spec_json, '$.name') = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "{name} exists");
+    }
+}
+
+/// Outputs that do not fit fail the attempt and say why; the task never
+/// counts as a success without them. A coordinator that cannot write
+/// refuses to start, and changes nothing by trying.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_disk_refuses_outputs_and_a_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut disk) = SmallDisk::new(tmp.path()) else {
+        return;
+    };
+    let dir = disk.dir.join("state");
+    let m = Mesh::new(&dir).await;
+    let coord = m.coordinator().await;
+    let mut c = m.client().await;
+    let _w = m.worker_with(node("w", 1), Some(&tmp.path().join("worker")));
+    let gate = tmp.path().join("gate");
+    let mut spec = job(
+        "outputs",
+        &format!(
+            "while [ ! -f {} ]; do sleep 0.05; done; head -c 3000000 /dev/zero > out.bin",
+            gate.display()
+        ),
+        1,
+    );
+    spec.collect = vec!["out.bin".into()];
+    let (id, _) = c.submit(spec.clone()).await.unwrap();
+    until(&mut c, id, |v| v.running == 1).await;
+    disk.fill();
+    std::fs::write(&gate, "").unwrap();
+    let v = until(&mut c, id, |v| v.finished).await;
+    assert_eq!((v.succeeded, v.failed), (0, 1));
+    let (_, tasks, _) = c.job_tasks(id, false, false, None).await.unwrap();
+    let error = tasks[0].last.as_ref().unwrap().error.clone().unwrap();
+    assert!(error.contains("No space left on device"), "{error}");
+    disk.free();
+    until(&mut c, id, |v| v.durable).await;
+    let (again, _) = c.submit(spec).await.unwrap();
+    let v = until(&mut c, again, |v| v.durable).await;
+    assert_eq!(v.succeeded, 1, "outputs fit again");
+    crash(coord).await;
+
+    let epoch = || -> String {
+        let db = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+        db.query_row("SELECT value FROM meta WHERE key = 'epoch'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let before = epoch();
+    disk.fill();
+    let mut start = Command::new(env!("CARGO_BIN_EXE_cmesh"));
+    start
+        .args(["coordinator", "--listen", &m.addr, "--state-dir"])
+        .arg(&dir)
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(20), start.output())
+        .await
+        .expect("started on a full disk")
+        .unwrap();
+    assert!(!out.status.success());
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(e.contains("cannot start coordinator"), "{e}");
+    disk.free();
+    assert_eq!(epoch(), before);
+    let coord = m.coordinator().await;
+    let mut c = m.client().await;
+    assert!(c.job(id).await.unwrap().durable && c.job(again).await.unwrap().durable);
+    crash(coord).await;
 }

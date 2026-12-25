@@ -24,11 +24,45 @@ struct Mesh {
     handle: JoinHandle<anyhow::Result<()>>,
 }
 
+/// A free port for a coordinator that is restarted on it. It is below the
+/// range systems take ports from on their own, so no other connection can
+/// get it while the coordinator is down.
+fn restart_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 10_000 + (std::process::id().wrapping_mul(97).wrapping_add(n) % 20_000) as u16;
+        // Not by listening on it: a task started at that moment would hold a
+        // copy of the listener until it runs its command.
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
+}
+
 async fn start(dir: &Path, addr: &str, f: impl FnOnce(&mut CoordinatorConfig)) -> Mesh {
     let mut cfg = CoordinatorConfig::new(dir);
     cfg.heartbeat_timeout = Duration::from_secs(5);
     f(&mut cfg);
-    let c = Coordinator::bind(addr, cfg).await.unwrap();
+    let addr = match addr {
+        "127.0.0.1:0" => format!("127.0.0.1:{}", restart_port()),
+        a => a.to_string(),
+    };
+    // The workers here start their tasks from this very process, and until
+    // such a child runs its command it holds a copy of the old listener.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let c = loop {
+        match Coordinator::bind(&addr, cfg.clone()).await {
+            Ok(c) => break c,
+            Err(e) => {
+                let kind = e.downcast_ref::<std::io::Error>().map(|e| e.kind());
+                let retry = kind == Some(std::io::ErrorKind::AddrInUse);
+                assert!(retry && Instant::now() < deadline, "{e:#}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
     Mesh {
         addr: c.local_addr(),
         fp: c.fingerprint().to_string(),
@@ -431,4 +465,330 @@ async fn overlapping_cancels_leave_a_durable_job() {
     let (ok, mut c) = second.await.unwrap();
     assert!(ok, "the second cancel is saved");
     until(&mut c, id, 5, |v| v.durable).await;
+}
+
+const NO_JOBS: &str = "CREATE TRIGGER t BEFORE INSERT ON jobs \
+     BEGIN SELECT RAISE(ABORT,'injected'); END;";
+const NO_CANCELS: &str = "CREATE TRIGGER t BEFORE UPDATE OF cancelled ON jobs \
+     BEGIN SELECT RAISE(ABORT,'injected'); END;";
+
+/// A submit that cannot be saved is refused and leaves nothing behind: no
+/// job, no run, no taken request id, no pinned inputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_submit_leaves_nothing_behind() {
+    let (t, x, ws) = (tmp(), tmp(), tmp());
+    let m = start(t.path(), "127.0.0.1:0", |_| {}).await;
+    let _w = spawn_worker(&m, 2, ws.path());
+    let mut c = client(&m).await;
+    let db = m.dir.join("state.db");
+    let marker = x.path().join("runs");
+    std::fs::write(x.path().join("in.txt"), "input").unwrap();
+    let arg = transfer::parse_input_arg(x.path().join("in.txt").to_str().unwrap()).unwrap();
+    let inputs = transfer::prepare_inputs(&[arg]).unwrap();
+    let mut spec = job(&format!("cat in.txt && echo r >> {}", marker.display()), 1);
+    let mut conn = c.data_connector().connect().await.unwrap();
+    let up = transfer::upload_inputs(&mut conn, &inputs, &mut |_, _| {}).await;
+    spec.inputs = Some(up.unwrap().manifest);
+    let key = || Some("k".to_string());
+
+    sql(&db, NO_JOBS);
+    let mut c2 = client(&m).await;
+    // Two at once with one request id: the second waits for the first.
+    let (a, b) = tokio::join!(
+        c.submit_with_id(spec.clone(), key()),
+        c2.submit_with_id(spec.clone(), key())
+    );
+    for e in [a.unwrap_err(), b.unwrap_err()] {
+        let e = format!("{e:#}");
+        assert!(e.contains("job not saved, nothing was run"), "{e}");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(c.status().await.unwrap().1.len(), 0, "no job exists");
+    assert_eq!(runs(&marker), 0, "nothing ran");
+    let pins = "SELECT count(*) FROM pins WHERE owner LIKE 'job:%'";
+    assert_eq!(rows(&m.dir.join("artifacts/index.db"), pins), 0);
+
+    sql(&db, "DROP TRIGGER t;");
+    let (id, _) = c.submit_with_id(spec.clone(), key()).await.unwrap();
+    assert_eq!(c.submit_with_id(spec.clone(), key()).await.unwrap().0, id);
+    let v = until(&mut c, id, 10, |v| v.durable).await;
+    assert_eq!(v.succeeded, 1);
+    let (_m, mut c) = restart(m, c).await;
+    assert_eq!(c.status().await.unwrap().1.len(), 1);
+    assert_eq!(c.submit_with_id(spec, key()).await.unwrap().0, id);
+    assert_eq!(runs(&marker), 1);
+}
+
+/// Job 1 fails, so the coordinator cancels job 2 and with it job 3, and
+/// none of that can be saved. With `crash` the coordinator stops before
+/// storage works again.
+async fn unsaved_dependency_cancel(crash: bool) {
+    let (t, x, ws) = (tmp(), tmp(), tmp());
+    let m = start(t.path(), "127.0.0.1:0", |_| {}).await;
+    let w = spawn_worker(&m, 2, ws.path());
+    let mut c = client(&m).await;
+    let gate = x.path().join("gate");
+    let marker = x.path().join("runs");
+    let wait = format!(
+        "while [ ! -f {} ]; do sleep 0.05; done; exit 1",
+        gate.display()
+    );
+    let (id, _) = c.submit(job(&wait, 1)).await.unwrap();
+    let mut ids = vec![id];
+    for _ in 0..2 {
+        let mut dep = job(&format!("echo r >> {}", marker.display()), 1);
+        dep.after = vec![*ids.last().unwrap()];
+        ids.push(c.submit(dep).await.unwrap().0);
+    }
+    let db = m.dir.join("state.db");
+    sql(&db, NO_CANCELS);
+    std::fs::write(&gate, "").unwrap();
+    for &j in &ids {
+        until(&mut c, j, 10, |v| v.finished).await;
+    }
+    // Longer than the retry interval.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for &j in &ids {
+        assert!(!c.job(j).await.unwrap().durable, "job {j} is not saved");
+    }
+    let (_m, mut c) = if crash {
+        w.abort();
+        m.handle.abort();
+        drop((c, m.hub));
+        let addr = m.addr.to_string();
+        // The database still refuses the cancels, also those decided again
+        // at start, and the failed job has to run again.
+        let m = start(t.path(), &addr, |_| {}).await;
+        let _w = spawn_worker(&m, 2, ws.path());
+        let mut c = client(&m).await;
+        until(&mut c, id, 15, |v| v.finished).await;
+        sql(&db, "DROP TRIGGER t;");
+        for &j in &ids {
+            until(&mut c, j, 10, |v| v.durable).await;
+        }
+        restart(m, c).await
+    } else {
+        sql(&db, "DROP TRIGGER t;");
+        for &j in &ids {
+            until(&mut c, j, 10, |v| v.durable).await;
+        }
+        restart(m, c).await
+    };
+    assert_eq!(c.job(id).await.unwrap().failed, 1);
+    for (&j, why) in ids[1..].iter().zip(["job 1 failed", "job 2 was cancelled"]) {
+        let v = c.job(j).await.unwrap();
+        assert!(v.durable && v.cancelled == 1, "{v:?}");
+        let reason = v.cancel_reason.unwrap_or_default();
+        assert!(reason.contains(why), "{reason:?}");
+    }
+    assert_eq!(runs(&marker), 0, "a cancelled job ran");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_dependency_cancel_is_saved_later() {
+    unsaved_dependency_cancel(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_dependency_cancel_is_decided_again_after_a_crash() {
+    unsaved_dependency_cancel(true).await;
+}
+
+/// Numbers from a seed (xorshift), so a failing run can be repeated.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+}
+
+/// What a client was told about one job.
+struct Told {
+    id: JobId,
+    tasks: usize,
+    /// This task fails (0: none).
+    fails: usize,
+    /// A cancel was confirmed.
+    cancelled: bool,
+    /// Outcome and runs so far when it was first reported durable.
+    outcome: Option<(Outcome, usize)>,
+}
+
+/// Succeeded, failed and cancelled tasks, and why it was cancelled.
+type Outcome = ([usize; 3], Option<String>);
+
+fn outcome(v: &JobView) -> Outcome {
+    let counts = [v.succeeded, v.failed, v.cancelled];
+    (counts, v.cancel_reason.clone())
+}
+
+/// Checks every confirmed job against what the client was told before.
+async fn check_told(c: &mut Client, told: &mut [Told], x: &Path, at: &str) {
+    for j in told {
+        let v = c.job(j.id).await;
+        let v = v.unwrap_or_else(|e| panic!("{at}: confirmed job {} is gone: {e:#}", j.id));
+        assert!(!v.durable || v.finished, "{at}: {v:?}");
+        assert!(!j.cancelled || v.finished, "{at}: cancel was lost: {v:?}");
+        let ran = runs(&x.join(j.id.to_string()));
+        match &j.outcome {
+            Some((o, n)) => {
+                assert!(v.durable, "{at}: no longer durable: {v:?}");
+                let mut now = outcome(&v);
+                if o.1.is_none() && v.cancelled > 0 {
+                    // A job a user cancelled may show the failure of a
+                    // dependency after a restart (docs/failure-semantics.md).
+                    now.1 = None;
+                }
+                assert_eq!(&now, o, "{at}: job {} changed", j.id);
+                // A task cancelled while it starts may still write its line.
+                assert!(v.cancelled > 0 || ran == *n, "{at}: job {} ran again", j.id);
+            }
+            None if v.durable => j.outcome = Some((outcome(&v), ran)),
+            None => {}
+        }
+    }
+}
+
+/// Random submits, cancels, storage faults and restarts. Whatever fails,
+/// what a client was told stays true, and once storage works again every
+/// job finishes and is saved.
+async fn random_faults(seed: u64) {
+    const FAULTS: [&str; 5] = [
+        "INSERT ON jobs",
+        "INSERT ON tasks",
+        "UPDATE OF finished_ms ON jobs",
+        "UPDATE OF cancelled ON jobs",
+        "INSERT ON meta",
+    ];
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let (t, x, ws) = (tmp(), tmp(), tmp());
+    let mut m = start(t.path(), "127.0.0.1:0", |_| {}).await;
+    let _w = spawn_worker(&m, 3, ws.path());
+    let mut c = client(&m).await;
+    let db = m.dir.join("state.db");
+    let clear = || {
+        for i in 0..FAULTS.len() {
+            sql(&db, &format!("DROP TRIGGER IF EXISTS f{i};"));
+        }
+    };
+    let mut told: Vec<Told> = Vec::new();
+    let mut refused = 0;
+    let mut next = 1;
+    for step in 0..60 {
+        let at = format!("seed {seed}, step {step}");
+        match rng.below(12) {
+            0..=4 => {
+                let tasks = 1 + rng.below(3) as usize;
+                let fails = rng.below(8) as usize;
+                let mut j = job(
+                    &format!(
+                        "echo r >> {}/$CMESH_JOB; sleep 0.0{}; [ {{i}} -ne {fails} ]",
+                        x.path().display(),
+                        rng.below(10)
+                    ),
+                    tasks as i64,
+                );
+                for _ in 0..rng.below(3) {
+                    if !told.is_empty() {
+                        let i = rng.below(told.len() as u64) as usize;
+                        j.after.push(told[i].id);
+                    }
+                }
+                let key = format!("k{next}");
+                next += 1;
+                match c.submit_with_id(j, Some(key)).await {
+                    Ok((id, _)) => told.push(Told {
+                        id,
+                        tasks,
+                        fails: if fails <= tasks { fails } else { 0 },
+                        cancelled: false,
+                        outcome: None,
+                    }),
+                    Err(e) => {
+                        let e = format!("{e:#}");
+                        assert!(
+                            e.contains("nothing was run") || e.contains("without succeeding"),
+                            "{at}: {e}"
+                        );
+                        refused += 1;
+                    }
+                }
+            }
+            5 if !told.is_empty() => {
+                let i = rng.below(told.len() as u64) as usize;
+                if c.cancel(told[i].id).await.is_ok() {
+                    told[i].cancelled = true;
+                }
+            }
+            6 | 7 => {
+                let i = rng.below(FAULTS.len() as u64);
+                let on = FAULTS[i as usize];
+                sql(
+                    &db,
+                    &format!(
+                        "CREATE TRIGGER IF NOT EXISTS f{i} BEFORE {on} \
+                         BEGIN SELECT RAISE(ABORT,'injected'); END;"
+                    ),
+                );
+            }
+            8 => clear(),
+            9 => {
+                // A start has to write to `meta`.
+                sql(&db, "DROP TRIGGER IF EXISTS f4;");
+                (m, c) = restart(m, c).await;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(rng.below(300))).await,
+        }
+        check_told(&mut c, &mut told, x.path(), &at).await;
+    }
+
+    let at = format!("seed {seed}, end");
+    clear();
+    // Cancels that could not be saved are undone by a restart.
+    (m, c) = restart(m, c).await;
+    for j in &told {
+        until(&mut c, j.id, 30, |v| v.durable).await;
+    }
+    check_told(&mut c, &mut told, x.path(), &at).await;
+    let (_m, mut c) = restart(m, c).await;
+    check_told(&mut c, &mut told, x.path(), &at).await;
+    for j in &told {
+        let v = c.job(j.id).await.unwrap();
+        if v.cancelled == 0 {
+            let failed = usize::from(j.fails > 0);
+            let want = (j.tasks - failed, failed);
+            assert_eq!((v.succeeded, v.failed), want, "{at}: {v:?}");
+        } else {
+            let why = j.cancelled || v.cancel_reason.is_some();
+            assert!(why, "{at}: cancelled for no reason: {v:?}");
+        }
+    }
+    let all = c.status().await.unwrap().1.len();
+    assert_eq!(all, told.len(), "{at}: a refused job exists");
+    let logs = std::fs::read_dir(x.path()).unwrap();
+    for f in logs.map(|f| f.unwrap().file_name()) {
+        let known = told.iter().any(|j| *f == *j.id.to_string());
+        assert!(known, "{at}: refused job {f:?} ran");
+    }
+    eprintln!("seed {seed}: {} jobs, {refused} refused", told.len());
+}
+
+/// `CMESH_FAULT_SEED=<n>` runs one seed instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_storage_faults_never_break_a_promise() {
+    let seeds = match std::env::var("CMESH_FAULT_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => (1..=6).collect(),
+    };
+    let runs: Vec<_> = seeds
+        .into_iter()
+        .map(|s| tokio::spawn(random_faults(s)))
+        .collect();
+    for r in runs {
+        r.await.unwrap();
+    }
 }

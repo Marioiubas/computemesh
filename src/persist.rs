@@ -1096,4 +1096,324 @@ mod tests {
             submit.blocking_recv().unwrap().unwrap();
         }
     }
+
+    /// Random batches, faults and retries against the real database. After
+    /// every step the database holds exactly the batches that were
+    /// committed, whole and in order per job, and no kept batch is lost.
+    mod random_faults {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        const JOBS: u64 = 3;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Change {
+            Result(JobId, u64),
+            Finish(JobId),
+            Cancel(JobId),
+            Delete(JobId),
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum How {
+            Kept,
+            Acked,
+            Flush,
+        }
+
+        #[derive(Debug, Clone)]
+        enum Step {
+            Write(Vec<(How, Vec<Change>)>),
+            Retry(bool),
+            /// Writes of this job to `tasks` (or its finish marks) fail.
+            Block(JobId, bool),
+            Unblock,
+            /// The whole database refuses writes.
+            Down(bool),
+        }
+
+        fn change() -> impl Strategy<Value = Change> {
+            let id = 1..=JOBS;
+            prop_oneof![
+                12 => (id.clone(), 0u64..3).prop_map(|(j, s)| Change::Result(j, s)),
+                4 => id.clone().prop_map(Change::Finish),
+                2 => id.prop_map(Change::Cancel),
+            ]
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            let how = prop_oneof![
+                5 => Just(How::Kept),
+                2 => Just(How::Acked),
+                1 => Just(How::Flush),
+            ];
+            // As in the coordinator, deletes are kept and never share a batch
+            // with other changes.
+            let batch = prop_oneof![
+                12 => (how, proptest::collection::vec(change(), 0..4)),
+                1 => proptest::collection::vec((1..=JOBS).prop_map(Change::Delete), 1..3)
+                    .prop_map(|c| (How::Kept, c)),
+            ];
+            prop_oneof![
+                8 => proptest::collection::vec(batch, 1..5).prop_map(Step::Write),
+                3 => any::<bool>().prop_map(Step::Retry),
+                2 => (1..=JOBS, any::<bool>()).prop_map(|(j, r)| Step::Block(j, r)),
+                1 => Just(Step::Unblock),
+                2 => any::<bool>().prop_map(Step::Down),
+            ]
+        }
+
+        struct Sent {
+            how: How,
+            changes: Vec<Change>,
+            tried: Ack,
+            saved: Option<Ack>,
+            /// Last answer of `tried` and `saved`.
+            answers: [Option<bool>; 2],
+        }
+
+        /// What the database holds per job: cancelled, finish mark, results.
+        type Rows = BTreeMap<JobId, (bool, Option<u64>, BTreeMap<u64, u32>)>;
+
+        struct H {
+            w: Writer,
+            sent: Vec<Sent>,
+        }
+
+        fn job_of(c: &Change) -> JobId {
+            match *c {
+                Change::Result(j, _) | Change::Finish(j) | Change::Cancel(j) => j,
+                Change::Delete(j) => j,
+            }
+        }
+
+        impl H {
+            /// Every batch also writes a row of its own, which tells whether
+            /// it was committed, and stamps its number on what it changes.
+            fn batch(&mut self, how: How, changes: Vec<Change>) -> Batch {
+                let n = self.sent.len() as u32;
+                let mut ops: Vec<Op> = changes
+                    .iter()
+                    .map(|c| match *c {
+                        Change::Result(job_id, slot) => Op::UpsertTask {
+                            job_id,
+                            slot,
+                            status: StoredStatus::Succeeded,
+                            attempts: n,
+                            losses: 0,
+                            last_json: None,
+                        },
+                        Change::Finish(id) => Op::MarkFinished {
+                            id,
+                            finished_ms: u64::from(n),
+                        },
+                        Change::Cancel(id) => Op::MarkCancelled { id, reason: None },
+                        Change::Delete(id) => Op::DeleteJob { id },
+                    })
+                    .collect();
+                ops.push(Op::SetMeta {
+                    key: format!("batch{n}"),
+                    value: String::new(),
+                });
+                let (tried_tx, tried) = oneshot::channel();
+                let (saved_tx, saved) = oneshot::channel();
+                let kept = how == How::Kept;
+                self.sent.push(Sent {
+                    how,
+                    changes,
+                    tried,
+                    saved: kept.then_some(saved),
+                    answers: [None; 2],
+                });
+                Batch {
+                    ops,
+                    keep: kept,
+                    flush: how == How::Flush,
+                    logged: false,
+                    tried: Some(tried_tx),
+                    saved: kept.then_some(saved_tx),
+                }
+            }
+
+            /// Runs `s` even while the database refuses writes.
+            fn sql(&self, s: &str) {
+                let c = self.w.storage.conn();
+                let down: bool = c.query_row("PRAGMA query_only", [], |r| r.get(0)).unwrap();
+                self.down(false);
+                c.execute_batch(s).unwrap();
+                self.down(down);
+            }
+
+            fn apply(&mut self, step: Step) {
+                match step {
+                    Step::Write(batches) => {
+                        let first = self.sent.len();
+                        let batches = batches
+                            .into_iter()
+                            .map(|(how, c)| self.batch(how, c))
+                            .collect();
+                        self.w.write(batches);
+                        self.answers();
+                        for s in &self.sent[first..] {
+                            assert!(s.answers[0].is_some(), "no answer: {:?}", s.changes);
+                        }
+                    }
+                    Step::Retry(each) => self.w.retry(each),
+                    Step::Block(j, results) => {
+                        let on = if results {
+                            format!("INSERT ON tasks WHEN NEW.job_id = {j}")
+                        } else {
+                            format!("UPDATE OF finished_ms ON jobs WHEN NEW.id = {j}")
+                        };
+                        self.sql(&format!(
+                            "CREATE TRIGGER IF NOT EXISTS b{j}{results} BEFORE {on}
+                             BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+                        ));
+                    }
+                    Step::Unblock => self.unblock(),
+                    Step::Down(on) => self.down(on),
+                }
+                self.answers();
+                self.check();
+            }
+
+            fn down(&self, on: bool) {
+                let c = self.w.storage.conn();
+                c.pragma_update(None, "query_only", on).unwrap();
+            }
+
+            fn unblock(&self) {
+                for j in 1..=JOBS {
+                    self.sql(&format!(
+                        "DROP TRIGGER IF EXISTS b{j}true; DROP TRIGGER IF EXISTS b{j}false;"
+                    ));
+                }
+            }
+
+            fn answers(&mut self) {
+                for s in &mut self.sent {
+                    if let Ok(r) = s.tried.try_recv() {
+                        s.answers[0] = Some(r.is_ok());
+                    }
+                    if let Some(Ok(r)) = s.saved.as_mut().map(Ack::try_recv) {
+                        s.answers[1] = Some(r.is_ok());
+                    }
+                }
+            }
+
+            fn check(&self) {
+                let committed: Vec<bool> = (0..self.sent.len())
+                    .map(|n| {
+                        let v = self.w.storage.get_meta(&format!("batch{n}")).unwrap();
+                        v.is_some()
+                    })
+                    .collect();
+
+                // Exactly the committed batches, in the order they were sent.
+                let mut want: Rows = (1..=JOBS).map(|j| (j, Default::default())).collect();
+                for (n, s) in self.sent.iter().enumerate().filter(|(n, _)| committed[*n]) {
+                    for c in &s.changes {
+                        let Some(row) = want.get_mut(&job_of(c)) else {
+                            let kept = s.how == How::Kept;
+                            assert!(kept, "batch {n} was confirmed although its job is gone");
+                            continue;
+                        };
+                        match *c {
+                            Change::Result(_, slot) => {
+                                row.2.insert(slot, n as u32);
+                            }
+                            Change::Finish(_) => row.1 = Some(n as u64),
+                            Change::Cancel(_) => row.0 = true,
+                            Change::Delete(j) => {
+                                want.remove(&j);
+                            }
+                        }
+                    }
+                }
+                let jobs = self.w.storage.load_all().unwrap();
+                let have: Rows = jobs
+                    .iter()
+                    .map(|j| {
+                        let tasks = j.tasks.iter().map(|t| (t.slot, t.attempts)).collect();
+                        (j.id, (j.cancelled, j.finished_ms, tasks))
+                    })
+                    .collect();
+                assert_eq!(have, want);
+
+                let waiting: HashSet<&str> = self
+                    .w
+                    .unsaved
+                    .iter()
+                    .filter_map(|b| match b.ops.last() {
+                        Some(Op::SetMeta { key, .. }) => Some(key.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut behind = HashSet::new();
+                for (n, s) in self.sent.iter().enumerate() {
+                    // Changes of a deleted job are dropped, so they have no order.
+                    let jobs = || {
+                        let ids = s.changes.iter().map(job_of);
+                        ids.filter(|j| have.contains_key(j))
+                    };
+                    let kept = s.how == How::Kept;
+                    assert_eq!(
+                        waiting.contains(format!("batch{n}").as_str()),
+                        kept && !committed[n],
+                        "batch {n} is lost, or saved and still waiting"
+                    );
+                    if committed[n] {
+                        assert!(
+                            !jobs().any(|j| behind.contains(&j)),
+                            "batch {n} overtook an earlier one of the same job"
+                        );
+                    } else if kept {
+                        behind.extend(jobs());
+                    }
+                    if s.how == How::Flush && committed[n] {
+                        let earlier = (0..n).filter(|&k| self.sent[k].how == How::Kept);
+                        for k in earlier {
+                            assert!(committed[k], "flush {n} did not wait for batch {k}");
+                        }
+                    }
+                    match (kept, s.answers) {
+                        (false, [ok, _]) => assert_eq!(ok, Some(committed[n]), "batch {n}"),
+                        (true, [_, Some(true)]) => assert!(committed[n], "batch {n}"),
+                        (true, [_, None]) => assert!(!committed[n], "batch {n}: not told"),
+                        (true, _) => {}
+                    }
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(150))]
+            #[test]
+            fn database_holds_what_was_confirmed(steps in proptest::collection::vec(step(), 1..40)) {
+                let dir = tempfile::tempdir().unwrap();
+                let mut storage = Storage::open(&dir.path().join("s.db")).unwrap();
+                for id in 1..=JOBS {
+                    storage.apply(&[Op::insert_job_spec(id, &spec(3), 1).unwrap()]).unwrap();
+                }
+                let mut h = H {
+                    w: Writer {
+                        storage,
+                        unsaved: Vec::new(),
+                        retry_at: Instant::now(),
+                        down: None,
+                    },
+                    sent: Vec::new(),
+                };
+                for s in steps {
+                    h.apply(s);
+                }
+                // Once nothing fails any more, one retry saves everything.
+                h.down(false);
+                h.unblock();
+                h.apply(Step::Retry(true));
+                prop_assert!(h.w.unsaved.is_empty());
+            }
+        }
+    }
 }

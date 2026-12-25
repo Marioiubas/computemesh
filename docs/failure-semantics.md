@@ -301,6 +301,12 @@ The coordinator keeps running from memory. Each failed batch is logged.
   for the commit) instead of reporting an outcome a restart could still
   change.
 * One change that cannot be saved does not hold up other jobs.
+* Collected outputs are stored on the coordinator's disk too. If they do not
+  fit, that attempt fails (`collecting outputs: … No space left on device`)
+  and is retried at once, so a full disk can use up all attempts of a task
+  within seconds. Free some space, then submit the job again.
+* A coordinator that cannot write to its state directory does not start. It
+  leaves the directory as it is, so it starts normally once there is space.
 
 Up to 1.4.1 a failed write was not tried again. A job could then be reported
 `durable` although one of its results was missing, and after a restart that

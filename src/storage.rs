@@ -378,6 +378,12 @@ impl Storage {
         Ok(())
     }
 
+    /// For tests that inject faults.
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Is there a row for job `id`?
     pub fn has_job(&self, id: u64) -> Result<bool> {
         Ok(self

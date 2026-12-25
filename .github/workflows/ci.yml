@@ -23,6 +23,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # For the tests that fill up a disk. On macOS they mount their own.
+      - name: Mount a small disk
+        if: runner.os == 'Linux'
+        run: |
+          mkdir "$RUNNER_TEMP/small"
+          sudo mount -t tmpfs -o "size=24m,uid=$(id -u),mode=700" tmpfs "$RUNNER_TEMP/small"
+          echo "CMESH_TEST_SMALL_DISK=$RUNNER_TEMP/small" >> "$GITHUB_ENV"
       - run: cargo test
       # The examples drive the real binary end to end, including parsing
       # the coordinator's start-up banner the way user scripts do.
