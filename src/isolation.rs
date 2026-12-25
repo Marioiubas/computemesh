@@ -24,6 +24,9 @@ use crate::protocol::{Lease, TaskResult, TaskSpec};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod lease;
+pub use lease::{BrokerFeatures, Fencing, LeaseBook};
+
 /// The broker contract this build speaks.
 pub const BROKER_CONTRACT: &str = "broker.exec/v1";
 
@@ -121,6 +124,10 @@ impl BrokerGrants {
 pub struct BrokerInfo {
     pub contract: String,
     pub policy_digest: String,
+    /// What else the broker advertised (`features` of `broker capabilities`)
+    /// that this worker uses. Local to the worker: never sent.
+    #[serde(skip)]
+    pub features: BrokerFeatures,
 }
 
 impl BrokerInfo {
@@ -180,6 +187,7 @@ pub fn probe(bin: &Path) -> anyhow::Result<BrokerInfo> {
             bin.display()
         );
     }
+    let fencing = has("features", "fencing/v1");
     let info = BrokerInfo {
         contract: BROKER_CONTRACT.into(),
         policy_digest: v
@@ -187,6 +195,11 @@ pub fn probe(bin: &Path) -> anyhow::Result<BrokerInfo> {
             .and_then(|d| d.as_str())
             .unwrap_or_default()
             .to_string(),
+        features: BrokerFeatures {
+            fencing,
+            // A lease needs a fence.
+            leases: fencing && has("features", "leases/v1"),
+        },
     };
     if !info.usable() {
         anyhow::bail!("the broker at {} reported no policy digest", bin.display());
@@ -305,22 +318,32 @@ pub fn check_workspace_root(_root: &Path) -> anyhow::Result<()> {
     anyhow::bail!("--broker: broker isolation is not available on this OS")
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
 
-/// The `broker.exec/v1` request for one assignment. Workload and attempt
-/// come from the job, task index and lease, so the broker's audit rows and
-/// the coordinator's records correlate; the task's environment goes to
-/// the sandbox through the request, never through the broker CLI's own.
+/// When a broker request issued at `now` expires (`not_after`): the task's
+/// timeout, or [`UNTIMED_WINDOW_SECS`], plus 5 minutes.
+pub fn not_after(task: &TaskSpec, now: i64) -> i64 {
+    now + task.timeout_secs.unwrap_or(UNTIMED_WINDOW_SECS) as i64 + 300
+}
+
+/// The `broker.exec/v1` request for one assignment, issued at `now`.
+/// Workload and attempt come from the job, task index and lease, so the
+/// broker's audit rows and the coordinator's records correlate; the task's
+/// environment goes to the sandbox through the request, never through the
+/// broker CLI's own. `fencing` adds `fence` and `lease_expires_at` (only
+/// those the broker advertised, see [`lease::fencing`]).
 pub fn request(
     task: &TaskSpec,
     grants: &BrokerGrants,
     ws: &Path,
     worker: &str,
+    now: i64,
+    fencing: Fencing,
 ) -> serde_json::Value {
     let mut env: serde_json::Map<String, serde_json::Value> = task
         .env
@@ -336,11 +359,10 @@ pub fn request(
     ] {
         env.insert(k.into(), v.into());
     }
-    let window = task.timeout_secs.unwrap_or(UNTIMED_WINDOW_SECS);
     let mut req = serde_json::json!({
         "version": BROKER_CONTRACT,
         "workspace_id": workspace_id(worker),
-        "workload_id": format!("job-{}.task-{}", task.job, task.index),
+        "workload_id": workload_id(task),
         "attempt_id": lease_id(task.lease),
         "argv": ["sh", "-c", task.command],
         "env": env,
@@ -350,12 +372,22 @@ pub fn request(
         "mcp_servers": grants.mcp_servers,
         "isolation": "broker",
         "policy_digest": grants.policy_digest,
-        "not_after": now() + window as i64 + 300,
+        "not_after": not_after(task, now),
     });
     if let Some(t) = task.timeout_secs {
         req["limits"] = serde_json::json!({ "wall_secs": t });
     }
+    if let Some(f) = fencing.fence {
+        req["fence"] = f.into();
+    }
+    if let Some(at) = fencing.lease_expires_at {
+        req["lease_expires_at"] = at.into();
+    }
     req
+}
+
+fn workload_id(task: &TaskSpec) -> String {
+    format!("job-{}.task-{}", task.job, task.index)
 }
 
 /// The broker contract's id rules ([A-Za-z0-9._:-], at most 128).
@@ -442,7 +474,13 @@ pub fn apply_result(r: &mut TaskResult, result_file: &Path) {
             .and_then(|s| s.as_str())
             .map(|s| format!(" (broker session {s})"))
             .unwrap_or_default();
-        let hint = if state == "expired" {
+        let hint = if reason == "lease_expired" {
+            " (the worker did not renew this attempt's lease in time, normally because it \
+             stopped hearing from the coordinator; the task may be running elsewhere)"
+                .to_string()
+        } else if reason == "superseded" {
+            " (a newer attempt of this task holds the broker's fence)".to_string()
+        } else if state == "expired" {
             format!(
                 " (a broker task without --timeout is ended after {} hours)",
                 UNTIMED_WINDOW_SECS / 3600
@@ -465,6 +503,7 @@ pub async fn run(
     ws: &Path,
     deadline: Option<std::time::Instant>,
     bin: &Path,
+    leases: &std::sync::Arc<LeaseBook>,
 ) -> TaskResult {
     let fail = |msg: String| {
         let mut r = TaskResult::for_task(task, worker.clone()).not_started();
@@ -487,7 +526,43 @@ pub async fn run(
     }
     let ws = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
     let (req_file, res_file) = (dir.join("request.json"), dir.join("result.json"));
-    let body = serde_json::to_vec(&request(task, grants, &ws, &worker)).unwrap_or_default();
+    // Fence and lease (proposal, Sandbox ADR-068/071): the lease is anchored
+    // at the worker's last contact with the coordinator, and renewed by the
+    // session loop on each new contact while this attempt runs.
+    let issued = now();
+    let start = leases.start(std::time::Instant::now());
+    let fenced = lease::fencing(
+        task.lease,
+        leases.features(),
+        issued,
+        not_after(task, issued),
+        start.map(|(_, left)| left),
+    );
+    let fencing = match fenced {
+        Ok((f, note)) => {
+            if let Some(note) = note {
+                tracing::warn!(
+                    job = task.job,
+                    index = task.index,
+                    lease = task.lease,
+                    "{note}"
+                );
+            }
+            f
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return fail(e);
+        }
+    };
+    let _hold = match (fencing.fence, fencing.lease_expires_at, start) {
+        (Some(fence), Some(_), Some((anchor, _))) => {
+            Some(leases.hold(fence, workspace_id(&worker), workload_id(task), anchor))
+        }
+        _ => None,
+    };
+    let body = serde_json::to_vec(&request(task, grants, &ws, &worker, issued, fencing))
+        .unwrap_or_default();
     if let Err(e) = std::fs::write(&req_file, body) {
         let _ = std::fs::remove_dir_all(&dir);
         return fail(format!(

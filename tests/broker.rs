@@ -115,14 +115,26 @@ async fn last_error(c: &mut Client, id: JobId) -> String {
         .unwrap_or_default()
 }
 
-fn capabilities_digest(bin: &Path) -> String {
+fn capabilities(bin: &Path) -> serde_json::Value {
     let out = std::process::Command::new(bin)
         .args(["capabilities", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    v["policy_digest"].as_str().unwrap().to_string()
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn capabilities_digest(bin: &Path) -> String {
+    capabilities(bin)["policy_digest"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn advertises(bin: &Path, feature: &str) -> bool {
+    capabilities(bin)["features"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|f| f.as_str() == Some(feature)))
 }
 
 /// One test (the broker's home is process-wide):
@@ -137,7 +149,10 @@ fn capabilities_digest(bin: &Path) -> String {
 ///    included), and outputs it wrote before the cancel are never
 ///    published (the lease is over);
 /// 7. a broker that breaks after its worker registered makes broker tasks
-///    fail; they never run natively.
+///    fail; they never run natively;
+/// 8. (proposal, Sandbox ADR-071) with a broker that advertises
+///    `leases/v1`, a task that runs longer than one lease keeps running:
+///    the worker renews its lease while it hears from the coordinator.
 #[tokio::test(flavor = "multi_thread")]
 async fn broker_jobs_run_sandboxed_end_to_end() {
     let Some(bin) = broker_bin() else {
@@ -303,6 +318,21 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
         tasks[0].last
     );
 
+    // 8. A leased attempt outlives its first lease (8 s) because the worker
+    //    renews it on each coordinator ping. Without renewals the broker
+    //    would end it with `lease_expired`. Only with a broker that
+    //    advertises leases; an older one gets no lease and is not tested
+    //    (`says_when_step_8_is_not_exercised` prints that).
+    if advertises(&bin, "leases/v1") {
+        let marker = format!("sleep 13.{}", std::process::id() % 1000 + 1000);
+        let (id, _) = client
+            .submit(job(&format!("{marker} && echo done"), &digest))
+            .await
+            .unwrap();
+        let v = wait_done(&mut client, id).await;
+        assert_eq!(v.succeeded, 1, "{}", last_error(&mut client, id).await);
+    }
+
     // 7. Isolation becomes unavailable after registration: a worker whose
     //    broker worked when it joined (it advertised the policy) loses it.
     //    Its broker tasks fail; none runs natively (a native run could
@@ -360,6 +390,16 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
         !Path::new(&native_marker).exists(),
         "a broker task ran natively after its broker broke"
     );
+}
+
+/// Says so when the broker is too old for step 8 above. A test of its own:
+/// what a test prints lands in the middle of its "test ... ok" line, which
+/// scripts/broker-acceptance.sh requires whole for the tests it names.
+#[test]
+fn says_when_step_8_is_not_exercised() {
+    if broker_bin().is_some_and(|b| !advertises(&b, "leases/v1")) {
+        eprintln!("NOTE: this broker does not advertise leases/v1; step 8 not exercised");
+    }
 }
 
 /// A worker told to use a broker that is not there does not start: it never

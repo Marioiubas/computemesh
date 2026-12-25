@@ -230,6 +230,9 @@ struct TaskCtx {
     local: Local,
     /// Present only when the coordinator announced `artifacts`.
     data: Option<DataAccess>,
+    /// Contact with the coordinator and the leased broker attempts of this
+    /// session (proposal, Sandbox ADR-071).
+    leases: Arc<crate::isolation::LeaseBook>,
 }
 
 struct DataAccess {
@@ -444,9 +447,16 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
             }
             _ => None,
         };
+        let features = cfg
+            .info
+            .broker
+            .as_ref()
+            .map(|b| b.features)
+            .unwrap_or_default();
         Arc::new(TaskCtx {
             local: l.clone(),
             data,
+            leases: Arc::new(crate::isolation::LeaseBook::new(features)),
         })
     });
     info!(
@@ -482,6 +492,16 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
     let name = cfg.info.name.clone();
     let mut last_inbound = Instant::now();
     let mut stopped = false;
+    // Leased broker attempts are renewed on each message from the
+    // coordinator, and refused renewals retried every second, but only
+    // ever anchored at the last message: when the coordinator falls
+    // silent, the leases run out (see `isolation::lease`).
+    let mut renew_retry = tokio::time::interval(crate::isolation::lease::RENEW_RETRY);
+    renew_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let renewals = ctx
+        .as_ref()
+        .filter(|c| c.leases.features().leases)
+        .and_then(|c| Some((c.leases.clone(), c.local.broker.clone()?)));
 
     loop {
         tokio::select! {
@@ -490,7 +510,14 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                 stopped = true;
                 break;
             }
-            m = in_rx.recv() => match m.inspect(|_| last_inbound = Instant::now()) {
+            m = in_rx.recv() => match m.inspect(|_| {
+                last_inbound = Instant::now();
+                if let Some((book, _bin)) = &renewals {
+                    book.heard(last_inbound);
+                    #[cfg(unix)]
+                    crate::isolation::lease::spawn_renewals(book, _bin);
+                }
+            }) {
                 Some(Msg::Assign { mut task }) => {
                     debug!(job = task.job, index = task.index, attempt = task.attempt, lease = task.lease, "running task");
                     let key = (task.job, task.slot, task.lease);
@@ -573,6 +600,12 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                     drop(workspace);
                 }
             },
+            _ = renew_retry.tick(), if renewals.is_some() => {
+                #[cfg(unix)]
+                if let Some((book, bin)) = &renewals {
+                    crate::isolation::lease::spawn_renewals(book, bin);
+                }
+            }
             _ = heartbeat.tick() => {
                 if last_inbound.elapsed() > cfg.idle_timeout {
                     warn!("coordinator silent for {:?}, reconnecting", cfg.idle_timeout);
@@ -999,7 +1032,9 @@ async fn run_workspace_task(
         // Never run in a weaker tier than asked (1.3).
         crate::isolation::Isolation::Broker => match &ctx.local.broker {
             #[cfg(unix)]
-            Some(bin) => crate::isolation::run(&task, worker, &ws, deadline, bin).await,
+            Some(bin) => {
+                crate::isolation::run(&task, worker, &ws, deadline, bin, &ctx.leases).await
+            }
             #[cfg(not(unix))]
             Some(_) => fail(
                 TaskResult::for_task(&task, worker).not_started(),
