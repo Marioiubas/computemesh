@@ -122,12 +122,61 @@ Reading it:
 * These numbers were taken with all workers in the same process as the
   coordinator, so they share one tokio runtime and CPU.
 
+## Dispatch latency (`benches/dispatch.rs`)
+
+How long a task that could run waits until a worker has it: the time from
+the later of "the task is ready" and "a slot for it is free" until the
+worker has received the assignment, over TLS on localhost.
+
+* **Ready**: the saved job is in the coordinator's queue. Saving it comes
+  before that and is shown separately.
+* **Slot free**: just before the worker sends the result of the task that
+  held the slot.
+* **Not included**: starting the task's process. The workers are stand-ins
+  that speak the worker protocol but run nothing.
+
+Two GitHub-hosted Linux machines (`ubuntu-latest`, 4 cores, load average 1.6
+and 2.0 at the start), 2026-12-25, rustc 1.101.0, the code of commit
+`0083c52` plus this benchmark. Five runs on each, at least 5,000 samples per
+scenario and machine. Milliseconds, Intel Xeon 6975P-C / AMD EPYC 9V74:
+
+| Scenario | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|
+| New 1-task job, 8 free slots | 0.05 / 0.06 | 0.21 / 0.08 | 0.31 / 0.09 | 0.52 / 0.99 |
+| Job released by the one before it (`after`) | 0.08 / 0.10 | 0.30 / 0.13 | 0.42 / 0.15 | 0.70 / 0.89 |
+| Slot freed, 1 worker × 8 slots, 10,000 tasks queued | 0.09 / 0.09 | 0.32 / 0.13 | 0.42 / 0.15 | 0.62 / 0.37 |
+| Slot freed, 32 workers × 8 slots, 100,000 tasks queued, about 250 results/s | 0.08 / 0.10 | 0.28 / 0.16 | 0.38 / 0.22 | 0.66 / 0.71 |
+| The same with about 2,500 results/s | 0.08 / 0.12 | 0.14 / 0.23 | 0.19 / 0.33 | 1.08 / 2.62 |
+| *Control*: 1-byte TCP round trip, no ComputeMesh code (range over the scenarios) | 0.04-0.06 / 0.04-0.08 | 0.12-0.32 / 0.08-0.17 | 0.15-0.43 / 0.10-0.26 | 5.49 / 3.02 |
+| *With saving*: submit sent until the worker has the task | 0.17 / 0.17 | 0.54 / 0.21 | 0.75 / 0.40 | 3.10 / 206.79 |
+
+Reading it:
+
+* **Target: p99 below 1 ms in every scenario on a quiet Linux machine.** The
+  highest p99 of a single run was 0.46 ms. CI does not check it: shared
+  machines are not quiet enough. When the control has a long tail, the
+  machine is to blame, so measure again elsewhere.
+* Neither the length of the queue nor the number of workers matters much.
+* Saving a job can take far longer now and then: one submit of 5,000 took
+  207 ms on the second machine. The cause has not been investigated.
+* **On a busy machine the tail is much longer.** An Apple M4 (10 cores) that
+  also ran eight fuzzers had p50 0.09 to 0.18 ms and p99 0.2 to 1.4 ms at a
+  load average of 11. When the load average went from 41 to 412 during the
+  runs, p50 was still 0.10 to 0.22 ms, but p99 5 to 53 ms (control: 9 to 17
+  ms). Two GitHub-hosted macOS machines (3 virtual cores, load average 20)
+  had p50 0.12 to 0.38 ms and p99 0.5 to 14 ms.
+* The tool was checked by holding back all traffic for at least 5 ms in each
+  direction (`CMESH_BENCH_DELAY_MS=5`). On both Linux machines p50 grew by
+  what the control showed was added, to within 0.2 ms.
+
 ## Reproduce
 
 ```bash
 cargo bench --bench scheduler                    # all sections, 5 runs each
 cargo bench --bench scheduler -- throughput      # or: completion, memory
 cargo bench --bench e2e
+cargo bench --bench dispatch                     # about 2.5 minutes
+cargo bench --bench dispatch -- idle queue       # only some scenarios
 CMESH_BENCH_RUNS=3 cargo bench                   # fewer runs
 ```
 
