@@ -310,7 +310,7 @@ The coordinator keeps running from memory. Each failed batch is logged.
   `cmesh status` show `waiting for disk space on the coordinator …`. Free
   some space, or cancel the job if its outputs can never fit. If the worker
   or the coordinator stops meanwhile, the task runs again. This needs a
-  coordinator and a worker newer than 1.5.0; otherwise the attempt fails
+  coordinator and a worker from 1.5.1 on; otherwise the attempt fails
   (`collecting outputs: … No space left on device`) and is retried at once,
   which can use up all attempts within seconds.
 * That is about the disk. Outputs over the store's own limit

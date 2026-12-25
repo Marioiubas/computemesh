@@ -174,7 +174,7 @@ verifies size and SHA-256 and publishes atomically.
   reserved) and while streaming: `error: coordinator artifact store quota
   exceeded: …` or `… exceeds the coordinator's per-blob limit …`.
 * If the coordinator's disk is full, the error starts with `coordinator disk
-  full` (after 1.5.0). The hub deletes the partial upload, so the next try
+  full` (from 1.5.1). The hub deletes the partial upload, so the next try
   starts at offset 0. The error can arrive while the sender is still sending
   chunks: it should stop then. The hub reads and drops what is still on its
   way for up to 10 s. Workers keep the outputs and try again after 1 s,

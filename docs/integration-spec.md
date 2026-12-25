@@ -285,7 +285,7 @@ reconnects with backoff from 0.5 s, doubling to 10 s.
 | `mem_mb` | u64 | 0 | 1.0 | Scheduler reservation per running task. **Not OS-enforced.** Workers reporting `mem_mb == 0` only get jobs with `mem_mb == 0` |
 | `require_tags` | [string] | [] | 1.0 | The worker must have every tag |
 | `max_attempts` | u32 | 3 | 1.0 | Failed attempts (non-zero exit, timeout, failure to start, output rejection) before the task is `Failed`. `0` is treated as 1 |
-| `timeout_secs` | u64? | null | 1.0 | Kills the whole process tree. Includes input and output transfer time, but not waiting for space on the coordinator's disk (after 1.5.0). Must be null for services |
+| `timeout_secs` | u64? | null | 1.0 | Kills the whole process tree. Includes input and output transfer time, but not waiting for space on the coordinator's disk (from 1.5.1). Must be null for services |
 | `cwd` | string? | null | 1.0 | Working directory on the worker. Rejected together with `inputs`/`inputs_from`. **Silently ignored when the job only `collect`s** (the task runs in its workspace) |
 | `env` | [[string,string]] | [] | 1.0 | `[key, value]` pairs. Keys starting with `CMESH_` (ASCII case ignored) are rejected at submit (1.0.1) |
 | `inputs` | Digest? | null | 1.1 | The input manifest in the hub. The submit is refused unless the manifest and every blob are present. Then they are pinned `job:<id>` |
@@ -648,7 +648,7 @@ bookkeeping only.
 - If collection or upload fails, the attempt fails with
   `error: "collecting outputs: …"` and is retried. If the coordinator's disk
   is full, the task instead stays `Running` until its outputs fit, and
-  `blocked_reasons` says so (after 1.5.0). There is no limit on that wait, so
+  `blocked_reasons` says so (from 1.5.1). There is no limit on that wait, so
   put an outer timeout on the job if you need one. A success **with no
   usable outputs** becomes a failed attempt (`outputs rejected: …`).
 - Retrieving outputs: `cmesh fetch` writes them to

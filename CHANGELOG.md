@@ -8,6 +8,15 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-25
+
+A patch release: with a full disk on the coordinator, finished tasks now wait
+for space instead of failing. Upgrade the coordinator **and** the workers to
+get this fix, in any order; clients can follow whenever you like. The wire
+protocol version, the database schema and the `--json` output are the same,
+so it works with 1.3 to 1.5.0 machines, and a coordinator can go back to
+1.5.0.
+
 ### Fixed
 
 - **A full disk on the coordinator no longer uses up a task's attempts.** A
@@ -16,8 +25,8 @@ the failure semantics only change in backward-compatible ways.
   finished outputs and uploads them once there is space. The task does not
   run again, and the wait does not count against `--timeout`. It holds its
   slot meanwhile, `cmesh job`, `status` and `wait` say what it waits for, and
-  `cmesh cancel` ends it. Needs the new version on the coordinator **and** the
-  worker; with an older one on either side it fails as before.
+  `cmesh cancel` ends it. Needs 1.5.1 on the coordinator **and** the worker;
+  with an older one on either side it fails as before.
 - With a full disk, the coordinator still hands out stored inputs and
   outputs. Before, tasks with inputs failed to start and `cmesh fetch`
   failed, because each read also updated the time of last use.
@@ -29,6 +38,10 @@ the failure semantics only change in backward-compatible ways.
 - [Backup and restore](docs/backup.md): scripts for the coordinator's state,
   also while it runs, and what an older backup brings back. The tests run
   these scripts.
+- [Dispatch latency](docs/benchmarks.md#dispatch-latency-benchesdispatchrs):
+  how long a task that could run waits until a worker has it. On two quiet
+  Linux machines the median was about 0.1 ms and p99 below 0.5 ms.
+  `cargo bench --bench dispatch` measures it.
 
 ## [1.5.0] - 2026-12-25
 
