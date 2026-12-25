@@ -170,6 +170,12 @@ job is skipped for this round, so a younger job with smaller tasks can use
 capacity an older job with big tasks is waiting for. This is a deliberate,
 documented priority inversion that avoids head-of-line blocking.
 
+`wait_reasons` ([`src/scheduler/wait.rs`](../src/scheduler/wait.rs)) explains
+the result to people: what keeps a queued task off the workers that could run
+it. It only reads the state. It looks at 256 older jobs at most, and a status
+reply explains the 100 oldest waiting jobs, so its cost does not grow with the
+queue.
+
 ## Resources: slots and memory
 
 A worker offers `slots` (default: logical CPUs) and `mem_mb` (default: all

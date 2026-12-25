@@ -186,6 +186,7 @@ the checks. Check names and details are for people.
 | `total`, `pending`, `running`, `succeeded`, `failed`, `cancelled` | integer | Task counts |
 | `elapsed_ms` | integer | |
 | `blocked_reasons` | string[] | Why it cannot be placed now, e.g. `requires tag gpu: no connected worker has it`, or that finished tasks wait for disk space on the coordinator (then `state` is `running`). Text for people |
+| `wait_reasons` | string[] | Why its queued tasks are not running yet although a connected worker could run them, e.g. `every slot it could use is busy (8 on 2 machines): job 12 uses 8`. It does not change `state`: such a job is `pending`, or `running` if other tasks of it run. `status` fills it in for the 100 oldest waiting jobs, `job` always. Empty from an older coordinator. Text for people. From 1.6 |
 | `depends_on` | integer[] | Jobs it waits for (`--after`, `--inputs-from`) |
 | `cancel_reason` | string \| null | Set when the coordinator cancelled it (a dependency failed); null when a user cancelled it |
 | `endpoints` | string[] | Services: `host:port` of each ready replica |
@@ -234,6 +235,7 @@ tell whether it serves.
 | `restarts` | integer | |
 | `endpoints` | string[] | `host:port` of the ready replicas |
 | `blocked_reasons` | string[] | |
+| `wait_reasons` | string[] | As for Job. From 1.6 |
 
 ## What it does not do yet
 

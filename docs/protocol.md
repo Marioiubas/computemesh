@@ -303,6 +303,18 @@ successful authentication; written to disk in batches, see
   to store the outputs of finished tasks`, even if none of the job's
   tasks is queued. Empty otherwise. The text is for humans and may change.
 
+From 1.6 (omitted when empty, so a client cannot tell an older coordinator
+from a job that does not wait):
+
+* `wait_reasons: [string]`: why queued tasks are not running yet although a
+  connected worker could run them: every slot is busy and which jobs use
+  them, too few free slots on one machine, memory or GPUs reserved,
+  services that hold what is needed, a failed task waiting for another
+  machine, a service replica pausing before its restart. A second entry
+  says which older jobs are certain to be served first. A job with only
+  these is not blocked. `status` fills it in for the 100 oldest waiting
+  jobs, a job report always. The text is for humans and may change.
+
 With the `dependencies` feature (both omitted when empty):
 
 * `depends_on: [u64]`: the job's dependencies (`after` and `inputs_from`,

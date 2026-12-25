@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::error::ErrorKind;
@@ -1151,6 +1151,10 @@ async fn run(cli: Cli) -> Result<i32> {
                         println!("       {}", isolation_line(j));
                     }
                     print_blocked(j, "       ^ ");
+                    // While tasks run, `cmesh job` says what the rest waits for.
+                    if j.running == 0 {
+                        print_waiting(j, "       ^ ");
+                    }
                     if let Some(r) = &j.cancel_reason {
                         println!("       ^ cancelled: {r}");
                     }
@@ -1185,6 +1189,7 @@ async fn run(cli: Cli) -> Result<i32> {
             print_summary(&job);
             println!("  {}", isolation_line(&job));
             print_blocked(&job, "  ");
+            print_waiting(&job, "  ");
             for t in &tasks {
                 let (code, ms) = t
                     .last
@@ -1622,6 +1627,7 @@ async fn service_cmd(cmd: ServiceCmd) -> Result<i32> {
                     }
                 );
                 print_blocked(j, "         ");
+                print_waiting(j, "         ");
             }
             Ok(0)
         }
@@ -1692,8 +1698,18 @@ async fn wait_job(client: &mut Client, id: u64) -> Result<i32> {
     use std::io::Write;
     let mut shown_reasons: Vec<String> = Vec::new();
     let mut said_committing = false;
+    let mut shown_wait: Option<(Instant, Vec<String>)> = None;
     loop {
         let job = client.job(id).await?;
+        // These texts hold counts that change all the time.
+        let due = shown_wait.as_ref().is_none_or(|(at, shown)| {
+            at.elapsed() >= Duration::from_secs(60) && *shown != job.wait_reasons
+        });
+        if job.running == 0 && !job.wait_reasons.is_empty() && due {
+            println!();
+            print_waiting(&job, "");
+            shown_wait = Some((Instant::now(), job.wait_reasons.clone()));
+        }
         if job.blocked_reasons != shown_reasons {
             if !job.blocked_reasons.is_empty() {
                 println!();
@@ -1741,6 +1757,13 @@ fn print_blocked(job: &JobView, prefix: &str) {
         println!(
             "{prefix}waiting: no connected worker meets this job's --cpus/--mem/--min-mem/--require"
         );
+    }
+}
+
+/// Why queued tasks do not run yet although some worker could run them.
+fn print_waiting(job: &JobView, prefix: &str) {
+    for r in &job.wait_reasons {
+        println!("{prefix}queued: {r}");
     }
 }
 

@@ -185,7 +185,8 @@ See [keys and credentials](docs/security-model.md#keys-and-credentials).
 If a job cannot be placed, `cmesh status` says why, e.g. `waiting: no
 workers connected`, `waiting: requires tag gpu: no connected worker has
 it` or `waiting: needs 2 gpus with 16000 MiB VRAM: no connected worker has
-them`. `cmesh submit` sends an idempotency key and retries once on a dropped
+them`. If machines could run it but are busy, a `queued: …` line says which
+jobs it waits for. `cmesh submit` sends an idempotency key and retries once on a dropped
 connection without creating a duplicate; pass `--request-id <ID>` to make
 your own retries safe too.
 

@@ -389,6 +389,7 @@ failed).
 | `no_eligible_worker` | bool *opt* | 1.0 | Workers are connected, but none can ever run the job |
 | `durable` | bool *opt* | 1.0.1 | Finished **and** the finish mark is committed. See §6.3 |
 | `blocked_reasons` | [string] *opt* | 1.0.1 | Human text such as `no workers connected`, `requires tag gpu: …` or `waiting for job 12 (3/10 tasks done)`. **The wording may change, so don't match on it** |
+| `wait_reasons` | [string] *opt* | 1.6 | Human text: why queued tasks wait although a connected worker could run them. Not a sign of being blocked. **Don't match on it** |
 | `depends_on` | [u64] *opt* | 1.2 | |
 | `cancel_reason` | string? *opt* | 1.2 | Set only when the **coordinator** cancelled the job (a dependency failed). Null when a user cancelled it |
 | `service` | bool *opt* | 1.3u | |
@@ -1023,7 +1024,8 @@ stable):
 - `cmesh status` rows
 - `cmesh job` task rows
 - `cmesh service list` rows
-- `waiting: …`, `       ^ …`, `blocked_reasons` text (explicitly "for
+- `waiting: …`, `queued: …`, `       ^ …`, `blocked_reasons` and
+  `wait_reasons` text (explicitly "for
   humans and may change")
 - the summary line: `job <id> "<name>": S succeeded, F failed, [C
   cancelled, ]R running, P pending of T (finished in X|running for X)`
@@ -1069,7 +1071,7 @@ protocol.md "Promise for 1.x"):
   - Example: adding a field to `JobSpec`, as 1.3 did with `service`, breaks
     struct-literal construction. Prefer building it through serde (§3.3).
 - **CLI output text:** no format is promised (§7.3).
-- **`blocked_reasons` and error message text:** explicitly free to change.
+- **`blocked_reasons`, `wait_reasons` and error message text:** explicitly free to change.
 - **1.3 services** are unreleased on this branch. The field names in §3.4
   could still change before release. `docs/services.md` calls the feature
   "in development".

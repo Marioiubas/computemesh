@@ -8,6 +8,20 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+- **A queued job says why it waits.** Until now `cmesh status`, `cmesh job`
+  and `cmesh wait` gave a reason only when no connected worker could ever run
+  a job. A job that waited for busy machines said nothing. Now a `queued: …`
+  line tells what it waits for: which jobs use the slots, how many slots are
+  free on one machine when a task needs several, reserved memory or GPUs,
+  services that hold what it needs, a retry waiting for another machine, and
+  which older jobs are served first. Which task runs where and when is
+  unchanged. Needs a coordinator with this version.
+- `wait_reasons` in the `--json` output (jobs and services) and in the
+  protocol's `JobView`. It is a new optional field: `state` and
+  `blocked_reasons` mean what they did, so a waiting job is still `pending`,
+  not `blocked`.
+
 ## [1.5.1] - 2026-12-25
 
 A patch release: with a full disk on the coordinator, finished tasks now wait

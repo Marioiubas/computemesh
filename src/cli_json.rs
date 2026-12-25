@@ -167,6 +167,7 @@ pub struct Job {
     pub elapsed_ms: u64,
     /// Why an unfinished job cannot be placed right now.
     pub blocked_reasons: Vec<String>,
+    pub wait_reasons: Vec<String>,
     pub depends_on: Vec<u64>,
     /// Set when the coordinator cancelled the job itself.
     pub cancel_reason: Option<String>,
@@ -218,6 +219,7 @@ pub struct Service {
     pub restarts: u32,
     pub endpoints: Vec<String>,
     pub blocked_reasons: Vec<String>,
+    pub wait_reasons: Vec<String>,
 }
 
 /// One word for where a job stands. A finished job is `failed` if any task
@@ -268,6 +270,7 @@ impl From<&JobView> for Job {
             cancelled: j.cancelled,
             elapsed_ms: j.elapsed_ms,
             blocked_reasons: blocked_reasons(j),
+            wait_reasons: j.wait_reasons.clone(),
             depends_on: j.depends_on.clone(),
             cancel_reason: j.cancel_reason.clone(),
             endpoints: j.endpoints.clone(),
@@ -289,6 +292,7 @@ impl From<&JobView> for Service {
             restarts: j.restarts,
             endpoints: j.endpoints.clone(),
             blocked_reasons: blocked_reasons(j),
+            wait_reasons: j.wait_reasons.clone(),
         }
     }
 }
@@ -407,6 +411,7 @@ mod tests {
             no_eligible_worker: false,
             durable: false,
             blocked_reasons: vec![],
+            wait_reasons: vec![],
             depends_on: vec![],
             cancel_reason: None,
             service: false,
@@ -445,6 +450,10 @@ mod tests {
     fn job_states() {
         let mut j = job_view();
         assert_eq!(job_state(&j), "pending");
+        // Waiting for a busy worker is not being blocked.
+        j.wait_reasons = vec!["every slot it could use is busy".into()];
+        assert_eq!(job_state(&j), "pending");
+        assert_eq!(Job::from(&j).wait_reasons.len(), 1);
         j.blocked_reasons = vec!["requires tag gpu: no connected worker has it".into()];
         assert_eq!(job_state(&j), "blocked");
         j.running = 1;

@@ -56,6 +56,9 @@ const REPORT_BYTES: usize = 8 * 1024 * 1024;
 /// then recent finished ones up to the second.
 const STATUS_UNFINISHED: usize = 1000;
 const STATUS_FINISHED: usize = 100;
+/// Waiting jobs a status reply explains, oldest first (a job report always
+/// does): the state is locked meanwhile.
+const STATUS_WAIT_REASONS: usize = 100;
 /// Workers are not trusted to trim what they send: results are cut to these
 /// sizes on arrival.
 const MAX_TAIL: usize = crate::worker::OUTPUT_TAIL;
@@ -2129,7 +2132,14 @@ fn handle_client(shared: &Arc<Shared>, req: Msg) -> (Msg, Option<(Ack, Vec<JobId
             jobs.sort_by_key(|j| j.id);
             let stuck: HashSet<_> = st.sched.unschedulable_jobs().into_iter().collect();
             let no_space = shared.hub.jobs_waiting_for_space();
+            let queued: Vec<JobId> = jobs
+                .iter()
+                .filter(|j| j.pending > 0)
+                .map(|j| j.id)
+                .collect();
+            let mut waits = st.sched.wait_reasons(&queued, STATUS_WAIT_REASONS);
             for j in &mut jobs {
+                j.wait_reasons = waits.remove(&j.id).unwrap_or_default();
                 j.no_eligible_worker = stuck.contains(&j.id);
                 st.annotate(j, &no_space);
             }
@@ -2167,6 +2177,11 @@ fn handle_client(shared: &Arc<Shared>, req: Msg) -> (Msg, Option<(Ack, Vec<JobId
             {
                 Some((mut job, mut tasks, mut truncated)) => {
                     st.annotate(&mut job, &shared.hub.jobs_waiting_for_space());
+                    job.wait_reasons = st
+                        .sched
+                        .wait_reasons(&[id], 1)
+                        .remove(&id)
+                        .unwrap_or_default();
                     // Cap by bytes as well as rows: escaped output can grow
                     // several-fold in JSON.
                     let mut bytes = 0;

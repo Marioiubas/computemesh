@@ -168,6 +168,51 @@ async fn json_output_end_to_end() {
     assert_eq!(doc["kind"], "job");
     assert_eq!(doc["job"]["failed"], 1);
 
+    // Queued behind a running job: a reason to wait, but not `blocked`.
+    let gate = m._tmp.path().join("gate");
+    let hold = format!("while [ ! -e '{}' ]; do sleep 0.1; done", gate.display());
+    if cfg!(unix) {
+        let (_, doc) = cmesh(&m, None, &["submit", "--json", "-r", "1:3", "--", &hold]).await;
+        let big = doc["job_id"].as_u64().unwrap();
+        let (_, doc) = cmesh(&m, None, &["submit", "--json", "--", "echo", "hi"]).await;
+        let small = doc["job_id"].as_u64().unwrap();
+        let (_, doc) = cmesh(&m, None, &["job", "--json", &small.to_string()]).await;
+        let job = &doc["job"];
+        assert_eq!(job["state"], "pending", "{job}");
+        assert_eq!(job["blocked_reasons"].as_array().unwrap().len(), 0);
+        let why = [
+            format!("every slot it could use is busy (2 on 1 machine): job {big} uses 2"),
+            format!("job {big} is older and is served first, with 1 task queued"),
+        ];
+        assert_eq!(job["wait_reasons"], serde_json::json!(why));
+        let (_, doc) = cmesh(&m, None, &["status", "--json"]).await;
+        let listed = doc["jobs"].as_array().unwrap();
+        let of = |id: u64| listed.iter().find(|j| j["id"] == id).unwrap();
+        assert_eq!(of(small)["wait_reasons"], serde_json::json!(why));
+        assert_eq!(of(big)["state"], "running");
+        assert_eq!(of(big)["wait_reasons"].as_array().unwrap().len(), 1);
+        assert_eq!(of(ok_id)["wait_reasons"].as_array().unwrap().len(), 0);
+        // In text: under the waiting job, not under the running one.
+        let text = cmesh_text(&m, &["status"]).await;
+        assert_eq!(text.matches("^ queued: ").count(), 2, "{text}");
+        let text = cmesh_text(&m, &["job", &big.to_string()]).await;
+        assert!(text.contains("queued: every slot"), "{text}");
+        // `wait` says it once although it polls all the time.
+        let id = small.to_string();
+        let args = ["wait", id.as_str()];
+        let waiting = cmesh_text(&m, &args);
+        let open = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            std::fs::write(&gate, "").unwrap();
+        };
+        let (text, ()) = tokio::join!(waiting, open);
+        assert_eq!(text.matches("queued: every slot").count(), 1, "{text}");
+        let (_, doc) = cmesh(&m, None, &["wait", "--json", &small.to_string()]).await;
+        assert_eq!(doc["job"]["wait_reasons"].as_array().unwrap().len(), 0);
+        let (code, _) = cmesh(&m, None, &["wait", "--json", &big.to_string()]).await;
+        assert_eq!(code, 0);
+    }
+
     // A job no worker can take: blocked with a reason, then cancelled.
     let (code, doc) = cmesh(
         &m,

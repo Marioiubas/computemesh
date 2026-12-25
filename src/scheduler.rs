@@ -30,6 +30,8 @@
 //! results of an earlier run can never overwrite a newer one, even when the
 //! same worker ran both.
 
+mod wait;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
@@ -309,6 +311,7 @@ impl Job {
             no_eligible_worker: false,
             durable: false,
             blocked_reasons: Vec::new(),
+            wait_reasons: Vec::new(),
             depends_on: self.spec.dependencies(),
             cancel_reason: self.cancel_reason.clone(),
             service: self.spec.service.is_some(),
@@ -2191,7 +2194,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    fn node(name: &str, slots: u32, mem_mb: u64, tags: &[&str]) -> NodeInfo {
+    pub(super) fn node(name: &str, slots: u32, mem_mb: u64, tags: &[&str]) -> NodeInfo {
         NodeInfo {
             name: name.into(),
             os: "test".into(),
@@ -2208,7 +2211,7 @@ mod tests {
     }
 
     /// A 1.2 worker with one GPU per entry of `vram` (index = position).
-    fn gpu_node(name: &str, slots: u32, vram: &[u64]) -> NodeInfo {
+    pub(super) fn gpu_node(name: &str, slots: u32, vram: &[u64]) -> NodeInfo {
         let mut n = node(name, slots, 0, &[]);
         n.features = vec![features::GPUS.into()];
         n.gpus = vram
@@ -2225,7 +2228,7 @@ mod tests {
         n
     }
 
-    fn job(n: i64) -> JobSpec {
+    pub(super) fn job(n: i64) -> JobSpec {
         JobSpec {
             name: "j".into(),
             command: "echo {i}".into(),
@@ -2253,7 +2256,7 @@ mod tests {
         }
     }
 
-    fn result(a: &Assignment, success: bool) -> TaskResult {
+    pub(super) fn result(a: &Assignment, success: bool) -> TaskResult {
         TaskResult {
             job: a.task.job,
             slot: a.task.slot,
@@ -2272,14 +2275,14 @@ mod tests {
         }
     }
 
-    fn accept(s: &mut Scheduler, a: &Assignment, success: bool) {
+    pub(super) fn accept(s: &mut Scheduler, a: &Assignment, success: bool) {
         assert_eq!(
             s.complete(a.worker, result(a, success)),
             Completion::Accepted
         );
     }
 
-    fn service(n: i64) -> JobSpec {
+    pub(super) fn service(n: i64) -> JobSpec {
         JobSpec {
             service: Some(crate::protocol::ServiceSpec {
                 port: true,
@@ -2291,7 +2294,7 @@ mod tests {
         }
     }
 
-    fn service_node(name: &str, slots: u32) -> NodeInfo {
+    pub(super) fn service_node(name: &str, slots: u32) -> NodeInfo {
         let mut n = node(name, slots, 1024, &[]);
         n.features.push(features::SERVICES.into());
         n

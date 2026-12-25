@@ -772,6 +772,13 @@ pub struct JobView {
     /// empty from a 1.0.0 coordinator.
     #[serde(default)]
     pub blocked_reasons: Vec<String>,
+    /// 1.6: why queued tasks are not running yet although a connected
+    /// worker could run them (busy machines, older jobs first, …), as text
+    /// for people. Such a job is not blocked: it runs without anyone doing
+    /// anything, except behind services. Also set while other tasks of the
+    /// job run. Empty from an older coordinator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_reasons: Vec<String>,
     /// Jobs this one waits for (`after` and `inputs_from`). Empty from a
     /// coordinator without the `dependencies` feature.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1367,7 +1374,7 @@ mod tests {
                 "failed":0,"elapsed_ms":5,"finished":true}"#,
         )
         .unwrap();
-        assert!(!v.durable && v.blocked_reasons.is_empty());
+        assert!(!v.durable && v.blocked_reasons.is_empty() && v.wait_reasons.is_empty());
 
         // 1.0.1 coordinator -> 1.0.0 peer: unknown fields are ignored.
         let welcome = serde_json::to_string(&Msg::Welcome {
@@ -1395,6 +1402,7 @@ mod tests {
         )
         .unwrap();
         view.blocked_reasons = vec!["no workers connected".into()];
+        view.wait_reasons = vec!["every slot it could use is busy".into()];
         view.durable = true;
         let old: V100JobView =
             serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
