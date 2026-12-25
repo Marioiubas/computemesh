@@ -8,6 +8,22 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A full disk on the coordinator no longer uses up a task's attempts.** A
+  task whose outputs did not fit was retried at once, so it could fail for
+  good within seconds although it had run fine. Now the worker keeps the
+  finished outputs and uploads them once there is space. The task does not
+  run again, and the wait does not count against `--timeout`. It holds its
+  slot meanwhile, `cmesh job`, `status` and `wait` say what it waits for, and
+  `cmesh cancel` ends it. Needs the new version on the coordinator **and** the
+  worker; with an older one on either side it fails as before.
+- With a full disk, the coordinator still hands out stored inputs and
+  outputs. Before, tasks with inputs failed to start and `cmesh fetch`
+  failed, because each read also updated the time of last use.
+- An output that did not fit no longer leaves a partial or unrecorded file
+  behind that takes up the space that is missing.
+
 ## [1.5.0] - 2026-12-25
 
 This release keeps saved jobs complete when storage fails, retries failed

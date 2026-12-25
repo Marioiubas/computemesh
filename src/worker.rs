@@ -1035,12 +1035,19 @@ async fn run_workspace_task(
         },
     };
     if result.success && !task.collect.is_empty() {
-        match within(
+        let collected = within(
             deadline,
-            collect_and_upload(&connector, &store, &task, &ws, &owner, &guard.busy),
+            collect_outputs(&store, &task, &ws, &owner, &guard.busy),
         )
-        .await
-        {
+        .await;
+        let uploaded = match collected {
+            Some(Ok((m, md))) => upload_when_space(&connector, &store, &task, &m, md, deadline)
+                .await
+                .map(|r| r.map(|()| md)),
+            Some(Err(e)) => Some(Err(e)),
+            None => None,
+        };
+        match uploaded {
             Some(Ok(md)) => result.outputs = Some(md),
             Some(Err(e)) => {
                 result.success = false;
@@ -1099,16 +1106,15 @@ async fn fetch_inputs(
     Ok(m)
 }
 
-/// Collects the task's outputs into the local cache and uploads every blob
-/// the hub lacks, then the manifest. Returns the manifest digest.
-async fn collect_and_upload(
-    connector: &Connector,
+/// Collects the task's outputs into the local cache. Returns their manifest
+/// and its digest.
+async fn collect_outputs(
     store: &BlobStore,
     task: &TaskSpec,
     ws: &Path,
     owner: &str,
     busy: &Arc<std::sync::Mutex<()>>,
-) -> Result<Digest> {
+) -> Result<(Manifest, Digest)> {
     let pats = task
         .collect
         .iter()
@@ -1126,34 +1132,77 @@ async fn collect_and_upload(
         owner.to_string(),
         busy.clone(),
     );
-    let (m, md) = tokio::task::spawn_blocking(move || -> Result<(Manifest, Digest)> {
+    tokio::task::spawn_blocking(move || {
         let _busy = lock_busy(&busy);
         let m = collect(&s, &w, &pats, &limits, Some(&o))?;
         let md = s.put_manifest(&m, Some(&o))?;
         Ok((m, md))
     })
-    .await??;
-    // One retry on a fresh connection: a dropped connection or a transient
-    // refusal (coordinator restart, busy) should not fail a task that
-    // already did its work. Uploads are idempotent: what arrived is skipped.
-    match upload_outputs(connector, store, &m, md).await {
-        Ok(()) => Ok(md),
-        Err(e) => {
-            warn!("uploading outputs failed, retrying once: {e:#}");
-            tokio::time::sleep(OUTPUT_RETRY_DELAY).await;
-            upload_outputs(connector, store, &m, md)
-                .await
-                .map(|()| md)
-                .map_err(|e2| {
-                    // Say the first error only when it differs from the second.
-                    if format!("{e:#}") == format!("{e2:#}") {
-                        e2.context("failed twice")
-                    } else {
-                        e2.context(format!("after an earlier failure: {e:#}"))
-                    }
-                })
+    .await?
+}
+
+/// Uploads collected outputs until `deadline` (`None` if it passed). If the
+/// coordinator's disk is full, waits until they fit, however long that
+/// takes: the task did its work, and running it again would not help. That
+/// time does not count against `deadline`. The task still holds its slot,
+/// so a full disk also stops this worker from producing more outputs, and a
+/// cancel still ends it (it drops this future).
+async fn upload_when_space(
+    connector: &Connector,
+    store: &BlobStore,
+    task: &TaskSpec,
+    m: &Manifest,
+    md: Digest,
+    mut deadline: Option<Instant>,
+) -> Option<Result<()>> {
+    let mut pause = SPACE_RETRY_MIN;
+    loop {
+        let start = Instant::now();
+        match within(deadline, upload_with_retry(connector, store, m, md)).await {
+            Some(Err(e)) if transfer::is_disk_full(&e) => {
+                warn!(
+                    job = task.job,
+                    index = task.index,
+                    "outputs not uploaded, trying again in {pause:?}: {e:#}"
+                );
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(SPACE_RETRY_MAX);
+                deadline = deadline.map(|d| d + start.elapsed());
+            }
+            done => return done,
         }
     }
+}
+
+/// Pause between attempts to upload to a coordinator whose disk is full: the
+/// first one, doubled each time up to the last one.
+const SPACE_RETRY_MIN: Duration = Duration::from_secs(1);
+const SPACE_RETRY_MAX: Duration = Duration::from_secs(15);
+
+/// [`upload_outputs`] with one retry on a fresh connection: a dropped
+/// connection or a transient refusal (coordinator restart, busy) should not
+/// fail a task that already did its work. Uploads are idempotent: what
+/// arrived is skipped. A full disk is left to [`upload_when_space`].
+async fn upload_with_retry(
+    connector: &Connector,
+    store: &BlobStore,
+    m: &Manifest,
+    md: Digest,
+) -> Result<()> {
+    let e = match upload_outputs(connector, store, m, md).await {
+        Err(e) if !transfer::is_disk_full(&e) => e,
+        done => return done,
+    };
+    warn!("uploading outputs failed, retrying once: {e:#}");
+    tokio::time::sleep(OUTPUT_RETRY_DELAY).await;
+    upload_outputs(connector, store, m, md).await.map_err(|e2| {
+        // Say the first error only when it differs from the second.
+        if format!("{e:#}") == format!("{e2:#}") {
+            e2.context("failed twice")
+        } else {
+            e2.context(format!("after an earlier failure: {e:#}"))
+        }
+    })
 }
 
 /// Pause before the retry of a failed output upload.

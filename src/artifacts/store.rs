@@ -305,6 +305,50 @@ fn remove_readonly_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Marks a blob as used just now. That only orders eviction, so reading
+/// blobs keeps working when the disk is too full to write it down.
+fn touch(idx: &mut Index, d: &Digest, now: i64) -> Result<()> {
+    match idx.touch(d, now) {
+        Err(e) if !e.is_disk_full() => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Bytes that can still be written to the file system of `path`; `None` if
+/// it cannot tell.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // The field types differ per OS.
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is NUL-terminated, the struct is plain data that the
+    // call fills in, and it is only read if the call succeeded.
+    unsafe {
+        // On macOS `statvfs` counts blocks in 32 bits.
+        #[cfg(target_os = "macos")]
+        {
+            let mut s: libc::statfs = std::mem::zeroed();
+            (libc::statfs(path.as_ptr(), &mut s) == 0)
+                .then(|| (s.f_bavail as u64).saturating_mul(s.f_bsize as u64))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            (libc::statvfs(path.as_ptr(), &mut s) == 0)
+                .then(|| (s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+/// Space [`BlobStore::check_space`] leaves for the index and file system
+/// metadata.
+const SPACE_MARGIN: u64 = 1024 * 1024;
+
 impl BlobStore {
     /// Opens (creating if needed) the store at `root`.
     ///
@@ -345,6 +389,12 @@ impl BlobStore {
 
     pub fn config(&self) -> &StoreConfig {
         &self.inner.config
+    }
+
+    /// For tests: index writes fail as on a full disk.
+    #[cfg(test)]
+    pub(crate) fn set_index_full(&self, full: bool) {
+        lock(&self.inner.index).full = full;
     }
 
     fn blob_path(&self, d: &Digest) -> PathBuf {
@@ -536,12 +586,24 @@ impl BlobStore {
             // still deletes the temp file.
             fs::rename(&tmp_path, &dst)?;
             let _ = tmp.into_path();
-            sync_dir(parent, self.inner.config.durable)?;
-            // If this fails the file stays; reconcile indexes it on next open.
-            idx.insert_blob(&digest, size, now)?;
+            let indexed = sync_dir(parent, self.inner.config.durable)
+                .map_err(ArtifactError::from)
+                // Pinned first: a blob its owner cannot pin is of no use.
+                .and_then(|()| match pin_owner {
+                    Some(owner) => idx.pin(&digest, owner, now),
+                    None => Ok(()),
+                })
+                .and_then(|()| idx.insert_blob(&digest, size, now));
+            if let Err(e) = indexed {
+                // Unknown to the index, the file would only take up space
+                // (most likely the reason this failed).
+                let _ = remove_readonly_file(&dst);
+                return Err(e);
+            }
             if !known {
                 st.total_bytes += size;
             }
+            return Ok(());
         }
         if let Some(owner) = pin_owner {
             idx.pin(&digest, owner, now)?;
@@ -659,7 +721,7 @@ impl BlobStore {
             let Some(size) = idx.blob_size(d)? else {
                 return Err(ArtifactError::NotFound(*d));
             };
-            idx.touch(d, now_ms())?;
+            touch(&mut idx, d, now_ms())?;
             size
         };
         if offset > size {
@@ -736,6 +798,20 @@ impl BlobStore {
         Manifest::from_canonical_json(&bytes)
     }
 
+    /// Fails with a disk-full error if `size` more bytes clearly do not fit
+    /// on the disk now. An estimate: a write can fail after this passed, and
+    /// on some file systems one could succeed although this fails.
+    pub fn check_space(&self, size: u64) -> Result<()> {
+        match free_space(&self.inner.root) {
+            Some(free) if free < size.saturating_add(SPACE_MARGIN) => Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!("No space left on device: {size} bytes needed, {free} free"),
+            )
+            .into()),
+            _ => Ok(()),
+        }
+    }
+
     // ------------------------------------------------------------------- pins
 
     /// Records that `owner` (e.g. `job:42`, `lease:1001`) needs `d`. Pins are
@@ -745,7 +821,7 @@ impl BlobStore {
         let mut idx = lock(&self.inner.index);
         let now = now_ms();
         idx.pin(d, owner, now)?;
-        idx.touch(d, now)?;
+        touch(&mut idx, d, now)?;
         Ok(idx.blob_size(d)?.is_some())
     }
 

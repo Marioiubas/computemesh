@@ -67,7 +67,9 @@ earlier attempt wrote is visible to the next one.
    inputs or to what the lease already uploaded are not sent again;
    anything else is sent in full even if the hub already has it (a worker
    is not told what other jobs stored; the hub deduplicates after
-   verifying). A failed upload is retried once on a new connection.
+   verifying). A failed upload is retried once on a new connection. If the
+   coordinator's disk is full, the worker keeps the outputs and tries again
+   until they fit.
 7. **Clean up.** Once the result has been handed to the connection
    writer, the workspace is deleted (`--keep-workspaces` keeps it for
    debugging), the lease's pins in the local cache are released, and the
@@ -76,7 +78,8 @@ earlier attempt wrote is visible to the next one.
 
 Steps 2–6 count toward the task's `--timeout`; running out of time in a
 transfer gives `error: "timed out after Ns (fetching inputs)"` or
-`"(uploading outputs)"`. Cancelling the task (or losing the coordinator)
+`"(uploading outputs)"`. Waiting for space on the coordinator's disk does not
+count. Cancelling the task (or losing the coordinator)
 aborts it at whatever step it is in: in-flight transfers are dropped, the
 process tree is killed, and the workspace is deleted.
 
@@ -92,6 +95,7 @@ and runs in it.
 | Command exits non-zero | as in 1.0; nothing is collected | yes |
 | Collection limit, bad file name, matched symlink | `collecting outputs: …` | yes |
 | Upload fails | `collecting outputs: …` | yes |
+| Coordinator's disk is full | none: the task waits for space | not needed |
 | Worker reports outputs the hub does not have | `outputs rejected: …` (set by the coordinator) | yes |
 
 A task whose patterns match no file succeeds with an empty output manifest.

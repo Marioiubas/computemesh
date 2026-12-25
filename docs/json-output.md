@@ -185,7 +185,7 @@ the checks. Check names and details are for people.
 | `service` | boolean | The job is a service |
 | `total`, `pending`, `running`, `succeeded`, `failed`, `cancelled` | integer | Task counts |
 | `elapsed_ms` | integer | |
-| `blocked_reasons` | string[] | Why it cannot be placed now, e.g. `requires tag gpu: no connected worker has it`. Text for people |
+| `blocked_reasons` | string[] | Why it cannot be placed now, e.g. `requires tag gpu: no connected worker has it`, or that finished tasks wait for disk space on the coordinator (then `state` is `running`). Text for people |
 | `depends_on` | integer[] | Jobs it waits for (`--after`, `--inputs-from`) |
 | `cancel_reason` | string \| null | Set when the coordinator cancelled it (a dependency failed); null when a user cancelled it |
 | `endpoints` | string[] | Services: `host:port` of each ready replica |

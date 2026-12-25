@@ -61,8 +61,13 @@ const DATA_QUEUE_WAIT: Duration = Duration::from_secs(30);
 /// A data connection with no request (or a stream with no chunk) for this
 /// long is closed.
 pub const DATA_IDLE: Duration = Duration::from_secs(60);
+/// How long to keep reading an upload that was refused midway.
+const REFUSED_DRAIN: Duration = Duration::from_secs(10);
 /// Prefix of every "try again later" refusal; clients retry these.
 pub const BUSY: &str = "coordinator busy";
+/// Prefix of every refusal because the coordinator's disk is full. Workers
+/// keep finished outputs and try again until there is space.
+pub const DISK_FULL: &str = "coordinator disk full";
 /// Default output limit per task when the job sets none.
 pub fn default_max_output_bytes() -> u64 {
     DEFAULT_MAX_OUTPUT_BYTES
@@ -202,6 +207,12 @@ pub struct Hub {
 struct LeaseBudget {
     used: u64,
     declared: HashSet<(Digest, u64)>,
+    /// An upload of this lease once failed because the disk was full. From
+    /// then on the free space is checked before each upload, so that retries
+    /// of a large one do not fill the disk again and again.
+    was_full: bool,
+    /// The job, while the lease waits for disk space.
+    waiting: Option<JobId>,
 }
 
 /// A small least-recently-used cache of input sets.
@@ -320,6 +331,7 @@ fn store_err(e: &ArtifactError) -> String {
         ArtifactError::DigestMismatch { expected, actual } => {
             format!("upload rejected: content hashes to {actual}, not the announced {expected}")
         }
+        full if full.is_disk_full() => format!("{DISK_FULL}: {full}"),
         other => other.to_string(),
     }
 }
@@ -466,6 +478,49 @@ impl Hub {
         self.store.abort_unclaimed_uploads_of(&holder(p));
     }
 
+    /// Error text for a request that failed with `e`. If that is because the
+    /// disk is full, remembers that the worker's lease now waits for space.
+    fn refusal(&self, leases: &dyn Leases, p: &Principal, e: &ArtifactError) -> String {
+        if let (true, Principal::Worker { worker, lease }) = (e.is_disk_full(), p) {
+            if let Some(info) = leases.running(*worker, *lease) {
+                let mut all = lock(&self.lease_budgets);
+                let b = all.entry(*lease).or_default();
+                b.was_full = true;
+                let since = b.waiting.replace(info.job);
+                drop(all);
+                if since.is_none() {
+                    warn!(
+                        job = info.job,
+                        lease,
+                        "no disk space for the outputs of a finished task, it waits for some: {e}"
+                    );
+                }
+                // It may have ended (and been released) in between.
+                if leases.running(*worker, *lease).is_none() {
+                    lock(&self.lease_budgets).remove(lease);
+                }
+            }
+        }
+        store_err(e)
+    }
+
+    /// An upload of `p` was stored: it no longer waits for disk space.
+    fn space_found(&self, p: &Principal) {
+        if let Principal::Worker { lease, .. } = p {
+            if let Some(b) = lock(&self.lease_budgets).get_mut(lease) {
+                b.waiting = None;
+            }
+        }
+    }
+
+    /// Jobs with finished tasks whose outputs wait for disk space.
+    pub fn jobs_waiting_for_space(&self) -> HashSet<JobId> {
+        lock(&self.lease_budgets)
+            .values()
+            .filter_map(|b| b.waiting)
+            .collect()
+    }
+
     /// Digests a worker may learn are present (and skip uploading): its
     /// task's input set and what its lease already holds as candidates.
     /// Anything else is reported missing, so `missing` and `put` are not an
@@ -537,7 +592,18 @@ impl Hub {
         };
         let owner = candidate_owner(r.lease);
         let check = || -> Result<(), String> {
-            self.store.pin(&md, &owner).map_err(|e| store_err(&e))?;
+            // What the lease uploaded is pinned already. Pinning only the
+            // rest means nothing has to be written for a regular result, so
+            // a disk that filled up meanwhile cannot reject it.
+            let pinned: HashSet<Digest> = self
+                .store
+                .pins(&owner)
+                .map_err(|e| store_err(&e))?
+                .into_iter()
+                .collect();
+            if !pinned.contains(&md) {
+                self.store.pin(&md, &owner).map_err(|e| store_err(&e))?;
+            }
             let m = self
                 .store
                 .get_manifest(&md)
@@ -549,9 +615,13 @@ impl Hub {
                     m.len()
                 ));
             }
-            self.store
-                .pin_manifest(&m, Some(&md), &owner)
-                .map_err(|e| store_err(&e))?;
+            let mut rest = m.blob_digests();
+            rest.retain(|d| !pinned.contains(d));
+            if !rest.is_empty() {
+                self.store
+                    .pin_all(&rest, &owner)
+                    .map_err(|e| store_err(&e))?;
+            }
             if let Some(d) = self.store.missing(&m).map_err(|e| store_err(&e))?.first() {
                 return Err(format!("output blob {d} was never uploaded"));
             }
@@ -715,7 +785,8 @@ impl Hub {
                     match r {
                         Ok(missing) => send_msg(&mut wr, &Msg::MissingReply { missing }).await?,
                         Err(e) => {
-                            deny_req(&mut wr, store_err(&e)).await?;
+                            let e = self.refusal(&*leases, &principal, &e);
+                            deny_req(&mut wr, e).await?;
                             return Ok(());
                         }
                     }
@@ -773,7 +844,8 @@ impl Hub {
                             match known {
                                 Ok(k) => Some(k),
                                 Err(e) => {
-                                    deny_req(&mut wr, store_err(&e)).await?;
+                                    let e = self.refusal(&*leases, &principal, &e);
+                                    deny_req(&mut wr, e).await?;
                                     return Ok(());
                                 }
                             }
@@ -890,22 +962,32 @@ impl Hub {
                             return Ok(());
                         }
                     }
+                    self.space_found(principal);
                     return send_msg(wr, &Msg::Stored { digest, size }).await;
                 }
                 Ok(false) => {}
-                Err(e) => return send_msg(wr, &err(store_err(&e))).await,
+                Err(e) => return send_msg(wr, &err(self.refusal(&**leases, principal, &e))).await,
             }
         }
+        let was_full = match principal {
+            Principal::Worker { lease, .. } => lock(&self.lease_budgets)
+                .get(lease)
+                .is_some_and(|b| b.was_full),
+            Principal::Admin => false,
+        };
         let store = self.store.clone();
         let h = holder(principal);
         let begun = blocking(move || {
+            if was_full {
+                store.check_space(size)?;
+            }
             let id = store.claim_upload(digest, size, &h)?;
             Ok::<_, ArtifactError>((id, store.upload_offset(&id)?))
         })
         .await?;
         let (id, mut pos) = match begun {
             Ok(x) => x,
-            Err(e) => return send_msg(wr, &err(store_err(&e))).await,
+            Err(e) => return send_msg(wr, &err(self.refusal(&**leases, principal, &e))).await,
         };
         // Released however this request ends, so the partial upload stays
         // resumable by the same holder.
@@ -938,7 +1020,17 @@ impl Hub {
                     pos = p;
                 }
                 Err(e) => {
-                    send_msg(wr, &err(store_err(&e))).await?;
+                    if e.is_disk_full() {
+                        // Give back the space it took: others need it, and
+                        // this sender may wait for long.
+                        let store = self.store.clone();
+                        let _ = blocking(move || store.abort_upload(&id)).await?;
+                    }
+                    send_msg(wr, &err(self.refusal(&**leases, principal, &e))).await?;
+                    // Closing with unread data would reset the connection,
+                    // and the sender might never see why.
+                    let drain = async { while let Ok(true) = read_chunk(rd, &mut buf).await {} };
+                    let _ = tokio::time::timeout(REFUSED_DRAIN, drain).await;
                     bail!("upload of {digest} rejected: {e}");
                 }
             }
@@ -951,7 +1043,7 @@ impl Hub {
         }
         if let Err(e) = finished {
             debug!(%digest, "upload rejected: {e}");
-            return send_msg(wr, &err(store_err(&e))).await;
+            return send_msg(wr, &err(self.refusal(&**leases, principal, &e))).await;
         }
         self.uploaded_blobs.fetch_add(1, Ordering::Relaxed);
         if manifest {
@@ -959,6 +1051,7 @@ impl Hub {
                 return send_msg(wr, &err(e)).await;
             }
         }
+        self.space_found(principal);
         send_msg(wr, &Msg::Stored { digest, size }).await
     }
 
@@ -1351,6 +1444,68 @@ mod tests {
         store
             .put_manifest(&Manifest::new(entries).unwrap(), None)
             .unwrap()
+    }
+
+    /// The disk fills up between a worker's upload and its result: the
+    /// result still counts, and inputs can still be read.
+    #[test]
+    fn a_full_disk_neither_rejects_uploaded_outputs_nor_stops_reads() {
+        let (_t, h) = hub();
+        let md = put_manifest(&h.store, &[("a", b"A"), ("b", b"B")]);
+        let m = h.store.get_manifest(&md).unwrap();
+        h.store
+            .pin_manifest(&m, Some(&md), &candidate_owner(99))
+            .unwrap();
+        h.store.set_index_full(true);
+        let r = result(true, Some(md));
+        assert_eq!(h.check_outputs(true, None, &r), OutputsCheck::Valid(md));
+        for d in m.blob_digests() {
+            h.store.open(&d).unwrap();
+        }
+        let e = h.publish(4, 99, &md).unwrap_err();
+        assert!(publish_may_succeed_later(&e), "{e:#}");
+        h.store.set_index_full(false);
+        h.publish(4, 99, &md).unwrap();
+        assert_eq!(h.store.pins(&job_owner(4)).unwrap().len(), 3);
+    }
+
+    struct Running(Mutex<bool>);
+
+    impl Leases for Running {
+        fn running(&self, _: WorkerId, _: Lease) -> Option<LeaseInfo> {
+            lock(&self.0).then(lease)
+        }
+    }
+
+    /// Which leases wait for space: only running ones, until something of
+    /// theirs is stored or they end.
+    #[test]
+    fn leases_wait_for_space_until_stored_or_released() {
+        let (_t, h) = hub();
+        let on = Running(Mutex::new(true));
+        let w = Principal::Worker {
+            worker: 3,
+            lease: 7,
+        };
+        let full = || ArtifactError::Io(std::io::ErrorKind::StorageFull.into());
+        let waiting = || h.jobs_waiting_for_space().into_iter().collect::<Vec<_>>();
+        assert!(h.refusal(&on, &w, &full()).starts_with(DISK_FULL));
+        assert_eq!(waiting(), [1]);
+        h.space_found(&w);
+        assert!(waiting().is_empty());
+        h.refusal(&on, &w, &full());
+        h.release_lease(7);
+        assert!(waiting().is_empty());
+
+        // Other errors, other senders and ended leases do not wait.
+        let e = h.refusal(&on, &w, &ArtifactError::TooLarge { limit: 1 });
+        assert!(!e.starts_with(DISK_FULL), "{e}");
+        assert!(h
+            .refusal(&on, &Principal::Admin, &full())
+            .starts_with(DISK_FULL));
+        *lock(&on.0) = false;
+        h.refusal(&on, &w, &full());
+        assert!(waiting().is_empty() && lock(&h.lease_budgets).is_empty());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! [`Scheduler`], persists every state transition and pushes assignments to
 //! workers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -258,11 +258,19 @@ enum Submission {
     Done { id: JobId, tasks: usize },
 }
 
+/// `blocked_reasons` entry of a job with outputs that do not fit.
+const WAITS_FOR_SPACE: &str =
+    "waiting for disk space on the coordinator to store the outputs of finished tasks";
+
 impl State {
     /// Fills in the fields of a view that the scheduler doesn't know about.
-    fn annotate(&self, v: &mut JobView) {
+    /// `no_space`: [`Hub::jobs_waiting_for_space`].
+    fn annotate(&self, v: &mut JobView, no_space: &HashSet<JobId>) {
         v.durable = v.finished && self.finished.is_durable(v.id);
         v.blocked_reasons = self.sched.job_blocked_reasons(v.id);
+        if !v.finished && no_space.contains(&v.id) {
+            v.blocked_reasons.push(WAITS_FOR_SPACE.into());
+        }
     }
 }
 
@@ -2119,11 +2127,11 @@ fn handle_client(shared: &Arc<Shared>, req: Msg) -> (Msg, Option<(Ack, Vec<JobId
                 .collect();
             jobs.append(&mut done);
             jobs.sort_by_key(|j| j.id);
-            let stuck: std::collections::HashSet<_> =
-                st.sched.unschedulable_jobs().into_iter().collect();
+            let stuck: HashSet<_> = st.sched.unschedulable_jobs().into_iter().collect();
+            let no_space = shared.hub.jobs_waiting_for_space();
             for j in &mut jobs {
                 j.no_eligible_worker = stuck.contains(&j.id);
-                st.annotate(j);
+                st.annotate(j, &no_space);
             }
             let jobs_omitted = total - jobs.len();
             (
@@ -2158,7 +2166,7 @@ fn handle_client(shared: &Arc<Shared>, req: Msg) -> (Msg, Option<(Ack, Vec<JobId
                 .task_views_from(id, failed_only, output, offset, limit)
             {
                 Some((mut job, mut tasks, mut truncated)) => {
-                    st.annotate(&mut job);
+                    st.annotate(&mut job, &shared.hub.jobs_waiting_for_space());
                     // Cap by bytes as well as rows: escaped output can grow
                     // several-fold in JSON.
                     let mut bytes = 0;

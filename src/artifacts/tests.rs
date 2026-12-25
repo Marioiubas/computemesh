@@ -1321,3 +1321,53 @@ fn store_is_send_sync_clone() {
     fn is<T: Send + Sync + Clone + 'static>() {}
     is::<BlobStore>();
 }
+
+// ---------------------------------------------------------------- full disk
+
+/// The index cannot record a new blob: its file does not stay behind to
+/// take up the space that is missing, and the same upload works later.
+#[test]
+fn a_blob_the_full_index_cannot_record_is_deleted_again() {
+    let t = tempfile::tempdir().unwrap();
+    let s = open_store(t.path(), cfg());
+    let old = put(&s, b"old");
+    let data = b"new";
+    let d = Digest::of_bytes(data);
+    let path = {
+        let hex = d.hex();
+        s.root()
+            .join("blobs/sha256")
+            .join(&hex[..2])
+            .join(&hex[2..])
+    };
+    let upload = |owner| {
+        let id = s.claim_upload(d, 3, "w").unwrap();
+        s.write_at(&id, 0, data).unwrap();
+        s.finish_upload(&id, owner)
+    };
+    for owner in [None, Some("lease:1")] {
+        s.set_index_full(true);
+        let e = upload(owner).unwrap_err();
+        assert!(e.is_disk_full(), "{e}");
+        assert!(!path.exists() && !s.has(&d).unwrap());
+        assert_eq!((tmp_count(&s), s.stats().unwrap().reserved_bytes), (0, 0));
+        // Reading does not need space.
+        assert_eq!(read_all(&s, &old), b"old");
+    }
+    s.set_index_full(false);
+    upload(Some("lease:1")).unwrap();
+    assert_eq!(read_all(&s, &d), data);
+    assert_eq!(s.pins("lease:1").unwrap(), [d]);
+    assert_eq!(s.stats().unwrap().total_bytes, 6);
+}
+
+#[test]
+fn space_is_checked_against_the_real_disk() {
+    let t = tempfile::tempdir().unwrap();
+    let s = open_store(t.path(), cfg());
+    s.check_space(1).unwrap();
+    if cfg!(unix) {
+        let e = s.check_space(1 << 60).unwrap_err();
+        assert!(e.is_disk_full(), "{e}");
+    }
+}

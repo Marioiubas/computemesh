@@ -299,7 +299,9 @@ successful authentication; written to disk in batches, see
   task: largest worker offers 8000`, `needs a worker with at least 64000
   MiB of memory: largest worker offers 8000`, or `no single connected
   worker has all of: …` when each requirement is met by some worker but not
-  all by one. Empty otherwise. The text is for humans and may change.
+  all by one. After 1.5.0 also `waiting for disk space on the coordinator
+  to store the outputs of finished tasks`, even if none of the job's
+  tasks is queued. Empty otherwise. The text is for humans and may change.
 
 With the `dependencies` feature (both omitted when empty):
 

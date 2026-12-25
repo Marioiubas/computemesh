@@ -302,9 +302,22 @@ The coordinator keeps running from memory. Each failed batch is logged.
   change.
 * One change that cannot be saved does not hold up other jobs.
 * Collected outputs are stored on the coordinator's disk too. If they do not
-  fit, that attempt fails (`collecting outputs: … No space left on device`)
-  and is retried at once, so a full disk can use up all attempts of a task
-  within seconds. Free some space, then submit the job again.
+  fit, the task **waits**: its worker keeps the finished outputs and tries
+  again, at most 15 s apart, for as long as it takes. No attempt is used up,
+  the command does not run again, and the time it waits does not count
+  against `--timeout`. The task stays `running` and holds its slot, so a full
+  disk also slows down the production of more outputs. `cmesh job` and
+  `cmesh status` show `waiting for disk space on the coordinator …`. Free
+  some space, or cancel the job if its outputs can never fit. If the worker
+  or the coordinator stops meanwhile, the task runs again. This needs a
+  coordinator and a worker newer than 1.5.0; otherwise the attempt fails
+  (`collecting outputs: … No space left on device`) and is retried at once,
+  which can use up all attempts within seconds.
+* That is about the disk. Outputs over the store's own limit
+  (`--artifacts-max-bytes`) still fail the attempt, and so does a full disk
+  on the worker.
+* Reading needs no space: with a full disk, tasks still get their inputs and
+  `cmesh fetch` works.
 * A coordinator that cannot write to its state directory does not start. It
   leaves the directory as it is, so it starts normally once there is space.
 
@@ -357,6 +370,7 @@ Task by task:
 | Task fails (non-zero exit, timeout) | Nothing is collected; nothing is published. |
 | Collection fails on the worker (limit, symlink) | Failed attempt (`collecting outputs: …`), retried. |
 | Upload fails on the worker (connection dropped, coordinator busy or restarting) | The worker retries the upload once on a fresh connection, resuming what already arrived; if that fails too, failed attempt (`collecting outputs: …`), retried. |
+| Outputs do not fit on the coordinator's disk | The task waits until they do, see [above](#storage-failure-disk-full-io-error-database-locked). What was sent of the file that did not fit is deleted at once. |
 | Several tasks (on one or several workers) upload the same new output at once | Each sender streams its own copy; the first complete, verified one is published and the others are verified and deduplicated. All of them succeed. |
 | Worker crashes or disconnects, before or **during** upload | Task requeued; the lease's candidates are released at once, and its partial uploads are aborted (their quota reservation freed). The rerun publishes its own outputs only. |
 | Worker evicted by heartbeat timeout **after** uploading | Same: its lease is dead, candidates released; any later request on its data connections is refused, and a late `task_done` is stale. |

@@ -487,6 +487,21 @@ impl SmallDisk {
         }
     }
 
+    /// Fills the disk except for about `bytes`.
+    fn fill_except(&mut self, bytes: u64) {
+        self.free();
+        // Again if the space of deleted files comes back only now.
+        for _ in 0..5 {
+            take_all(&self.filler());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.filler())
+            .unwrap();
+        f.set_len(f.metadata().unwrap().len() - bytes).unwrap();
+    }
+
     fn free(&mut self) {
         if let Some((stop, keep)) = self.keeper.take() {
             drop(stop);
@@ -655,11 +670,12 @@ async fn full_disk_loses_nothing_that_was_confirmed() {
     }
 }
 
-/// Outputs that do not fit fail the attempt and say why; the task never
-/// counts as a success without them. A coordinator that cannot write
-/// refuses to start, and changes nothing by trying.
+/// Outputs that do not fit wait for space instead of using up attempts. The
+/// task ran once, its time limit does not run while it waits, and the job
+/// says why it waits. Meanwhile inputs can be read, smaller outputs get the
+/// space that is there, and a cancel ends the wait.
 #[tokio::test(flavor = "multi_thread")]
-async fn full_disk_refuses_outputs_and_a_start() {
+async fn outputs_wait_for_space_on_a_full_disk() {
     let tmp = tempfile::tempdir().unwrap();
     let Some(mut disk) = SmallDisk::new(tmp.path()) else {
         return;
@@ -668,31 +684,142 @@ async fn full_disk_refuses_outputs_and_a_start() {
     let m = Mesh::new(&dir).await;
     let coord = m.coordinator().await;
     let mut c = m.client().await;
-    let _w = m.worker_with(node("w", 1), Some(&tmp.path().join("worker")));
-    let gate = tmp.path().join("gate");
-    let mut spec = job(
-        "outputs",
-        &format!(
-            "while [ ! -f {} ]; do sleep 0.05; done; head -c 3000000 /dev/zero > out.bin",
+    let _w = m.worker_with(node("w", 2), Some(&tmp.path().join("worker")));
+    let runs = tmp.path().join("runs");
+    let gated = |name: &str, command: &str| {
+        let gate = tmp.path().join(format!("gate-{name}"));
+        let command = format!(
+            "echo {name} >> {}; while [ ! -f {} ]; do sleep 0.05; done; {command}",
+            runs.display(),
             gate.display()
-        ),
+        );
+        (gate, job(name, &command, 1))
+    };
+    let waits = |v: &JobView| {
+        v.running == 1
+            && v.blocked_reasons
+                .iter()
+                .any(|r| r.contains("disk space on the coordinator"))
+    };
+    let partial = || {
+        std::fs::read_dir(dir.join("artifacts/tmp"))
+            .unwrap()
+            .count()
+    };
+
+    let input = tmp.path().join("input");
+    std::fs::write(&input, "from the coordinator").unwrap();
+    let prepared =
+        transfer::prepare_inputs(&[transfer::parse_input_arg(input.to_str().unwrap()).unwrap()])
+            .unwrap();
+    let mut conn = c.data_connector().connect().await.unwrap();
+    let up = transfer::upload_inputs(&mut conn, &prepared, &mut |_, _| {})
+        .await
+        .unwrap();
+    drop(conn);
+
+    // `big` and `quick` take both slots; the others start on the full disk.
+    let (big_gate, mut big) = gated("big", "head -c 4000000 /dev/zero > out.bin");
+    big.collect = vec!["out.bin".into()];
+    big.timeout_secs = Some(3);
+    let (quick_gate, quick) = gated("quick", "true");
+    let mut reader = job(
+        "reader",
+        &format!("cat input > {}", tmp.path().join("read").display()),
         1,
     );
+    reader.inputs = Some(up.manifest);
+    let mut small = job("small", "echo small > out.txt", 1);
+    small.collect = vec!["out.txt".into()];
+    let (big, _) = c.submit(big).await.unwrap();
+    until(&mut c, big, |v| v.running == 1).await;
+    let (quick, _) = c.submit(quick).await.unwrap();
+    until(&mut c, quick, |v| v.running == 1).await;
+    let (reader, _) = c.submit(reader).await.unwrap();
+    let (small, _) = c.submit(small).await.unwrap();
+
+    // Part of it fits: what was sent does not keep the space.
+    disk.fill_except(2_500_000);
+    std::fs::write(&big_gate, "").unwrap();
+    until(&mut c, big, waits).await;
+    assert_eq!(partial(), 0, "a partial upload holds space");
+
+    disk.fill();
+    std::fs::write(&quick_gate, "").unwrap();
+    let v = until(&mut c, reader, |v| v.finished).await;
+    let (_, tasks, _) = c.job_tasks(reader, false, false, None).await.unwrap();
+    let error = tasks[0].last.as_ref().unwrap().error.as_ref();
+    assert_eq!((v.succeeded, error), (1, None));
+    let read = std::fs::read_to_string(tmp.path().join("read")).unwrap();
+    assert_eq!(read, "from the coordinator");
+    until(&mut c, small, waits).await;
+    // Past the time limit of `big`.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let v = c.job(big).await.unwrap();
+    assert!(waits(&v), "{v:?}");
+
+    disk.fill_except(2_500_000);
+    let v = until(&mut c, small, |v| v.durable).await;
+    assert_eq!(v.succeeded, 1);
+    assert!(waits(&c.job(big).await.unwrap()));
+
+    // Stored outputs can be fetched from a full disk.
+    disk.fill();
+    let out = tmp.path().join("out-small");
+    transfer::fetch_job(&mut c, small, &out, None, false)
+        .await
+        .unwrap();
+    let got = std::fs::read_to_string(out.join("1/out.txt")).unwrap();
+    assert_eq!(got, "small\n");
+
+    disk.free();
+    let v = until(&mut c, big, |v| v.durable).await;
+    assert_eq!((v.succeeded, v.blocked_reasons.len()), (1, 0));
+    let (_, tasks, _) = c.job_tasks(big, false, false, None).await.unwrap();
+    assert_eq!(tasks[0].attempts, 0, "a failed attempt was counted");
+    let ran = std::fs::read_to_string(&runs).unwrap();
+    assert_eq!(ran.lines().filter(|l| *l == "big").count(), 1, "ran again");
+    let out = tmp.path().join("out");
+    transfer::fetch_job(&mut c, big, &out, None, false)
+        .await
+        .unwrap();
+    assert!(std::fs::read(out.join("1/out.bin")).unwrap() == vec![0; 4_000_000]);
+
+    // A cancel ends the wait and frees the slot.
+    let (gate, mut spec) = gated("cancelled", "head -c 3000000 /dev/urandom > out.bin");
     spec.collect = vec!["out.bin".into()];
-    let (id, _) = c.submit(spec.clone()).await.unwrap();
+    spec.cpus = 2;
+    let (id, _) = c.submit(spec).await.unwrap();
     until(&mut c, id, |v| v.running == 1).await;
+    let mut next = job("next", "true", 1);
+    next.cpus = 2;
+    let (next, _) = c.submit(next).await.unwrap();
     disk.fill();
     std::fs::write(&gate, "").unwrap();
+    until(&mut c, id, waits).await;
+    // Refused or not saved is fine, it takes effect at once.
+    let _ = c.cancel(id).await;
     let v = until(&mut c, id, |v| v.finished).await;
-    assert_eq!((v.succeeded, v.failed), (0, 1));
-    let (_, tasks, _) = c.job_tasks(id, false, false, None).await.unwrap();
-    let error = tasks[0].last.as_ref().unwrap().error.clone().unwrap();
-    assert!(error.contains("No space left on device"), "{error}");
-    disk.free();
+    assert_eq!((v.cancelled, v.blocked_reasons.len()), (1, 0));
+    assert_eq!(until(&mut c, next, |v| v.finished).await.succeeded, 1);
+    crash(coord).await;
+}
+
+/// A coordinator that cannot write refuses to start, and changes nothing by
+/// trying.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_disk_refuses_a_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut disk) = SmallDisk::new(tmp.path()) else {
+        return;
+    };
+    let dir = disk.dir.join("state");
+    let m = Mesh::new(&dir).await;
+    let coord = m.coordinator().await;
+    let mut c = m.client().await;
+    let _w = m.worker(node("w", 1));
+    let (id, _) = c.submit(job("before", "true", 1)).await.unwrap();
     until(&mut c, id, |v| v.durable).await;
-    let (again, _) = c.submit(spec).await.unwrap();
-    let v = until(&mut c, again, |v| v.durable).await;
-    assert_eq!(v.succeeded, 1, "outputs fit again");
     crash(coord).await;
 
     let epoch = || -> String {
@@ -720,6 +847,6 @@ async fn full_disk_refuses_outputs_and_a_start() {
     assert_eq!(epoch(), before);
     let coord = m.coordinator().await;
     let mut c = m.client().await;
-    assert!(c.job(id).await.unwrap().durable && c.job(again).await.unwrap().durable);
+    assert!(c.job(id).await.unwrap().durable);
     crash(coord).await;
 }

@@ -173,6 +173,13 @@ verifies size and SHA-256 and publishes atomically.
 * Quota and size limits are checked at `begin_upload` (the declared size is
   reserved) and while streaming: `error: coordinator artifact store quota
   exceeded: …` or `… exceeds the coordinator's per-blob limit …`.
+* If the coordinator's disk is full, the error starts with `coordinator disk
+  full` (after 1.5.0). The hub deletes the partial upload, so the next try
+  starts at offset 0. The error can arrive while the sender is still sending
+  chunks: it should stop then. The hub reads and drops what is still on its
+  way for up to 10 s. Workers keep the outputs and try again after 1 s,
+  doubling up to 15 s, until they fit; older workers treat it like any other
+  error.
 
 ### Downloads
 
@@ -204,7 +211,8 @@ matches. The receiver always verifies too:
 | Slot wait | 30 s | Waiting for one of the 64 worker (or 8 admin) data-connection slots |
 | Busy retry | 5 retries, 200 ms doubling | Client side, after a `coordinator busy` refusal |
 
-Transfers a worker makes count toward the task's `--timeout`, and
+Transfers a worker makes count toward the task's `--timeout` (waiting for
+space on the coordinator's disk does not), and
 cancelling a task drops its connections mid-transfer.
 
 ## Authorization

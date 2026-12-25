@@ -34,6 +34,9 @@ pub(crate) struct Index {
     /// Next value of the monotonic access counter used for LRU order.
     /// (Wall-clock milliseconds tie and can go backwards; a counter cannot.)
     next_seq: i64,
+    /// For tests: writes that take space fail as on a full disk.
+    #[cfg(test)]
+    pub(crate) full: bool,
 }
 
 fn hex(d: &Digest) -> String {
@@ -74,7 +77,18 @@ impl Index {
         Ok(Index {
             conn,
             next_seq: max_seq.unwrap_or(0) + 1,
+            #[cfg(test)]
+            full: false,
         })
+    }
+
+    fn space(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.full {
+            let e = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
+            return Err(rusqlite::Error::SqliteFailure(e, None).into());
+        }
+        Ok(())
     }
 
     fn seq(&mut self) -> i64 {
@@ -84,6 +98,7 @@ impl Index {
     }
 
     pub(crate) fn insert_blob(&mut self, d: &Digest, size: u64, now_ms: i64) -> Result<()> {
+        self.space()?;
         let seq = self.seq();
         self.conn.execute(
             "INSERT INTO blobs (digest, size, created_ms, last_access_ms, access_seq)
@@ -95,6 +110,7 @@ impl Index {
     }
 
     pub(crate) fn touch(&mut self, d: &Digest, now_ms: i64) -> Result<()> {
+        self.space()?;
         let seq = self.seq();
         self.conn.execute(
             "UPDATE blobs SET last_access_ms = ?2, access_seq = ?3 WHERE digest = ?1",
@@ -147,6 +163,7 @@ impl Index {
     }
 
     pub(crate) fn pin(&mut self, d: &Digest, owner: &str, now_ms: i64) -> Result<()> {
+        self.space()?;
         self.conn.execute(
             "INSERT OR IGNORE INTO pins (owner, digest, created_ms) VALUES (?1, ?2, ?3)",
             params![owner, hex(d), now_ms],
@@ -207,6 +224,7 @@ impl Index {
     /// Pins (and touches) every digest in `ds` for `owner` in one
     /// transaction, so a large manifest costs one commit, not one per blob.
     pub(crate) fn pin_many(&mut self, ds: &[Digest], owner: &str, now_ms: i64) -> Result<()> {
+        self.space()?;
         let first = self.next_seq;
         self.next_seq += ds.len() as i64;
         let tx = self.conn.transaction()?;

@@ -190,8 +190,10 @@ impl DataConn {
         let mut buf = Vec::with_capacity(MAX_CHUNK);
         // A local failure (the source shrank, a read error) leaves the hub
         // waiting for more chunks: the connection is unusable, so return at
-        // once. A failed *write* usually means the hub stopped reading and
-        // explained why in an `Error` frame: read it.
+        // once. The hub only answers before the end to refuse the rest, so
+        // stop sending then. A failed *write* usually means the same: read
+        // the `Error` frame that explains it.
+        let mut answer = std::pin::pin!(read_msg(&mut self.rd));
         let mut write_failed = None;
         while remaining > 0 {
             let want = remaining.min(MAX_CHUNK as u64) as usize;
@@ -214,7 +216,12 @@ impl DataConn {
                     remaining - n as u64
                 );
             }
-            if let Err(e) = write_chunk(&mut self.wr, &buf[..n]).await {
+            let written = tokio::select! {
+                biased;
+                early = &mut answer => return Err(refused(early)),
+                w = write_chunk(&mut self.wr, &buf[..n]) => w,
+            };
+            if let Err(e) = written {
                 write_failed = Some(e);
                 break;
             }
@@ -228,15 +235,15 @@ impl DataConn {
             }
         }
         if let Some(e) = write_failed {
-            return match tokio::time::timeout(Duration::from_secs(5), read_msg(&mut self.rd)).await
-            {
+            return match tokio::time::timeout(Duration::from_secs(5), answer).await {
                 Ok(Ok(Some(Msg::Error { message }))) => Err(ServerError(message).into()),
                 _ => Err(e),
             };
         }
-        match self.reply().await? {
-            Msg::Stored { .. } => Ok(PutOutcome { sent }),
-            other => bail!("unexpected reply after upload: {other:?}"),
+        match tokio::time::timeout(READ_TIMEOUT, answer).await {
+            Ok(Ok(Some(Msg::Stored { .. }))) => Ok(PutOutcome { sent }),
+            Ok(other) => Err(refused(other)),
+            Err(_) => bail!("coordinator did not answer within {READ_TIMEOUT:?}"),
         }
     }
 
@@ -284,6 +291,16 @@ impl DataConn {
     }
 }
 
+/// The error for an answer to an upload that is not `Stored`.
+fn refused(answer: Result<Option<Msg>>) -> anyhow::Error {
+    match answer {
+        Ok(Some(Msg::Error { message })) => ServerError(message).into(),
+        Ok(Some(other)) => anyhow!("unexpected reply to upload: {other:?}"),
+        Ok(None) => anyhow!("coordinator closed the data connection"),
+        Err(e) => e,
+    }
+}
+
 /// The coordinator refused a data connection because too many are open.
 #[derive(Debug)]
 pub struct Busy(pub String);
@@ -298,6 +315,15 @@ impl std::error::Error for Busy {}
 
 fn is_busy(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Busy>().is_some()
+}
+
+/// Did the coordinator say it refused because its disk is full? (Up to
+/// 1.5.0 it does not, so this is false.)
+pub fn is_disk_full(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<ServerError>()
+            .is_some_and(|s| s.0.starts_with(crate::hub::DISK_FULL))
+    })
 }
 
 /// Reads until `buf` is full or EOF; returns the bytes read.

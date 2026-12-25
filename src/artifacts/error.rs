@@ -113,6 +113,23 @@ impl From<rusqlite::Error> for ArtifactError {
 }
 
 impl ArtifactError {
+    /// Did this fail only because the disk (or the user's quota on it) is
+    /// full? Then the same request can succeed once there is space.
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            ArtifactError::Io(e) => matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ),
+            ArtifactError::Index(rusqlite::Error::SqliteFailure(e, _)) => {
+                e.code == rusqlite::ErrorCode::DiskFull
+                    // The WAL index could not grow.
+                    || e.extended_code == rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn path(path: &str, reason: impl Into<String>) -> Self {
         ArtifactError::InvalidPath {
             path: truncate_for_display(path),
