@@ -681,6 +681,22 @@ pub struct TaskResult {
     /// workers before 1.3.0-rc.7 send) counts as started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<bool>,
+    /// 1.6: what the task's processes used, as its worker measured it.
+    /// `None` from older workers, for broker tasks, and when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TaskUsage>,
+}
+
+/// What a task used. Both are lower bounds on Unix: see
+/// `docs/platforms.md#what-a-task-used`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskUsage {
+    /// CPU time of all its processes, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_ms: Option<u64>,
+    /// The most memory all its processes used at one time, in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_mem_mb: Option<u64>,
 }
 
 impl TaskResult {
@@ -701,6 +717,7 @@ impl TaskResult {
             error: None,
             outputs: None,
             started: None,
+            usage: None,
         }
     }
 
@@ -1226,6 +1243,7 @@ mod tests {
             error: Some("failed to start: x".into()),
             outputs: None,
             started: None,
+            usage: None,
         };
         let old = serde_json::to_value(&r).unwrap();
         assert!(old.get("started").is_none(), "{old}");

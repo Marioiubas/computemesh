@@ -35,6 +35,7 @@ pub mod storage;
 pub mod tokens;
 pub mod transfer;
 pub mod transport;
+mod usage;
 mod util;
 #[cfg(windows)]
 mod winjob;

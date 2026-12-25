@@ -1374,6 +1374,7 @@ mod tests {
             error: None,
             outputs,
             started: None,
+            usage: None,
         }
     }
 

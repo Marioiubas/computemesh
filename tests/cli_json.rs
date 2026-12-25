@@ -152,6 +152,13 @@ async fn json_output_end_to_end() {
     assert_eq!(doc["tasks"].as_array().unwrap().len(), 3);
     assert_eq!(doc["tasks"][0]["status"], "succeeded");
     assert_eq!(doc["tasks"][0]["exit_code"], 0);
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert!(doc["tasks"][0]["cpu_ms"].is_u64(), "{doc}");
+        let text = cmesh_text(&m, &["job", &ok_id.to_string()]).await;
+        assert_eq!(text.matches("  cpu ").count(), 3, "{text}");
+    }
+    let task = doc["tasks"][0].as_object().unwrap();
+    assert!(task.contains_key("peak_mem_mb"), "null when unknown");
     assert!(doc["tasks"][0]["stdout_tail"]
         .as_str()
         .unwrap()

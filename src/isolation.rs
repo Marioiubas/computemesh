@@ -509,6 +509,8 @@ pub async fn run(
         }
     }
     let mut r = crate::worker::run_command(cmd, task, worker.clone(), deadline, None).await;
+    // That was the broker's client, not the task.
+    r.usage = None;
     if r.error
         .as_deref()
         .is_some_and(|e| e.starts_with("timed out"))

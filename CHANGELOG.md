@@ -21,6 +21,15 @@ the failure semantics only change in backward-compatible ways.
   protocol's `JobView`. It is a new optional field: `state` and
   `blocked_reasons` mean what they did, so a waiting job is still `pending`,
   not `blocked`.
+- **`cmesh job` shows what each task used:** its CPU time and the most memory
+  all its processes held at one time, for example `cpu 3.2s  mem 315 MiB`.
+  `--cpus` and `--mem` are reservations that nothing checks, so until now
+  there was no way to see whether they fit. These are measurements only:
+  nothing is limited, and which task runs where is unchanged. Needs a worker
+  and a client with this version. Not for broker tasks. What the numbers
+  cover: [platforms.md](docs/platforms.md#what-a-task-used).
+- `cpu_ms` and `peak_mem_mb` in the `--json` output of tasks, and an optional
+  `usage` in the protocol's `TaskResult`.
 
 ## [1.5.1] - 2026-12-25
 

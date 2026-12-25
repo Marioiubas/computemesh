@@ -197,6 +197,9 @@ pub struct Task {
     /// Of the last finished attempt.
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
+    /// What it used, as its worker measured it.
+    pub cpu_ms: Option<u64>,
+    pub peak_mem_mb: Option<u64>,
     /// Why the last attempt could not run (spawn failure, timeout, …).
     pub error: Option<String>,
     /// Output tails; `null` unless asked for (`--output`).
@@ -319,6 +322,7 @@ impl Task {
     /// `with_output` includes the stdout/stderr tails.
     pub fn from_view(t: &TaskView, with_output: bool) -> Self {
         let last = t.last.as_ref();
+        let usage = last.and_then(|r| r.usage);
         Self {
             slot: t.slot,
             index: t.index,
@@ -327,6 +331,8 @@ impl Task {
             worker: t.worker.clone(),
             exit_code: last.and_then(|r| r.exit_code),
             duration_ms: last.map(|r| r.duration_ms),
+            cpu_ms: usage.and_then(|u| u.cpu_ms),
+            peak_mem_mb: usage.and_then(|u| u.peak_mem_mb),
             error: last.and_then(|r| r.error.clone()),
             stdout_tail: last.filter(|_| with_output).map(|r| r.stdout_tail.clone()),
             stderr_tail: last.filter(|_| with_output).map(|r| r.stderr_tail.clone()),
@@ -557,6 +563,7 @@ mod tests {
                 error: None,
                 outputs: None,
                 started: None,
+                usage: None,
             }),
             replica: Some(ReplicaState::Ready),
             endpoint: None,

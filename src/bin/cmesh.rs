@@ -12,7 +12,7 @@ use computemesh::env_guard::{looks_secret, InheritedEnv};
 use computemesh::gpu;
 use computemesh::isolation::{BrokerGrants, Isolation};
 use computemesh::protocol::{
-    features, generate_token, JobSpec, JobView, WorkerView, MAX_REQUEST_ID,
+    features, generate_token, JobSpec, JobView, TaskResult, WorkerView, MAX_REQUEST_ID,
 };
 use computemesh::tokens::{parse_duration_secs, WorkerTokenInfo};
 use computemesh::transfer::{self, fmt_bytes};
@@ -1190,6 +1190,14 @@ async fn run(cli: Cli) -> Result<i32> {
             println!("  {}", isolation_line(&job));
             print_blocked(&job, "  ");
             print_waiting(&job, "  ");
+            // What `--mem` should have been, at least.
+            let most = tasks
+                .iter()
+                .filter_map(|t| Some((t.last.as_ref()?.usage?.peak_mem_mb?, t.index)))
+                .max_by_key(|&(mb, index)| (mb, std::cmp::Reverse(index)));
+            if let Some((mb, index)) = most.filter(|_| tasks.len() > 1) {
+                println!("  most memory used by a task shown here: {mb} MiB (task {index})");
+            }
             for t in &tasks {
                 let (code, ms) = t
                     .last
@@ -1204,13 +1212,14 @@ async fn run(cli: Cli) -> Result<i32> {
                     })
                     .unwrap_or(("-".into(), "-".into()));
                 println!(
-                    "  task {:<6} {:<10} failures {:<2} exit {:<4} {:>8}  {}",
+                    "  task {:<6} {:<10} failures {:<2} exit {:<4} {:>8}  {}{}",
                     t.index,
                     format!("{:?}", t.status).to_lowercase(),
                     t.attempts,
                     code,
                     ms,
-                    t.worker.as_deref().unwrap_or("")
+                    t.worker.as_deref().unwrap_or(""),
+                    t.last.as_ref().map(usage_text).unwrap_or_default()
                 );
                 if let Some(r) = &t.last {
                     if let Some(e) = &r.error {
@@ -1765,6 +1774,18 @@ fn print_waiting(job: &JobView, prefix: &str) {
     for r in &job.wait_reasons {
         println!("{prefix}queued: {r}");
     }
+}
+
+/// `  cpu 3.2s  mem 315 MiB`, or nothing if unknown.
+fn usage_text(r: &TaskResult) -> String {
+    let u = r.usage;
+    let cpu = u
+        .and_then(|u| u.cpu_ms)
+        .map(|ms| format!("  cpu {}", fmt_ms(ms)));
+    let mem = u
+        .and_then(|u| u.peak_mem_mb)
+        .map(|mb| format!("  mem {mb} MiB"));
+    cpu.into_iter().chain(mem).collect()
 }
 
 fn print_summary(job: &JobView) {

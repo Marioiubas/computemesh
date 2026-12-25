@@ -369,6 +369,7 @@ failed).
 | `stderr_tail` | string | 1.0 | Same as `stdout_tail` |
 | `error` | string? | 1.0 | At most 1 KiB. For example `"timed out after 600s"`, `"timed out after 600s (fetching inputs)"`, `"failed to start: …"`, `"terminated by signal"`, `"cancelled"`, `"collecting outputs: …"`, `"outputs rejected: …"`, `"health check failed N times in a row (…); restarting"` |
 | `outputs` | Digest? | 1.1 | Output manifest. Meaningful only in an accepted, successful result |
+| `usage` | TaskUsage? | next | What the task used, as measured by its worker: `cpu_ms` (u64?) and `peak_mem_mb` (u64?). Omitted when unknown. Never used for placement |
 
 ### 3.6 Views returned to admin clients
 

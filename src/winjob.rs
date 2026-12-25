@@ -22,8 +22,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
@@ -101,6 +102,50 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// What all processes that were ever in the job used, counted by the
+    /// system: CPU time, and the most memory committed at one time.
+    pub(crate) fn usage(&self) -> Option<crate::protocol::TaskUsage> {
+        /// # Safety
+        /// `T` must be the plain-data struct that `class` returns.
+        unsafe fn query<T: Default>(job: HANDLE, class: i32) -> Option<T> {
+            let mut info = T::default();
+            // SAFETY: `info` is writable and as long as stated; a null
+            // return length is documented as valid.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    job,
+                    class,
+                    (&mut info as *mut T).cast(),
+                    std::mem::size_of::<T>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            (ok != 0).then_some(info)
+        }
+        // SAFETY: each class is paired with the struct documented for it.
+        let (cpu, mem) = unsafe {
+            (
+                query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
+                    self.0 .0,
+                    JobObjectBasicAccountingInformation,
+                ),
+                query::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(
+                    self.0 .0,
+                    JobObjectExtendedLimitInformation,
+                ),
+            )
+        };
+        // In units of 100 ns.
+        let ms = |t: i64| u64::try_from(t).unwrap_or(0) / 10_000;
+        let usage = crate::protocol::TaskUsage {
+            cpu_ms: cpu.map(|c| ms(c.TotalUserTime.saturating_add(c.TotalKernelTime))),
+            peak_mem_mb: mem
+                .map(|m| crate::usage::mib(m.PeakJobMemoryUsed as u64))
+                .filter(|&m| m > 0),
+        };
+        (usage.cpu_ms.is_some() || usage.peak_mem_mb.is_some()).then_some(usage)
     }
 
     /// Puts a process (and every process it creates from now on) in the job.

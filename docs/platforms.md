@@ -131,6 +131,31 @@ Under the broker, the following limits are **enforced**:
   limits to the broker. Only the wall clock is requested. The backend's
   per-process limits apply as its policy sets them.
 
+## What a task used
+
+The worker measures each native task, and `cmesh job` shows the result:
+`cpu` is the CPU time of all its processes, `mem` the most memory they held
+together at one time. Use them to choose `--cpus` and `--mem`. They limit
+nothing, and the scheduler does not read them.
+
+| | Linux and macOS | Windows |
+|---|---|---|
+| How | The worker looks at the task's process group once a second (macOS: every 0.1 s during the first second). For CPU time it also asks the system when the task ends | The task's Job Object counts everything |
+| Memory that counts | Linux: private and shared memory, without mapped files. macOS: the "memory" of Activity Monitor | Committed memory, which can be more than what is in use |
+| Can be too low | A peak between two looks is missed. So is a process that left the task's process group (`setsid`) | No |
+
+- **Leave room above `mem`.** On Linux and macOS it is a lower bound, and
+  the next input can need more.
+- **Very short tasks** may have no `mem`. On Linux they can instead show the
+  largest single process.
+- **Mapped files do not count**, for example a model that llama.cpp maps. The
+  system can drop them from memory, but the task is slow without them.
+- **GPU memory is not measured.** On Apple silicon it is part of the
+  machine's memory and may be counted there.
+- **Not for broker tasks:** the worker only sees the broker's client.
+- **A failed or timed-out task is measured too.** A cancelled one is not.
+- `cpu` divided by the run time tells how many CPUs were busy on average.
+
 ## Verification status
 
 | Platform | Native suite | Broker suite (real Sandbox, required mode) |

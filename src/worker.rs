@@ -821,6 +821,8 @@ pub(crate) async fn run_command(
             return result;
         }
     };
+    #[cfg(unix)]
+    let mut meter = crate::usage::Meter::start(child.id());
     // The process exists and (on Windows) is confined and resumed: from
     // here on the attempt ran, however it ends.
     result.started = Some(true);
@@ -828,8 +830,12 @@ pub(crate) async fn run_command(
     let stderr = child.stderr.take().expect("piped");
 
     let work = async {
-        let (status, out, err) = tokio::join!(child.wait(), read_tail(stdout), read_tail(stderr));
-        (status, out, err)
+        let status = async {
+            #[cfg(unix)]
+            meter.exited().await;
+            child.wait().await
+        };
+        tokio::join!(status, read_tail(stdout), read_tail(stderr))
     };
     let timed_out = async {
         match deadline {
@@ -856,6 +862,15 @@ pub(crate) async fn run_command(
         why = killed => Err(why),
     };
 
+    // Before anything is killed: afterwards the numbers are gone.
+    #[cfg(unix)]
+    {
+        result.usage = meter.finish(outcome.is_err());
+    }
+    #[cfg(windows)]
+    {
+        result.usage = group.job.as_ref().and_then(crate::winjob::Job::usage);
+    }
     match outcome {
         Ok((status, out, err)) => {
             group.disarm();
@@ -1693,6 +1708,105 @@ mod tests {
         assert_eq!(r.exit_code, Some(3));
         assert_eq!(r.stdout_tail.trim(), "hi 7");
         assert_eq!(r.stderr_tail.trim(), "oops");
+    }
+
+    /// Runs `cmd` and returns its CPU time (ms) and peak memory (MiB).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn used(cmd: &str, timeout: Option<u64>) -> (u64, Option<u64>, TaskResult) {
+        let r = run_task(task(cmd, timeout), "w".into()).await;
+        let u = r.usage.expect("nothing measured");
+        (u.cpu_ms.expect("no CPU time"), u.peak_mem_mb, r)
+    }
+
+    /// A process that holds `mb` MiB for `secs` seconds. (With a constant
+    /// length, Perl would keep a second copy of the string.)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn hold(mb: u32, secs: f32) -> String {
+        format!("perl -e '$n = {mb} << 20; $x = \"a\" x $n; select(undef, undef, undef, {secs})'")
+    }
+
+    /// Two processes at the same time count together. The system's own
+    /// number for a finished task is that of the larger one.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn memory_of_all_processes_of_a_task_counts() {
+        let (big, small) = (hold(150, 2.5), hold(100, 2.5));
+        let both = format!("{big} & {small} & wait");
+        let in_turn = format!("{}; {}", hold(150, 1.5), hold(100, 1.5));
+        // Another task at the same time is not mixed in.
+        let (a, b) = tokio::join!(used(&both, None), used(&in_turn, None));
+        assert!(a.2.success, "{:?}", a.2);
+        let (a, b) = (a.1.unwrap(), b.1.unwrap());
+        assert!((250..330).contains(&a), "together: {a} MiB");
+        assert!((150..230).contains(&b), "one after the other: {b} MiB");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn cpu_time_is_measured_also_when_nobody_waits_for_the_process() {
+        let burn = "perl -e 'use POSIX; 1 while (POSIX::times())[1] < POSIX::sysconf(POSIX::_SC_CLK_TCK()) * 1.3'";
+        let (idle, _, _) = used("sleep 1.2", None).await;
+        assert!(idle < 300, "{idle} ms for sleeping");
+        let (cpu, _, _) = used(burn, None).await;
+        assert!((1200..2500).contains(&cpu), "{cpu} ms");
+        // Left behind by the shell, which ends first; the task ends with it,
+        // because it holds the output open.
+        let (cpu, _, _) = used(&format!("{burn} & true"), None).await;
+        assert!((700..2500).contains(&cpu), "in the background: {cpu} ms");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_task_that_is_killed_was_measured() {
+        let (_, mem, r) = used(&hold(150, 60.0), Some(1)).await;
+        assert!(r.error.unwrap().contains("timed out"));
+        assert!((150..230).contains(&mem.unwrap()), "{mem:?}");
+    }
+
+    /// The exit code, and nothing left over: measuring must not take the
+    /// child away from the code that waits for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn measuring_does_not_disturb_short_tasks() {
+        let run = |i: i32| async move {
+            let r = run_task(task(&format!("exit {}", i % 5), None), "w".into()).await;
+            assert_eq!((r.exit_code, r.error), (Some(i % 5), None));
+        };
+        let t0 = Instant::now();
+        futures_join((0..200).map(run)).await;
+        assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+    }
+
+    #[cfg(unix)]
+    async fn futures_join<F: std::future::Future<Output = ()>>(all: impl Iterator<Item = F>) {
+        let mut all: Vec<_> = all.map(Box::pin).collect();
+        std::future::poll_fn(|cx| {
+            all.retain_mut(|f| f.as_mut().poll(cx).is_pending());
+            if all.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_counts_what_a_task_used() {
+        // Two processes with 150 and 100 MiB at the same time.
+        let hold = |mb: u32| {
+            format!(
+                "powershell -NoProfile -Command \"$x = New-Object byte[] ({mb}MB); \
+                 for ($i = 0; $i -lt $x.Length; $i += 4096) {{ $x[$i] = 1 }}; Start-Sleep 5\""
+            )
+        };
+        let both = format!("start /b {} & {}", hold(100), hold(150));
+        let r = run_task(task(&both, None), "w".into()).await;
+        assert!(r.success, "{r:?}");
+        let u = r.usage.unwrap();
+        assert!(u.cpu_ms.unwrap() > 100, "{u:?}");
+        assert!((250..900).contains(&u.peak_mem_mb.unwrap()), "{u:?}");
     }
 
     /// CM13-06: a result says whether the process started. A failed run

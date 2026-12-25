@@ -707,6 +707,7 @@ mod tests {
                 error: None,
                 outputs: None,
                 started: None,
+                usage: None,
             };
             assert!(s.complete(1, r).is_accepted());
             let job = s.job(id).unwrap();

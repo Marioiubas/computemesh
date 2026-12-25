@@ -219,6 +219,8 @@ tell whether it serves.
 | `worker` | string \| null | Worker of the current or last attempt |
 | `exit_code` | integer \| null | Of the last finished attempt; null if it never exited (spawn failure, timeout, killed) |
 | `duration_ms` | integer \| null | Of the last finished attempt |
+| `cpu_ms` | integer \| null | CPU time of the last finished attempt, all its processes together. Null if unknown: older workers, broker tasks, a process that never started. See [what a task used](platforms.md#what-a-task-used) |
+| `peak_mem_mb` | integer \| null | The most memory, in MiB, that all processes of the last finished attempt held at one time. Null if unknown, which includes tasks too short to be looked at |
 | `error` | string \| null | Why the last attempt could not run |
 | `stdout_tail`, `stderr_tail` | string \| null | The last few KiB of output; null unless `--output` was given |
 | `replica` | string \| null | Services: `starting`, `ready` or `unhealthy` |

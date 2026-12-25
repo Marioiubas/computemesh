@@ -169,7 +169,8 @@ cmesh submit --input ./train.py --input ./data -r 1:8 --gpus 1 --vram 16000 --me
 Without `--input`, a task runs in the directory the worker was started
 from, so any file it names must already be on that machine.
 
-`--mem 12000` **reserves** 12 GB per running task, so a 32 GB machine runs
+`--mem 12000` **reserves** 12 GB per running task (`cmesh job` shows what a
+task really used, to choose the number), so a 32 GB machine runs
 at most two of them at once. `--min-mem 64000` instead only *filters*
 machines by total memory and reserves nothing. Neither is enforced by the
 OS. `$CMESH_ATTEMPT`, `$CMESH_TASK_INDEX`, `$CMESH_JOB` and `$CMESH_CPUS`

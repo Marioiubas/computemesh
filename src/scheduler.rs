@@ -2272,6 +2272,7 @@ mod tests {
             error: None,
             outputs: None,
             started: None,
+            usage: None,
         }
     }
 
@@ -3847,6 +3848,7 @@ mod tests {
             error: None,
             outputs: None,
             started: None,
+            usage: None,
         };
         let tasks = vec![
             RestoredTask {
