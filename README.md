@@ -116,7 +116,7 @@ Use the mesh:
 
 The identity, tokens and job database live in `--state-dir` (default
 `~/.computemesh`), so the fingerprint and tokens stay the same across
-restarts.
+restarts. [Back it up](docs/backup.md) if losing it would hurt.
 
 **2. Join every machine.** The worker token lets a machine join; it cannot
 submit jobs. To also use the coordinator's machine for work, run its worker
@@ -437,6 +437,8 @@ Read more:
   1.x compatibility promise.
 - [Failure semantics](docs/failure-semantics.md): exactly what happens on
   every kind of failure.
+- [Backup and restore](docs/backup.md): tested scripts for the
+  coordinator's state, also while it runs.
 - [Security model](docs/security-model.md): trust model, TLS pinning,
   tokens, rotation, non-goals.
 - [Benchmarks](docs/benchmarks.md): measured numbers and how to reproduce

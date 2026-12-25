@@ -24,6 +24,12 @@ the failure semantics only change in backward-compatible ways.
 - An output that did not fit no longer leaves a partial or unrecorded file
   behind that takes up the space that is missing.
 
+### Documentation
+
+- [Backup and restore](docs/backup.md): scripts for the coordinator's state,
+  also while it runs, and what an older backup brings back. The tests run
+  these scripts.
+
 ## [1.5.0] - 2026-12-25
 
 This release keeps saved jobs complete when storage fails, retries failed

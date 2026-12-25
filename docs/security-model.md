@@ -371,7 +371,8 @@ The state directory (default `~/.computemesh`, `--state-dir` /
 
 The coordinator warns at start if the key file is readable by others.
 Anyone who can read the state directory can impersonate the coordinator and
-use the admin token, so back it up with the same care as an SSH key.
+use the admin token, so protect it and its [backups](backup.md) like an SSH
+key.
 Commands and environment variables are stored in `state.db` in plain text:
 don't put secrets in `--env` unless the coordinator's disk is as trusted as
 the secret (see [keys and credentials](#keys-and-credentials)). On Windows no permissions are set; protect the directory with

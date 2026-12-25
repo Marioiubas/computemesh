@@ -338,9 +338,9 @@ the coordinator only warns.
 ### Coordinator disk lost
 
 Jobs, credentials and the TLS identity are gone. A new coordinator has a new
-fingerprint and new tokens; every worker must be restarted with them. Back
-up the state directory if that matters to you (see
-[security-model.md](security-model.md#files-and-permissions)).
+fingerprint and new tokens; every worker must be restarted with them. If that
+matters to you, make backups: [backup.md](backup.md) has the procedure, and
+what an older backup brings back.
 
 ## Outputs
 
