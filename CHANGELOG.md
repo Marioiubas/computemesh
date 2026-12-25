@@ -8,6 +8,20 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-25
+
+This release keeps saved jobs complete when storage fails, retries failed
+tasks on another machine, and adds `cmesh fetch --flatten` and `.deb`
+packages. The fixes are in the coordinator, so upgrade that first; workers
+and clients can follow in any order. The wire protocol version, the database
+schema and the `--json` output are the same, so it works with 1.3 and 1.4
+machines, and a coordinator can go back to 1.4.1. Work planned for 1.5 until
+now (vLLM and MLX runtimes, reattach, the HTTP API) is planned for 1.6.
+
+**When upgrading:** stop the old coordinator before you start the new one.
+The new check for a second coordinator on the same state directory cannot
+see one that is 1.4.1 or older.
+
 ### Added
 
 - **`cmesh fetch --flatten`** writes every output to `DIR/<file name>`,

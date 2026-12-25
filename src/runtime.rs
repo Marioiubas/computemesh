@@ -5,7 +5,7 @@
 //! runtime it finds there (see [`crate::hardware`]), and a model service
 //! requires that tag, so its replicas only go where the server can start.
 //!
-//! 1.3 has llama.cpp (`llama-server`). vLLM and MLX are planned for 1.5.
+//! 1.3 has llama.cpp (`llama-server`). vLLM and MLX are planned for 1.6.
 
 use std::path::Path;
 
@@ -23,7 +23,7 @@ impl std::str::FromStr for Runtime {
     fn from_str(s: &str) -> Result<Self, String> {
         match s {
             "llama.cpp" | "llamacpp" | "llama-cpp" => Ok(Runtime::LlamaCpp),
-            "vllm" | "mlx" => Err(format!("runtime {s} is planned for 1.5; use llama.cpp")),
+            "vllm" | "mlx" => Err(format!("runtime {s} is planned for 1.6; use llama.cpp")),
             _ => Err(format!("unknown runtime {s:?} (supported: llama.cpp)")),
         }
     }
@@ -109,6 +109,6 @@ mod tests {
         assert!(s.service.port);
         assert_eq!(s.require_tag.as_deref(), Some("llama.cpp"));
         assert!(model_service(Runtime::LlamaCpp, Path::new("x.bin"), &[]).is_err());
-        assert!("vllm".parse::<Runtime>().unwrap_err().contains("1.5"));
+        assert!("vllm".parse::<Runtime>().unwrap_err().contains("1.6"));
     }
 }

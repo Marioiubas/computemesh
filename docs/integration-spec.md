@@ -28,6 +28,7 @@ follows the code. §11 lists the disagreements.
 | `1.2` | 1.2 |
 | `1.3u` | 1.3, unreleased when this was written; released as 1.3.0 |
 | `1.4` | 1.4 |
+| `1.5` | 1.5 |
 
 ---
 
@@ -649,7 +650,7 @@ bookkeeping only.
   usable outputs** becomes a failed attempt (`outputs rejected: …`).
 - Retrieving outputs: `cmesh fetch` writes them to
   `<out>/<task index>/<path>`. Adapters should keep this default:
-  `--flatten` (after 1.4) drops the task index and refuses equal file names.
+  `--flatten` (1.5) drops the task index and refuses equal file names.
 
 ### 5.5 Idempotency requirement
 
@@ -831,13 +832,13 @@ exits 0.
 
 **Not survived.** These restart all affected replicas: a coordinator
 restart, a worker restart or a dropped connection. Reattach is planned for
-1.5. Ports also change on every restart.
+1.6. Ports also change on every restart.
 
 **Port allocation can race.** Another program can take the port before
 the replica binds it. The replica then fails and restarts on a new port.
 
 **No load balancer.** Clients pick an endpoint themselves (load balancing
-is planned for 1.6).
+is planned for 1.7).
 
 **Endpoint exposure.** Endpoints are open to anyone who can reach the
 worker. The endpoint host is the worker's IP as the coordinator sees it,
@@ -855,7 +856,7 @@ It expands to:
 - `require_tags: ["llama.cpp"]` (1.3), so replicas only go to workers that
   found `llama-server` on their `PATH`.
 
-`vllm` and `mlx` give the error "planned for 1.5". Runtime adapters are
+`vllm` and `mlx` give the error "planned for 1.6". Runtime adapters are
 Rust code in `src/runtime.rs`, so there is no external plugin point.
 
 ---
@@ -884,7 +885,7 @@ not `-t`**: argv is visible to other users.
 | `cmesh job <id>` | `--failed`, `-o/--output`, `--limit N` | Summary, then `  task <idx> <status> failures <n> exit <code\|-> <dur>  <worker>`, plus `      error: …` and `stdout:`/`stderr:` blocks with `-o` | 0 |
 | `cmesh status` | | Worker table and job table | 0 |
 | `cmesh cancel <id>` | | `cancelled job <id> (…)` | 0 |
-| `cmesh fetch <id>` | `-o/--out DIR` (`./cmesh-job-<id>`), `--task IDX`, `--flatten` (after 1.4), `--force` | `fetched N files (SIZE) from T task(s) into DIR`, plus a note if some tasks have no outputs | 0, or **2** if no task had outputs and at least one lacked them |
+| `cmesh fetch <id>` | `-o/--out DIR` (`./cmesh-job-<id>`), `--task IDX`, `--flatten` (1.5), `--force` | `fetched N files (SIZE) from T task(s) into DIR`, plus a note if some tasks have no outputs | 0, or **2** if no task had outputs and at least one lacked them |
 | `cmesh service run [flags] -- CMD…` | See the service table below | `started service <id> (<n> replicas); see \`cmesh service list\`` | 0 |
 | `cmesh service list` | | `  ID NAME READY RESTARTS ENDPOINTS` rows (unfinished services only), or `no services running` | 0 |
 | `cmesh service stop <id>` | | `stopped service <id>`. Errors if the job isn't a service | 0 |
@@ -1164,8 +1165,8 @@ The server's side of the contract:
 ## 10. Not available yet
 
 The release numbers here are quoted from planning documents written before
-1.4.0. That release took the number for smaller changes, so the planned work
-moved up by one: read 1.4 as 1.5, and 1.5 as 1.6.
+1.4.0. That release and 1.5.0 took their numbers for smaller changes, so the
+planned work moved up by two: read 1.4 as 1.6, and 1.5 as 1.7.
 
 | Missing | Status in the docs |
 |---|---|

@@ -54,7 +54,7 @@ cmesh coordinator [existing options] [--artifacts-max-bytes SIZE] [--artifacts-m
   `--force` (which replaces the entry atomically, never writing through
   it). Tasks without published outputs are counted and reported; the exit
   status is 2 if no task had outputs. On a running job it fetches what is
-  published so far. `--flatten` (issue #3, after 1.4) writes to
+  published so far. `--flatten` (issue #3, 1.5) writes to
   `DIR/<file name>` instead. Equal file names, also when they differ only
   in case, are listed and refused before anything is written; with
   `--force` the highest task index wins.

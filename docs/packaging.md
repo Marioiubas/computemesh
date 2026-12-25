@@ -2,7 +2,7 @@
 
 ## Debian and Ubuntu
 
-Releases after 1.4.1 have a `.deb` for x86_64 (`amd64`) and arm64, next to the
+Releases from 1.5.0 have a `.deb` for x86_64 (`amd64`) and arm64, next to the
 archives. It holds the same `cmesh` binary as the archive and needs glibc
 2.34 or newer: Debian 12, Ubuntu 22.04, or later.
 

@@ -285,8 +285,8 @@ successful authentication; written to disk in batches, see
 (both default when absent):
 
 * `durable: bool`: the job is finished **and** its finish mark has been
-  committed to the coordinator's database, after every result of the job
-  that was written. Outcomes seen before this can still be replaced by a
+  committed to the coordinator's database, after every result of the job.
+  From 1.5 its outputs are published by then, too. Outcomes seen before this can still be replaced by a
   rerun if the coordinator crashes (see
   [failure-semantics.md](failure-semantics.md)). Jobs restored from disk as
   finished are durable. A client waiting for a job should wait for

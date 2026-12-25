@@ -86,7 +86,7 @@ cmesh wait "$J"
 cmesh fetch "$J" --out transcoded
 ```
 
-After 1.4, `cmesh fetch "$J" --out transcoded --flatten` puts every file
+From 1.5, `cmesh fetch "$J" --out transcoded --flatten` puts every file
 directly in `transcoded/`.
 
 **Large files:** `--input` places the whole folder in every task's workspace,

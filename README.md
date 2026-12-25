@@ -84,7 +84,7 @@ brew install Marioiubas/tap/computemesh
 cargo install --locked computemesh
 ```
 
-Debian and Ubuntu: releases after 1.4.1 also have a `.deb`, with a systemd
+Debian and Ubuntu: releases from 1.5.0 also have a `.deb`, with a systemd
 unit for the worker. See [docs/packaging.md](docs/packaging.md).
 
 Windows: download `cmesh-<version>-x86_64-pc-windows-msvc.zip` from the

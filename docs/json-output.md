@@ -133,7 +133,7 @@ Running services only (stopped ones are finished jobs; see `status`).
 ```json
 {
   "schema": "computemesh.cli/v1", "kind": "doctor",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "checks": [{"section": "Machine", "level": "ok", "name": "cpu", "detail": "Apple M4, 10 logical CPUs"}, …]
 }
 ```
@@ -238,8 +238,8 @@ tell whether it serves.
 ## What it does not do yet
 
 - **No event stream.** Poll `status` or `job`; a `Watch` stream is planned
-  for 1.5.
-- **No HTTP API.** The versioned management API is planned for 1.5; it will
+  for 1.6.
+- **No HTTP API.** The versioned management API is planned for 1.6; it will
   reuse these shapes.
 - `fetch`, `token`, `artifacts`, `worker` and `coordinator` have no
   `--json` yet.
