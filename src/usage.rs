@@ -293,6 +293,9 @@ mod sys {
             if n < pids.len() || n >= 1 << 16 {
                 pids.truncate(n);
                 pids.retain(|&p| p > 0);
+                // Parents first, as in `/proc`: a child that ends meanwhile
+                // would otherwise count twice, also through its parent.
+                pids.sort_unstable();
                 return pids;
             }
             pids = vec![0; pids.len() * 4];

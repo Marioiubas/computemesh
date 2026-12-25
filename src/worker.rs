@@ -1741,18 +1741,31 @@ mod tests {
         assert!((150..230).contains(&b), "one after the other: {b} MiB");
     }
 
+    /// The process says itself how much CPU time it used. That includes much
+    /// system time, and how much differs a lot between machines.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn cpu_time_is_measured_also_when_nobody_waits_for_the_process() {
-        let burn = "perl -e 'use POSIX; 1 while (POSIX::times())[1] < POSIX::sysconf(POSIX::_SC_CLK_TCK()) * 1.3'";
+        let burn =
+            "perl -e '1 while (times)[0] < 1.3; @t = times; print int(1000 * ($t[0] + $t[1]))'";
+        let own = |r: &TaskResult| r.stdout_tail.trim().parse::<u64>().unwrap();
         let (idle, _, _) = used("sleep 1.2", None).await;
         assert!(idle < 300, "{idle} ms for sleeping");
-        let (cpu, _, _) = used(burn, None).await;
-        assert!((1200..2500).contains(&cpu), "{cpu} ms");
+        let (cpu, _, r) = used(burn, None).await;
+        let own_ms = own(&r);
+        assert!(
+            (own_ms - 50..own_ms + 200).contains(&cpu),
+            "{cpu} ms, but the process says {own_ms}"
+        );
         // Left behind by the shell, which ends first; the task ends with it,
-        // because it holds the output open.
-        let (cpu, _, _) = used(&format!("{burn} & true"), None).await;
-        assert!((700..2500).contains(&cpu), "in the background: {cpu} ms");
+        // because it holds the output open. The time after the last look is
+        // missing.
+        let (cpu, _, r) = used(&format!("{burn} & true"), None).await;
+        let own_ms = own(&r);
+        assert!(
+            (700..own_ms + 200).contains(&cpu),
+            "in the background: {cpu} ms, but the process says {own_ms}"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
