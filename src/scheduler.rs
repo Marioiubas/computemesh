@@ -50,6 +50,10 @@ use crate::protocol::{
 pub const NEEDS_ARTIFACTS: &str =
     "needs artifact support: no connected worker runs ComputeMesh 1.1+ with artifacts enabled";
 
+/// Blocked reason for a service when no connected worker can run replicas.
+pub const NEEDS_SERVICES: &str =
+    "needs service support: no connected worker runs ComputeMesh 1.3 or newer";
+
 /// A task is abandoned after its worker vanishes this many times. Guards
 /// against a command that reliably crashes the machine running it.
 pub const MAX_LOSSES: u32 = 5;
@@ -917,6 +921,9 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
     if spec.uses_artifacts() && !workers.iter().any(|n| n.has_feature(features::ARTIFACTS)) {
         reasons.push(NEEDS_ARTIFACTS.into());
     }
+    if spec.service.is_some() && !workers.iter().any(|n| n.has_feature(features::SERVICES)) {
+        reasons.push(NEEDS_SERVICES.into());
+    }
     if !spec.isolation.is_native() && !workers.iter().any(|n| isolation_served(n, spec)) {
         let digest = spec
             .broker
@@ -961,6 +968,9 @@ pub fn blocked_reasons(spec: &JobSpec, workers: &[&NodeInfo]) -> Vec<String> {
         }
         if spec.uses_artifacts() {
             want.push("artifact support".into());
+        }
+        if spec.service.is_some() {
+            want.push("service support".into());
         }
         if spec.gpus > 0 {
             want.push(gpu_want(spec));
@@ -3398,6 +3408,27 @@ mod tests {
             blocked_reasons(&both, &refs),
             vec!["no single connected worker has all of: 1 cpus, tag gpu, artifact support"]
         );
+        check_invariants(&s);
+    }
+
+    #[test]
+    fn a_service_waits_for_a_worker_that_runs_services_and_says_so() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, artifact_node("old", 4));
+        let (id, _) = s.submit(service(1)).unwrap();
+        assert!(s.schedule().is_empty(), "a 1.2 worker must never get it");
+        assert_eq!(s.job_blocked_reasons(id), vec![NEEDS_SERVICES.to_string()]);
+        // Combined requirements name service support too.
+        let mut tagged = service(1);
+        tagged.require_tags = vec!["gpu".into()];
+        let refs = [&node("gpu-box", 2, 0, &["gpu"]), &service_node("n", 2)];
+        assert_eq!(
+            blocked_reasons(&tagged, &refs),
+            vec!["no single connected worker has all of: 1 cpus, tag gpu, service support"]
+        );
+        s.add_worker(2, service_node("new", 1));
+        assert!(s.job_blocked_reasons(id).is_empty());
+        assert_eq!(s.schedule()[0].worker, 2);
         check_invariants(&s);
     }
 

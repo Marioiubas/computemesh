@@ -15,6 +15,11 @@ the failure semantics only change in backward-compatible ways.
   instant, the start failed at once with `database is locked`. It was meant
   to wait up to 5 seconds, and now does. Nothing was lost: starting it again
   worked.
+- **A service that waits for a 1.3 worker says so.** With only older workers
+  connected, the reason was `no single connected worker has all of: 1 cpus`.
+  It is now `needs service support: no connected worker runs ComputeMesh 1.3
+  or newer`. Such a service was never started on an older worker, and still
+  is not.
 
 ### Added
 
