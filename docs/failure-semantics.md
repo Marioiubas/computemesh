@@ -320,6 +320,8 @@ The coordinator keeps running from memory. Each failed batch is logged.
   `cmesh fetch` works.
 * A coordinator that cannot write to its state directory does not start. It
   leaves the directory as it is, so it starts normally once there is space.
+* If another program holds the database's write lock when the coordinator
+  starts, it waits up to 5 s for it. (Up to 1.6.0 it failed at once.)
 
 Up to 1.4.1 a failed write was not tried again. A job could then be reported
 `durable` although one of its results was missing, and after a restart that

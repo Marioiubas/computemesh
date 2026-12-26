@@ -43,7 +43,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -347,7 +347,11 @@ impl Storage {
         }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
             let target = i as u32 + 1;
-            let tx = self.conn.transaction()?;
+            // Immediate: a transaction that reads before it writes does not
+            // wait for a lock (the busy timeout does not apply to it).
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Re-check inside the write transaction in case another process
             // migrated concurrently.
             let v: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -588,7 +592,10 @@ impl Storage {
     }
 
     fn increment_epoch(&mut self) -> Result<u64> {
-        let tx = self.conn.transaction()?;
+        // Immediate, as in `migrate`: it waits for a lock.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cur: Option<String> = tx
             .query_row("SELECT value FROM meta WHERE key = ?1", [META_EPOCH], |r| {
                 r.get(0)
@@ -829,6 +836,29 @@ mod tests {
         s.conn
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .unwrap()
+    }
+
+    /// Another program (a backup, `sqlite3`) that holds the write lock for a
+    /// moment delays a start, it does not make it fail.
+    #[test]
+    fn a_start_waits_for_a_short_lock() {
+        let locked = |path: &std::path::Path| {
+            let c = Connection::open(path).unwrap();
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                c.execute_batch("ROLLBACK").unwrap();
+            })
+        };
+        let (_d, path) = tmp();
+        // Creates the tables, as an upgrade changes them.
+        let other = locked(&path);
+        let mut s = Storage::open(&path).unwrap();
+        other.join().unwrap();
+        let other = locked(&path);
+        assert_eq!(s.bump_epoch().unwrap(), 1);
+        other.join().unwrap();
     }
 
     fn upsert(job_id: u64, slot: u64, status: StoredStatus) -> Op {

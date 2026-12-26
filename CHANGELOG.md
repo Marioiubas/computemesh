@@ -8,6 +8,14 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A coordinator starts although its database is locked for a moment.**
+  When another program, such as `sqlite3`, held the write lock at that
+  instant, the start failed at once with `database is locked`. It was meant
+  to wait up to 5 seconds, and now does. Nothing was lost: starting it again
+  worked.
+
 ## [1.6.0] - 2026-12-26
 
 This release tells you why a queued job waits and what each task used. It
