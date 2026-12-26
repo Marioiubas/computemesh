@@ -24,6 +24,10 @@ the failure semantics only change in backward-compatible ways.
   worker reported a result at the very moment its token was revoked, the
   command said `0 worker session(s) disconnected`. The worker was
   disconnected all the same.
+- **No task directory stays behind on a worker.** A task that ended in
+  the instant it started, say because the coordinator was killed right after
+  assigning it, could leave its `workspaces/job-<J>` directory behind until
+  the worker was started again.
 
 ### Added
 

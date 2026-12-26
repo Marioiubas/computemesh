@@ -1016,11 +1016,11 @@ async fn run_workspace_task(
         };
         let (s, w, busy) = (store.clone(), ws.clone(), guard.busy.clone());
         let staged = tokio::task::spawn_blocking(move || {
-            let _busy = lock_busy(&busy);
-            stage(&s, &m, &w)
+            let _busy = enter(&busy)?;
+            stage(&s, &m, &w).map_err(io_err)
         })
         .await;
-        if let Err(e) = staged.map_err(io_err).and_then(|r| r.map_err(io_err)) {
+        if let Err(e) = staged.map_err(io_err).and_then(|r| r) {
             return (
                 fail(result, format!("failed to start: staging inputs: {e}")),
                 Some(guard),
@@ -1128,7 +1128,7 @@ async fn collect_outputs(
     task: &TaskSpec,
     ws: &Path,
     owner: &str,
-    busy: &Arc<std::sync::Mutex<()>>,
+    busy: &Busy,
 ) -> Result<(Manifest, Digest)> {
     let pats = task
         .collect
@@ -1148,7 +1148,7 @@ async fn collect_outputs(
         busy.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        let _busy = lock_busy(&busy);
+        let _busy = enter(&busy)?;
         let m = collect(&s, &w, &pats, &limits, Some(&o))?;
         let md = s.put_manifest(&m, Some(&o))?;
         Ok((m, md))
@@ -1251,7 +1251,8 @@ async fn upload_outputs(
 /// Aborting the task future does not stop blocking work it started
 /// (creating or staging the workspace, collecting outputs) or kill its
 /// processes synchronously, so the cleanup thread first waits for `busy`
-/// (held by every blocking step that writes into the workspace), retries the
+/// (held by every blocking step that writes into the workspace) and closes
+/// it, so that a step that has not started yet does nothing. It retries the
 /// removal briefly while a killed process may still finish a write, and
 /// unpins twice, the second time after any in-flight pin has landed.
 pub(crate) struct WorkspaceGuard {
@@ -1259,17 +1260,26 @@ pub(crate) struct WorkspaceGuard {
     keep: bool,
     store: BlobStore,
     owner: String,
-    busy: Arc<std::sync::Mutex<()>>,
+    busy: Busy,
     tree: Arc<std::sync::Mutex<()>>,
 }
 
+/// Held by a blocking step while it works in the workspace; `true` once the
+/// workspace is being removed.
+type Busy = Arc<std::sync::Mutex<bool>>;
+
+/// Lets a blocking step into the workspace, unless its task has ended.
+fn enter(busy: &Busy) -> std::io::Result<std::sync::MutexGuard<'_, bool>> {
+    let closed = lock_busy(busy);
+    if *closed {
+        return Err(std::io::Error::other("the task has ended"));
+    }
+    Ok(closed)
+}
+
 /// Creates an empty workspace at `w` (removing a stale one first).
-fn make_workspace(
-    w: &Path,
-    busy: &std::sync::Mutex<()>,
-    tree: &std::sync::Mutex<()>,
-) -> std::io::Result<()> {
-    let _busy = lock_busy(busy);
+fn make_workspace(w: &Path, busy: &Busy, tree: &std::sync::Mutex<()>) -> std::io::Result<()> {
+    let _busy = enter(busy)?;
     if w.exists() {
         remove_tree(w)?;
     }
@@ -1288,7 +1298,7 @@ fn make_workspace(
 
 /// Locks a workspace's `busy` mutex. A step that panicked while holding it
 /// changed nothing the cleanup cares about, so poisoning is ignored.
-fn lock_busy(busy: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+fn lock_busy<T>(busy: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     busy.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1309,8 +1319,9 @@ impl Drop for WorkspaceGuard {
         );
         std::thread::spawn(move || {
             // Blocking steps of an aborted task finish before anything is
-            // removed (they would recreate what was deleted).
-            drop(lock_busy(&busy));
+            // removed, and none starts after that (they would recreate what
+            // was deleted).
+            *lock_busy(&busy) = true;
             // A broker task's request (it holds the job's environment) and
             // result live beside the workspace. `isolation::run` removes
             // them when it finishes; an aborted, cancelled or disconnected
@@ -1541,7 +1552,7 @@ mod tests {
                             .join("job-1")
                             .join(format!("task-{}", i % 3))
                             .join(format!("lease-{lease}"));
-                        let busy: Arc<std::sync::Mutex<()>> = Arc::default();
+                        let busy = Busy::default();
                         make_workspace(&w, &busy, &tree)
                             .unwrap_or_else(|e| panic!("creating {}: {e}", w.display()));
                         drop(WorkspaceGuard {
@@ -1581,8 +1592,7 @@ mod tests {
             let ws = dir
                 .path()
                 .join(format!("workspaces/job-1/task-0/lease-{}", keep as u8));
-            let (busy, tree): (Arc<std::sync::Mutex<()>>, Arc<std::sync::Mutex<()>>) =
-                (Arc::default(), tree.clone());
+            let (busy, tree) = (Busy::default(), tree.clone());
             // Not under a changed umask: it is process-wide and would leak
             // into tests running in parallel. Any usual umask (022, 002)
             // gives 0755 or 0775, so 0700 shows the explicit chmod ran.
@@ -1634,7 +1644,7 @@ mod tests {
         let busy = guard.busy.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let step = std::thread::spawn(move || {
-            let _busy = lock_busy(&busy);
+            let _busy = enter(&busy).unwrap();
             locked_tx.send(()).unwrap();
             // The task is aborted while this step runs...
             std::thread::sleep(Duration::from_millis(200));
@@ -1649,6 +1659,69 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while std::fs::read_dir(&root).unwrap().next().is_some() {
             assert!(Instant::now() < deadline, "workspace left behind");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// What a task that uses a workspace needs, without a coordinator.
+    fn local_ctx(dir: &Path) -> Arc<TaskCtx> {
+        let local = Local {
+            store: BlobStore::open_dir(dir.join("artifacts"), StoreConfig::default()).unwrap(),
+            workspaces: dir.join("workspaces"),
+            keep: false,
+            downloads: Arc::default(),
+            tree: Arc::default(),
+            broker: None,
+        };
+        std::fs::create_dir(&local.workspaces).unwrap();
+        let data = Some(DataAccess {
+            addr: "127.0.0.1:1".into(),
+            fingerprint: String::new(),
+            token: String::new(),
+            worker_id: 1,
+            session: String::new(),
+        });
+        Arc::new(TaskCtx { local, data })
+    }
+
+    /// A task that ended before the step that creates its workspace got a
+    /// thread left the workspace behind: the cleanup found nothing to remove
+    /// or to wait for, and the step created it afterwards. A coordinator
+    /// that is killed right after it assigned tasks does that.
+    #[test]
+    fn workspace_of_a_task_aborted_at_once_is_never_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = local_ctx(dir.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // The only thread for such steps is taken.
+            let (free, taken) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || taken.recv());
+            let mut running = JoinSet::new();
+            let mut t = task("true", None);
+            t.collect = vec!["out".into()];
+            let env = InheritedEnv::default();
+            running.spawn(run_workspace_task(t, "w".into(), Some(ctx), env, None));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            running.shutdown().await;
+            // Time for the cleanup, then the step runs.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            free.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        let left = || {
+            std::fs::read_dir(dir.path().join("workspaces"))
+                .unwrap()
+                .next()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(d) = left() {
+            assert!(Instant::now() < deadline, "left behind: {d:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
