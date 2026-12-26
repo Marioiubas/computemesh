@@ -83,7 +83,8 @@ jobs:
 
   # This version together with the released ones: every mix of coordinator,
   # worker and client, and a state directory that goes to the new version and
-  # back. The released binaries are downloaded and checked by install.sh.
+  # back. install.sh downloads and checks the released binaries; 1.1.0, which
+  # cannot be downloaded, is built from its tag.
   versions:
     runs-on: ubuntu-latest
     timeout-minutes: 30

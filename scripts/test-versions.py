@@ -41,6 +41,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # The last release of every 1.x that has binaries (1.0 has none). Add each
 # new release here; `check_releases` fails if one is missing.
 RELEASES = ["1.1.0", "1.2.3", "1.3.0", "1.4.1", "1.5.1", "1.6.0"]
+# Its GitHub release is a draft, so nobody can download it.
+BUILT_FROM_TAG = {"1.1.0"}
 
 # Who needs which version for what (docs/protocol.md, features).
 ARTIFACTS, TOKENS, DEPENDENCIES, GPUS = (1, 1), (1, 2), (1, 2), (1, 2)
@@ -741,6 +743,23 @@ def download(version, cache):
     return d / "cmesh"
 
 
+def build(version, cache):
+    d, tag = cache / version, f"v{version}"
+    if not (d / "cmesh").exists():
+        git = ["git", "-C", str(ROOT)]
+        if subprocess.run([*git, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+                          stdout=subprocess.DEVNULL).returncode:
+            subprocess.run([*git, "fetch", "-q", "--depth", "1", "origin", "tag", tag], check=True)
+        with tempfile.TemporaryDirectory(prefix="cmesh-build.") as src:
+            archive = subprocess.run([*git, "archive", tag], stdout=subprocess.PIPE, check=True)
+            subprocess.run(["tar", "-x", "-C", src], input=archive.stdout, check=True)
+            subprocess.run(["cargo", "build", "--locked", "--bin", "cmesh", "--target-dir", f"{src}/target"],
+                           cwd=src, check=True)
+            d.mkdir(parents=True, exist_ok=True)
+            shutil.copy(f"{src}/target/debug/cmesh", d / "cmesh")
+    return d / "cmesh"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--new", default=ROOT / "target/debug/cmesh", type=Path)
@@ -755,7 +774,7 @@ def main():
         old = [x.split("=", 1) for x in a.old]
     else:
         check_releases()
-        old = [(v, download(v, a.cache)) for v in RELEASES]
+        old = [(v, (build if v in BUILT_FROM_TAG else download)(v, a.cache)) for v in RELEASES]
     new = Binary(a.new, "new")
     olds = []
     for version, path in old:

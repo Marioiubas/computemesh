@@ -38,8 +38,8 @@ CMESH_SOAK_JOBS=1000 CMESH_SOAK_SEED=1 cargo test --test soak -- --nocapture
 `scripts/test-versions.py` tests your build together with released versions:
 every mix of old and new coordinator, worker and client, and a state
 directory that goes to the new version and back. CI runs it on Linux. It
-downloads the releases once into `target/releases` and takes about two
-minutes:
+downloads the releases once into `target/releases` (1.1.0 is built from its
+tag) and takes about two minutes:
 
 ```bash
 cargo build --bin cmesh
