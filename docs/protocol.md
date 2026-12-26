@@ -379,7 +379,17 @@ and `JobView.blocked_reasons`. 1.1 stays on version 2: optional fields
 `TaskSpec` and `TaskResult`, `JobQuery.offset`) plus new message types that
 are only sent after `artifacts` was announced. 1.2 stays on version 2 and
 only adds optional fields (`NodeInfo.gpus`, `JobSpec.gpus`/`vram_mb`,
-`TaskSpec.gpus`, `WorkerView.busy_gpus`) and the `gpus` feature.
+`TaskSpec.gpus`, `WorkerView.busy_gpus`), new message types and the `gpus`,
+`worker_tokens` and `dependencies` features:
+
+* Per-worker tokens: the optional `WorkerView.token` and the `token_*`
+  messages, sent only after `worker_tokens` was announced. A per-worker token
+  presented to an older coordinator is simply an `invalid token`.
+* Job dependencies: `JobSpec.after`/`inputs_from` and
+  `JobView.depends_on`/`cancel_reason`, optional fields gated by the
+  `dependencies` feature. A coordinator without it would *silently* run a
+  dependent job at once, so the CLI and `Client::submit` refuse to send
+  dependencies to it rather than degrade.
 
 **Compatibility of 1.2 with 1.1/1.0**: a 1.0/1.1 worker announces no `gpus`
 feature, so a 1.2 coordinator treats it as GPU-less and never sends it a
@@ -388,17 +398,6 @@ coordinator just has its inventory ignored. A 1.2 CLI refuses `--gpus` and
 `--vram` unless the coordinator announced `gpus`, because an older
 coordinator would silently drop the fields and run the task anywhere. Jobs
 without GPUs serialise byte-for-byte as in 1.1.
-are only sent after `artifacts` was announced. Per-worker tokens (after
-1.1) stay on version 2: the optional `WorkerView.token` and the `token_*`
-messages, sent only after `worker_tokens` was announced. A per-worker token
-presented to an older coordinator is simply an `invalid token`.
-
-are only sent after `artifacts` was announced. Job dependencies (1.2)
-stay on version 2: `JobSpec.after`/`inputs_from` and
-`JobView.depends_on`/`cancel_reason` are optional fields, gated by the
-`dependencies` feature. Because a coordinator without it would *silently*
-run a dependent job at once, the CLI and `Client::submit` refuse to send
-dependencies to it rather than degrade.
 
 **Compatibility of 1.1 with 1.0.x**, for jobs without artifacts:
 
@@ -427,6 +426,9 @@ dependencies to it rather than degrade.
 * Limits in the table above may be raised but not lowered.
 * An incompatible change bumps `PROTOCOL_VERSION` and the major version
   (2.0).
+
+CI tests this promise against the last release of every 1.x since 1.1
+(`scripts/test-versions.py`).
 
 The on-disk SQLite schema is versioned separately (`PRAGMA user_version`)
 with forward-only migrations; a 1.x coordinator refuses a database written

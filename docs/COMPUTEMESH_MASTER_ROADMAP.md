@@ -147,6 +147,14 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 The wire protocol is negotiated by `features`. See
 [protocol.md](protocol.md).
 
+`scripts/test-versions.py` checks this table in CI, on Linux, with the last
+release of every 1.x since 1.1: every mix of old and new coordinator, worker
+and client, and one state directory that goes from the old version to the new
+one and back while jobs run. It does not cover jobs that run under a broker
+(only that they are refused or wait), Windows, and 1.0, which has no
+binaries. A 1.0.0 built from its tag passed the same tests on macOS on
+2026-12-26.
+
 ## Platform matrix
 
 See [platforms.md](platforms.md) for what each OS supports, what is

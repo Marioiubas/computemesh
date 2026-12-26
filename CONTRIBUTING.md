@@ -35,6 +35,20 @@ storage, also run the long version. It takes five to eight minutes:
 CMESH_SOAK_JOBS=1000 CMESH_SOAK_SEED=1 cargo test --test soak -- --nocapture
 ```
 
+`scripts/test-versions.py` tests your build together with released versions:
+every mix of old and new coordinator, worker and client, and a state
+directory that goes to the new version and back. CI runs it on Linux. It
+downloads the releases once into `target/releases` and takes about two
+minutes:
+
+```bash
+cargo build --bin cmesh
+python3 scripts/test-versions.py
+```
+
+After a release, add it to `RELEASES` in that script. CI fails if the last
+release of an earlier 1.x is missing there.
+
 ## Lint and format
 
 CI runs exactly these on Linux and macOS; please run them before opening a

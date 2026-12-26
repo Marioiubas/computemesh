@@ -27,6 +27,10 @@ the failure semantics only change in backward-compatible ways.
   and the workers are killed and frozen at random. It checks what clients
   were told, how every job ended and every byte of its outputs. `cargo test`
   runs a short version; for the long one see the top of the file.
+- `scripts/test-versions.py`: this version together with the last release of
+  every 1.x since 1.1, in every mix of coordinator, worker and client, and
+  upgrades and downgrades of one state directory. CI runs it for every
+  change.
 
 ## [1.6.0] - 2026-12-26
 

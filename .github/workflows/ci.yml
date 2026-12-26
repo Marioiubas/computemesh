@@ -81,6 +81,19 @@ jobs:
       - run: cargo build --all-targets --locked
       - run: cargo test --locked
 
+  # This version together with the released ones: every mix of coordinator,
+  # worker and client, and a state directory that goes to the new version and
+  # back. The released binaries are downloaded and checked by install.sh.
+  versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --bin cmesh
+      - run: python3 scripts/test-versions.py --cache "$RUNNER_TEMP/releases"
+
   windows-build:
     runs-on: windows-latest
     steps:
