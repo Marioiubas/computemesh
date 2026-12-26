@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-26, prepared for `v1.6.0`, which is not released yet.
+Status as of 2026-12-26, after the release of `v1.6.0`.
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -27,7 +27,7 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.4.1 | Bug fix in the coordinator: tasks stopped by a cancel that storage could not save run again after a restart (PR #43, reported in PR #42). Protocol version and database schema unchanged. | **Released 2026-12-23** (tag `v1.4.1` at `6a57577`, GitHub, crates.io), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. Upgrading from 1.4.0 repaired jobs left half-stopped by a failed cancel, and a rollback to 1.4.0 kept the results (macOS arm64). It had no independent verification round. PRs #43 and #44 merged. |
 | 1.5.0 | Bug fixes in the coordinator (state that could not be saved, two coordinators on one state directory, publishing outputs), retries on another machine, `cmesh fetch --flatten` (issue #3), `.deb` packages and a Homebrew tap (issue #5). Protocol version and database schema unchanged. | **Released 2026-12-25** (tag `v1.5.0` at `ab0993a`, GitHub, crates.io, Homebrew tap), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. An upgrade from 1.4.1 and a rollback to it kept all jobs and output (macOS arm64). It had no independent verification round. PRs #46 to #51 merged. |
 | 1.5.1 | Bug fix in the coordinator and the worker: with a full disk on the coordinator, finished tasks wait for space instead of using up their attempts (PR #54). Tested scripts for backup and restore, a dispatch latency benchmark, more storage fault tests. Protocol version and database schema unchanged. | **Released 2026-12-25** (tag `v1.5.1` at `c38fc0f`, GitHub, crates.io, Homebrew tap), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. An upgrade from 1.5.0 and a rollback to it kept all jobs and output (macOS arm64). It had no independent verification round. PRs #53 to #57 merged. |
-| 1.6.0 | `cmesh status`, `job` and `wait` say why a queued job waits (PR #59), and `cmesh job` shows the CPU time and the peak memory of each task (PR #60). Measurements only: no limits, and placement is unchanged. Protocol version and database schema unchanged. | **Prepared, not released.** Waiting for the owner's authorization to merge, tag and publish. |
+| 1.6.0 | `cmesh status`, `job` and `wait` say why a queued job waits (PR #59), and `cmesh job` shows the CPU time and the peak memory of each task (PR #60). Measurements only: no limits, and placement is unchanged. Protocol version and database schema unchanged. | **Released 2026-12-26** (tag `v1.6.0` at `abd10d5`, GitHub, crates.io, Homebrew tap), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. Upgrades from 1.5.1 and from 1.3.0 and rollbacks to them kept all jobs and output (macOS arm64). It had no independent verification round. PRs #59 to #61 merged. |
 | Later | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
 
 ## Phase 1: Alpha 001 release closure
@@ -238,8 +238,8 @@ These are for the owner. Nothing here is decided by this branch.
 9. **Done: 1.5.1 release authorization.** The owner authorized the release
    on 2026-12-25. A patch release: one main bug fix, no new options.
 
-10. **1.6.0: release authorization.** The owner asked to prepare it on
-    2026-12-26. The changes add output, so they are not a patch release. The
+10. **Done: 1.6.0 release authorization.** The owner authorized the release
+    on 2026-12-26. The changes add output, so they are not a patch release. The
     work planned for 1.6 keeps its order under [Later](#later) but has no
     release number any more, and stays behind the Phase 1 gate.
 
