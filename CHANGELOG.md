@@ -20,6 +20,10 @@ the failure semantics only change in backward-compatible ways.
   It is now `needs service support: no connected worker runs ComputeMesh 1.3
   or newer`. Such a service was never started on an older worker, and still
   is not.
+- **`cmesh token revoke` counts every worker it disconnected.** When a
+  worker reported a result at the very moment its token was revoked, the
+  command said `0 worker session(s) disconnected`. The worker was
+  disconnected all the same.
 
 ### Added
 

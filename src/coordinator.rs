@@ -928,7 +928,7 @@ async fn housekeeping(shared: Arc<Shared>) {
         let expired = shared.tokens().expired_between(last_tick_ms, now_ms);
         last_tick_ms = now_ms;
         for id in expired {
-            let n = disconnect_credential(&shared, &Credential::Token(id.clone()));
+            let n = disconnect_credential(&shared.lock(), &Credential::Token(id.clone()));
             info!(token = %id, disconnected = n, "worker token expired");
         }
         if last_flush.elapsed() >= shared.cfg.token_last_used_flush {
@@ -1201,8 +1201,7 @@ enum Role {
 /// Signals every worker session authenticated with `cred` to end (each
 /// cleans up as on any disconnect: tasks requeued per lease rules) and
 /// closes their data connections. Returns how many were signalled.
-fn disconnect_credential(shared: &Shared, cred: &Credential) -> usize {
-    let st = shared.lock();
+fn disconnect_credential(st: &State, cred: &Credential) -> usize {
     let mut n = 0;
     for (id, c) in &st.conns {
         if &c.credential == cred {
@@ -1218,6 +1217,23 @@ fn disconnect_credential(shared: &Shared, cred: &Credential) -> usize {
     n
 }
 
+/// Refuses `token` (an id, name or full token) from now on and ends its
+/// sessions. Returns its id, when it was revoked and how many sessions it
+/// had. All under the state lock: a session that gets a result checks its
+/// token under that lock and ends itself if it was revoked, so between two
+/// steps it could be gone before it was counted.
+fn revoke_token(shared: &Shared, token: &str, now: u64) -> Result<(String, u64, usize), String> {
+    let st = shared.lock();
+    let (id, revoked_ms) = {
+        let mut reg = shared.tokens();
+        let id = reg.resolve(token)?;
+        let t = reg.revoke(&id, now).expect("resolved token exists");
+        (id, t)
+    };
+    let n = disconnect_credential(&st, &Credential::Token(id.clone()));
+    Ok((id, revoked_ms, n))
+}
+
 /// Ties a data connection authenticated as `cred` to the live session of
 /// worker `worker_id`: the session secret must match and the token must be
 /// the one that session authenticated with. Returns the session's revoke
@@ -1226,9 +1242,9 @@ fn disconnect_credential(shared: &Shared, cred: &Credential) -> usize {
 /// The token was checked before this, without the state lock, so it may
 /// have been revoked since, and the revoke may already have signalled the
 /// session (before we subscribed). So subscribe first, then re-check the
-/// token under the state lock: a revoke is applied to the registry before
-/// it signals sessions (which needs the state lock), so it is either seen
-/// here or signalled to the receiver returned.
+/// token under the state lock: a revoke holds that lock while it updates the
+/// registry and signals sessions, so it is either seen here or signalled to
+/// the receiver returned.
 fn attach_data_session(
     shared: &Shared,
     cred: &Credential,
@@ -2033,19 +2049,11 @@ async fn token_request(shared: &Shared, req: Msg) -> Msg {
         Msg::TokenRevoke { token } => {
             // Fail closed: refuse the token in memory first, then end its
             // sessions, and only acknowledge once the revocation is on disk.
-            let resolved = {
-                let mut reg = shared.tokens();
-                reg.resolve(&token).map(|id| {
-                    let t = reg.revoke(&id, now).expect("resolved token exists");
-                    (id, t)
-                })
-            };
-            let (id, revoked_ms) = match resolved {
+            let (id, revoked_ms, disconnected) = match revoke_token(shared, &token, now) {
                 Ok(x) => x,
                 Err(e) => return err(e),
             };
             let cred = Credential::Token(id.clone());
-            let disconnected = disconnect_credential(shared, &cred);
             warn!(token = %id, disconnected, "worker token revoked");
             let ack = shared.persister.send_acked(vec![Op::RevokeWorkerToken {
                 id: id.clone(),
@@ -2397,12 +2405,59 @@ mod tests {
         assert!(!ok.has_changed().unwrap());
         assert!(attach_data_session(&shared, &cred, 7, "wrong").is_err());
         // The revoke runs completely before step 2 ...
-        shared.tokens().revoke(&id, 2);
-        assert_eq!(disconnect_credential(&shared, &cred), 1);
+        assert_eq!(revoke_token(&shared, &id, 2), Ok((id.clone(), 2, 1)));
         assert!(ok.has_changed().unwrap(), "an attached one is signalled");
         // ... so step 2 refuses instead of attaching to a missed signal.
         let e = attach_data_session(&shared, &cred, 7, "s3cret").unwrap_err();
         assert!(e.contains("revoked"), "{e}");
+    }
+
+    /// A result that arrived just as the token was revoked ended the session
+    /// before it was counted, and the revoke said that it had disconnected 0
+    /// workers.
+    #[tokio::test]
+    async fn revoke_counts_a_session_that_notices_it_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = Coordinator::bind("127.0.0.1:0", CoordinatorConfig::new(tmp.path()))
+            .await
+            .unwrap();
+        let shared = c.shared.clone();
+        for round in 0..300 {
+            let new = tokens::generate(None, 1, None);
+            let id = new.record.id.clone();
+            shared.tokens().insert(new.record).unwrap();
+            let cred = Credential::Token(id.clone());
+            let now = Instant::now();
+            shared.lock().conns.insert(
+                7,
+                Conn {
+                    tx: mpsc::unbounded_channel().0,
+                    kill: Arc::new(Notify::new()),
+                    addr: "127.0.0.1:1".parse().unwrap(),
+                    connected: now,
+                    last_seen: now,
+                    session: "s3cret".into(),
+                    credential: cred.clone(),
+                    revoked: watch::channel(()).0,
+                },
+            );
+            // What a session does for every result.
+            let s = shared.clone();
+            let (up_tx, up) = std::sync::mpsc::channel();
+            let session = std::thread::spawn(move || loop {
+                let mut st = s.lock();
+                if !s.tokens().still_valid(&cred, 2) {
+                    st.conns.remove(&7);
+                    return;
+                }
+                drop(st);
+                let _ = up_tx.send(());
+            });
+            up.recv().unwrap();
+            let (_, _, disconnected) = revoke_token(&shared, &id, 2).unwrap();
+            assert_eq!(disconnected, 1, "round {round}");
+            session.join().unwrap();
+        }
     }
 
     #[test]
