@@ -16,6 +16,13 @@ the failure semantics only change in backward-compatible ways.
   to wait up to 5 seconds, and now does. Nothing was lost: starting it again
   worked.
 
+### Added
+
+- `tests/soak.rs`: hundreds of jobs of different kinds while the coordinator
+  and the workers are killed and frozen at random. It checks what clients
+  were told, how every job ended and every byte of its outputs. `cargo test`
+  runs a short version; for the long one see the top of the file.
+
 ## [1.6.0] - 2026-12-26
 
 This release tells you why a queued job waits and what each task used. It

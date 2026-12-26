@@ -27,6 +27,14 @@ The end-to-end tests in `tests/mesh.rs` start real coordinators and workers
 over TLS on localhost and run real processes; they take a few seconds.
 `CMESH_LOG=debug` turns on logs when you run the binary.
 
+`tests/soak.rs` kills and freezes the coordinator and the workers at random
+while many jobs run. After a change to the coordinator, the worker or
+storage, also run the long version. It takes five to eight minutes:
+
+```bash
+CMESH_SOAK_JOBS=1000 CMESH_SOAK_SEED=1 cargo test --test soak -- --nocapture
+```
+
 ## Lint and format
 
 CI runs exactly these on Linux and macOS; please run them before opening a
