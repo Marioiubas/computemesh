@@ -133,7 +133,7 @@ Running services only (stopped ones are finished jobs; see `status`).
 ```json
 {
   "schema": "computemesh.cli/v1", "kind": "doctor",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "checks": [{"section": "Machine", "level": "ok", "name": "cpu", "detail": "Apple M4, 10 logical CPUs"}, …]
 }
 ```
@@ -219,8 +219,8 @@ tell whether it serves.
 | `worker` | string \| null | Worker of the current or last attempt |
 | `exit_code` | integer \| null | Of the last finished attempt; null if it never exited (spawn failure, timeout, killed) |
 | `duration_ms` | integer \| null | Of the last finished attempt |
-| `cpu_ms` | integer \| null | CPU time of the last finished attempt, all its processes together. Null if unknown: older workers, broker tasks, a process that never started. See [what a task used](platforms.md#what-a-task-used) |
-| `peak_mem_mb` | integer \| null | The most memory, in MiB, that all processes of the last finished attempt held at one time. Null if unknown, which includes tasks too short to be looked at |
+| `cpu_ms` | integer \| null | CPU time of the last finished attempt, all its processes together. Null if unknown: a worker or coordinator older than 1.6, broker tasks, a process that never started. See [what a task used](platforms.md#what-a-task-used). From 1.6 |
+| `peak_mem_mb` | integer \| null | The most memory, in MiB, that all processes of the last finished attempt held at one time. Null if unknown, which includes tasks too short to be looked at. From 1.6 |
 | `error` | string \| null | Why the last attempt could not run |
 | `stdout_tail`, `stderr_tail` | string \| null | The last few KiB of output; null unless `--output` was given |
 | `replica` | string \| null | Services: `starting`, `ready` or `unhealthy` |
@@ -242,8 +242,8 @@ tell whether it serves.
 ## What it does not do yet
 
 - **No event stream.** Poll `status` or `job`; a `Watch` stream is planned
-  for 1.6.
-- **No HTTP API.** The versioned management API is planned for 1.6; it will
-  reuse these shapes.
+  for a later release.
+- **No HTTP API.** The versioned management API is planned for a later
+  release; it will reuse these shapes.
 - `fetch`, `token`, `artifacts`, `worker` and `coordinator` have no
   `--json` yet.

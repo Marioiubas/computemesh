@@ -29,6 +29,7 @@ follows the code. §11 lists the disagreements.
 | `1.3u` | 1.3, unreleased when this was written; released as 1.3.0 |
 | `1.4` | 1.4 |
 | `1.5` | 1.5 |
+| `1.6` | 1.6 |
 
 ---
 
@@ -369,7 +370,7 @@ failed).
 | `stderr_tail` | string | 1.0 | Same as `stdout_tail` |
 | `error` | string? | 1.0 | At most 1 KiB. For example `"timed out after 600s"`, `"timed out after 600s (fetching inputs)"`, `"failed to start: …"`, `"terminated by signal"`, `"cancelled"`, `"collecting outputs: …"`, `"outputs rejected: …"`, `"health check failed N times in a row (…); restarting"` |
 | `outputs` | Digest? | 1.1 | Output manifest. Meaningful only in an accepted, successful result |
-| `usage` | TaskUsage? | next | What the task used, as measured by its worker: `cpu_ms` (u64?) and `peak_mem_mb` (u64?). Omitted when unknown. Never used for placement |
+| `usage` | TaskUsage? | 1.6 | What the task used, as measured by its worker: `cpu_ms` (u64?) and `peak_mem_mb` (u64?). Omitted when unknown. Never used for placement |
 
 ### 3.6 Views returned to admin clients
 
@@ -837,13 +838,13 @@ exits 0.
 
 **Not survived.** These restart all affected replicas: a coordinator
 restart, a worker restart or a dropped connection. Reattach is planned for
-1.6. Ports also change on every restart.
+a later release. Ports also change on every restart.
 
 **Port allocation can race.** Another program can take the port before
 the replica binds it. The replica then fails and restarts on a new port.
 
 **No load balancer.** Clients pick an endpoint themselves (load balancing
-is planned for 1.7).
+is planned for a later release).
 
 **Endpoint exposure.** Endpoints are open to anyone who can reach the
 worker. The endpoint host is the worker's IP as the coordinator sees it,
@@ -861,7 +862,7 @@ It expands to:
 - `require_tags: ["llama.cpp"]` (1.3), so replicas only go to workers that
   found `llama-server` on their `PATH`.
 
-`vllm` and `mlx` give the error "planned for 1.6". Runtime adapters are
+`vllm` and `mlx` give the error "planned for a later release". Runtime adapters are
 Rust code in `src/runtime.rs`, so there is no external plugin point.
 
 ---
@@ -1171,8 +1172,8 @@ The server's side of the contract:
 ## 10. Not available yet
 
 The release numbers here are quoted from planning documents written before
-1.4.0. That release and 1.5.0 took their numbers for smaller changes, so the
-planned work moved up by two: read 1.4 as 1.6, and 1.5 as 1.7.
+1.4.0. Releases 1.4 to 1.6 took their numbers for smaller changes, so read
+them as an order only: 1.4 comes before 1.5. Neither has a release number yet.
 
 | Missing | Status in the docs |
 |---|---|

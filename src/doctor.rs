@@ -205,7 +205,10 @@ impl Report {
                             r.program
                         )
                     } else {
-                        format!("`{}` not on PATH (adapter planned for 1.6)", r.program)
+                        format!(
+                            "`{}` not on PATH (adapter planned for a later release)",
+                            r.program
+                        )
                     },
                 ),
             }

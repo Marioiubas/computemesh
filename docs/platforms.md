@@ -136,7 +136,8 @@ Under the broker, the following limits are **enforced**:
 The worker measures each native task, and `cmesh job` shows the result:
 `cpu` is the CPU time of all its processes, `mem` the most memory they held
 together at one time. Use them to choose `--cpus` and `--mem`. They limit
-nothing, and the scheduler does not read them.
+nothing, and the scheduler does not read them. The worker, the coordinator
+and the client must all be 1.6 or newer.
 
 | | Linux and macOS | Windows |
 |---|---|---|

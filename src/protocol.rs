@@ -682,7 +682,8 @@ pub struct TaskResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<bool>,
     /// 1.6: what the task's processes used, as its worker measured it.
-    /// `None` from older workers, for broker tasks, and when unknown.
+    /// `None` from older workers and coordinators, for broker tasks, and when
+    /// unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TaskUsage>,
 }

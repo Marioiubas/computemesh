@@ -8,7 +8,19 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-26
+
+This release tells you why a queued job waits and what each task used. It
+changes no behaviour: which task runs where, and when, is as before. Upgrade
+in any order, but both additions need the new version on more than one
+machine, see below. The wire protocol version and the database schema are the
+same and the `--json` output only gains fields, so it works with 1.3 to 1.5.1
+machines, and a coordinator can go back to 1.5.1. Work that was planned for
+1.6 until now (vLLM and MLX runtimes, reattach, the HTTP API) is planned for
+a later release.
+
 ### Added
+
 - **A queued job says why it waits.** Until now `cmesh status`, `cmesh job`
   and `cmesh wait` gave a reason only when no connected worker could ever run
   a job. A job that waited for busy machines said nothing. Now a `queued: …`
@@ -16,7 +28,7 @@ the failure semantics only change in backward-compatible ways.
   free on one machine when a task needs several, reserved memory or GPUs,
   services that hold what it needs, a retry waiting for another machine, and
   which older jobs are served first. Which task runs where and when is
-  unchanged. Needs a coordinator with this version.
+  unchanged. Needs 1.6 on the coordinator and the client.
 - `wait_reasons` in the `--json` output (jobs and services) and in the
   protocol's `JobView`. It is a new optional field: `state` and
   `blocked_reasons` mean what they did, so a waiting job is still `pending`,
@@ -25,9 +37,9 @@ the failure semantics only change in backward-compatible ways.
   all its processes held at one time, for example `cpu 3.2s  mem 315 MiB`.
   `--cpus` and `--mem` are reservations that nothing checks, so until now
   there was no way to see whether they fit. These are measurements only:
-  nothing is limited, and which task runs where is unchanged. Needs a worker
-  and a client with this version. Not for broker tasks. What the numbers
-  cover: [platforms.md](docs/platforms.md#what-a-task-used).
+  nothing is limited, and which task runs where is unchanged. Needs 1.6 on
+  the worker, the coordinator and the client. Not for broker tasks. What the
+  numbers cover: [platforms.md](docs/platforms.md#what-a-task-used).
 - `cpu_ms` and `peak_mem_mb` in the `--json` output of tasks, and an optional
   `usage` in the protocol's `TaskResult`.
 

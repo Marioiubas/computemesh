@@ -265,7 +265,7 @@ port, no workspace, inputs not fetched or staged, a failed spawn, a broker
 started, so results of older workers are counted as before, and an older
 coordinator ignores the field. A service replica's attempt with
 `started: false` is retried but is not counted in `restarts`.
-Later versions may add `usage` (omitted when unknown): what the task's
+From 1.6, `usage` (omitted when unknown): what the task's
 processes used, as `cpu_ms` and `peak_mem_mb`, each optional. See
 [platforms.md](platforms.md#what-a-task-used).
 
