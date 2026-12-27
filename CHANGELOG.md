@@ -8,6 +8,14 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-27
+
+A patch release with one bug fix. It is in the worker, so upgrade the
+workers; the coordinator and the clients can follow whenever you like. The
+wire protocol version, the database schema and the fields of the `--json`
+output are the same, so it works with 1.3 to 1.6.1 machines, and a
+coordinator can go back to 1.6.1.
+
 ### Fixed
 
 - **A task that is stopped keeps what it printed.** The output of a task
@@ -17,7 +25,9 @@ the failure semantics only change in backward-compatible ways.
   for a cancelled task (`cmesh job <id> --output`) and for a service replica
   that is restarted because its health check failed. A program that holds
   its output back until it ends, such as Python without `-u`, still loses
-  what it had not written yet. Needs the new version on the worker only.
+  what it had not written yet. Needs 1.6.2 on the worker only. A 1.6.2
+  coordinator also counts the output of cancelled tasks toward the 64 MiB a
+  job may store.
 
 ## [1.6.1] - 2026-12-27
 

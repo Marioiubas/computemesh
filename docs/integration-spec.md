@@ -366,7 +366,7 @@ failed).
 | `success` | bool | 1.0 | |
 | `exit_code` | i32? | 1.0 | Null on timeout, signal, abort, or failure to start |
 | `duration_ms` | u64 | 1.0 | |
-| `stdout_tail` | string | 1.0 | The **last 8 KiB**, lossy UTF-8. Kept by the coordinator. Once a job has stored 64 MiB of output, later results keep only 256 bytes. Up to 1.6.1 a worker sent it empty for a task that timed out, was cancelled or failed its health check |
+| `stdout_tail` | string | 1.0 | The **last 8 KiB**, lossy UTF-8. Kept by the coordinator. Once a job has stored 64 MiB of output, later results keep only 256 bytes. Before 1.6.2 a worker sent it empty for a task that timed out, was cancelled or failed its health check |
 | `stderr_tail` | string | 1.0 | Same as `stdout_tail` |
 | `error` | string? | 1.0 | At most 1 KiB. For example `"timed out after 600s"`, `"timed out after 600s (fetching inputs)"`, `"failed to start: …"`, `"terminated by signal"`, `"cancelled"`, `"collecting outputs: …"`, `"outputs rejected: …"`, `"health check failed N times in a row (…); restarting"` |
 | `outputs` | Digest? | 1.1 | Output manifest. Meaningful only in an accepted, successful result |
