@@ -1844,9 +1844,22 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn a_task_that_is_killed_was_measured() {
-        let (_, mem, r) = used(&hold(150, 60.0), Some(1)).await;
-        assert!(r.error.unwrap().contains("timed out"));
-        assert!((150..230).contains(&mem.unwrap()), "{mem:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let has_it = dir.path().join("has_it");
+        let hold = format!(
+            "perl -e '$n = 150 << 20; $x = \"a\" x $n; mkdir $ARGV[0]; sleep 60' '{}'",
+            has_it.display()
+        );
+        // On a busy machine a second can be too short to get the memory.
+        for timeout in [1, 5, 25] {
+            let (_, mem, r) = used(&hold, Some(timeout)).await;
+            assert!(r.error.unwrap().contains("timed out"));
+            if has_it.exists() {
+                assert!((150..230).contains(&mem.unwrap()), "{mem:?}");
+                return;
+            }
+        }
+        panic!("the process never had its memory");
     }
 
     /// The exit code, and nothing left over: measuring must not take the
