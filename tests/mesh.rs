@@ -399,6 +399,74 @@ async fn cancel_kills_running_processes() {
     assert!(!marker.exists(), "cancelled task kept running");
 }
 
+/// Waits until the job's only task has a stored result.
+async fn stored_result(c: &mut Client, id: JobId) -> computemesh::protocol::TaskResult {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
+        if let Some(r) = &tasks[0].last {
+            return r.clone();
+        }
+        assert!(Instant::now() < deadline, "no result: {tasks:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_tasks_keep_what_they_printed() {
+    let m = coordinator(Duration::from_secs(5)).await;
+    let _w = spawn_worker(&m, node("w", 4, &[]));
+    let mut c = client(&m).await;
+    wait_for_workers(&mut c, 1).await;
+
+    // Cancelled.
+    let marker = m.dir.join("printed");
+    let cmd = format!(
+        "echo step 1; echo careful >&2; sleep 0.5; touch {}; sleep 60",
+        marker.display()
+    );
+    let (cancelled, _) = c.submit(job(&cmd, 1)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "the task did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    c.cancel(cancelled).await.unwrap();
+    let r = stored_result(&mut c, cancelled).await;
+    assert_eq!(r.error.as_deref(), Some("cancelled"));
+    assert_eq!(
+        (&*r.stdout_tail, &*r.stderr_tail),
+        ("step 1\n", "careful\n")
+    );
+
+    // Out of time.
+    let mut j = job("echo step 1; echo careful >&2; sleep 60", 1);
+    j.timeout_secs = Some(3);
+    j.max_attempts = 1;
+    let (late, _) = c.submit(j).await.unwrap();
+    let r = stored_result(&mut c, late).await;
+    assert_eq!(r.error.as_deref(), Some("timed out after 3s"));
+    assert_eq!(
+        (&*r.stdout_tail, &*r.stderr_tail),
+        ("step 1\n", "careful\n")
+    );
+
+    // A service replica whose health check fails.
+    let check = computemesh::protocol::HealthCheck {
+        failure_threshold: 2,
+        ..exec_check("false".into(), 1)
+    };
+    let (sick, _) = c
+        .submit(service("echo serving; exec sleep 60", 1, Some(check)))
+        .await
+        .unwrap();
+    let r = stored_result(&mut c, sick).await;
+    let err = r.error.as_deref().unwrap_or_default();
+    assert!(err.contains("health check failed"), "{r:?}");
+    assert_eq!(r.stdout_tail, "serving\n");
+    c.cancel(sick).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_reservations_limit_concurrency() {
     let m = coordinator(Duration::from_secs(5)).await;

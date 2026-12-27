@@ -29,6 +29,10 @@ use crate::util::AbortOnDrop;
 /// Bytes of stdout/stderr kept per task (the tail is what you want when a
 /// render or test run fails).
 pub const OUTPUT_TAIL: usize = 8 * 1024;
+/// How long to read on for what a killed task had printed. Its processes are
+/// gone by then, so the streams end at once, unless one that left the task's
+/// process tree still holds them open.
+const DRAIN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -483,7 +487,7 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
     // guard then kills the child processes, so a lost connection never leaves
     // orphans running work the coordinator has already handed to someone else.
     let mut running: JoinSet<(TaskResult, Option<WorkspaceGuard>)> = JoinSet::new();
-    let mut handles: HashMap<(JobId, usize, Lease), (AbortHandle, TaskSpec)> = HashMap::new();
+    let mut handles: HashMap<(JobId, usize, Lease), Running> = HashMap::new();
     let mut heartbeat = tokio::time::interval(cfg.heartbeat);
     let name = cfg.info.name.clone();
     let mut last_inbound = Instant::now();
@@ -524,6 +528,11 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                         }
                         None => (None, None),
                     };
+                    let output = Arc::new(Output::default());
+                    let ctl = Control {
+                        kill: kill_rx,
+                        output: output.clone(),
+                    };
                     let run: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>> =
                         if task.uses_workspace() {
                             Box::pin(run_workspace_task(
@@ -531,12 +540,12 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                                 name.clone(),
                                 ctx.clone(),
                                 cfg.inherit_env.clone(),
-                                kill_rx,
+                                ctl,
                             ))
                         } else {
                             let (t, n, e) = (task.clone(), name.clone(), cfg.inherit_env.clone());
                             Box::pin(async move {
-                                (run_task_killable(t, n, &e, kill_rx).await, None)
+                                (run_task_killable(t, n, &e, ctl).await, None)
                             })
                         };
                     let h = match (svc, kill_tx) {
@@ -551,16 +560,22 @@ async fn session(cfg: &WorkerConfig, local: Option<&Local>) -> Result<SessionEnd
                         )),
                         _ => running.spawn(run),
                     };
-                    handles.insert(key, (h, task));
+                    let r = Running {
+                        abort: h,
+                        task,
+                        output,
+                    };
+                    handles.insert(key, r);
                 }
                 Some(Msg::Abort { job, slot, lease }) => {
                     // Kill the process tree and report it, so the coordinator
                     // can release the task's reserved slots and memory.
-                    if let Some((h, task)) = handles.remove(&(job, slot, lease)) {
-                        h.abort();
-                        info!(job, index = task.index, "task aborted (job cancelled)");
-                        let mut r = TaskResult::for_task(&task, name.clone());
+                    if let Some(t) = handles.remove(&(job, slot, lease)) {
+                        t.abort.abort();
+                        info!(job, index = t.task.index, "task aborted (job cancelled)");
+                        let mut r = TaskResult::for_task(&t.task, name.clone());
                         r.error = Some("cancelled".into());
+                        t.output.fill(&mut r);
                         if out_tx.send(Msg::TaskDone { result: r }).is_err() {
                             break;
                         }
@@ -651,26 +666,68 @@ pub(crate) fn shell(command: &str) -> Command {
     }
 }
 
-/// Reads a stream to the end, keeping only the last `OUTPUT_TAIL` bytes so a
-/// chatty task can't exhaust the worker's memory.
-async fn read_tail<R: AsyncRead + Unpin>(mut r: R) -> String {
-    let mut keep: Vec<u8> = Vec::new();
+/// The end of one output stream of a running task: only the last
+/// `OUTPUT_TAIL` bytes count, so a chatty task can't exhaust the worker's
+/// memory.
+#[derive(Default)]
+struct Tail(std::sync::Mutex<Vec<u8>>);
+
+impl Tail {
+    fn push(&self, bytes: &[u8]) {
+        let mut keep = lock_busy(&self.0);
+        keep.extend_from_slice(bytes);
+        if keep.len() > OUTPUT_TAIL * 2 {
+            let cut = keep.len() - OUTPUT_TAIL;
+            keep.drain(..cut);
+        }
+    }
+
+    fn text(&self) -> String {
+        let keep = lock_busy(&self.0);
+        String::from_utf8_lossy(&keep[keep.len().saturating_sub(OUTPUT_TAIL)..]).into_owned()
+    }
+}
+
+/// What a running task has printed so far. Shared with whoever may have to
+/// report the task without its process ending by itself (a cancel).
+#[derive(Default)]
+pub(crate) struct Output {
+    stdout: Tail,
+    stderr: Tail,
+}
+
+impl Output {
+    fn fill(&self, r: &mut TaskResult) {
+        r.stdout_tail = self.stdout.text();
+        r.stderr_tail = self.stderr.text();
+    }
+}
+
+/// A task this session runs, for reporting it when it is cancelled.
+struct Running {
+    abort: AbortHandle,
+    task: TaskSpec,
+    output: Arc<Output>,
+}
+
+/// How a running task is watched and ended from outside.
+#[derive(Default)]
+pub(crate) struct Control {
+    /// Ends the task when it fires; the message becomes the result's error.
+    pub(crate) kill: Option<tokio::sync::oneshot::Receiver<String>>,
+    pub(crate) output: Arc<Output>,
+}
+
+/// Reads a stream to its end into `tail`. Dropping the future loses nothing:
+/// what was read is in `tail`, and another call reads on from there.
+async fn read_tail<R: AsyncRead + Unpin>(r: &mut R, tail: &Tail) {
     let mut buf = [0u8; 8192];
     loop {
         match r.read(&mut buf).await {
             Ok(0) | Err(_) => break,
-            Ok(n) => {
-                keep.extend_from_slice(&buf[..n]);
-                if keep.len() > OUTPUT_TAIL * 2 {
-                    keep.drain(..keep.len() - OUTPUT_TAIL);
-                }
-            }
+            Ok(n) => tail.push(&buf[..n]),
         }
     }
-    if keep.len() > OUTPUT_TAIL {
-        keep.drain(..keep.len() - OUTPUT_TAIL);
-    }
-    String::from_utf8_lossy(&keep).into_owned()
 }
 
 /// Sets a task's environment: the worker's own environment **minus every
@@ -721,21 +778,21 @@ pub(crate) fn apply_task_env(cmd: &mut Command, task: &TaskSpec, inherit: &Inher
 }
 
 pub async fn run_task(task: TaskSpec, worker: String) -> TaskResult {
-    run_task_killable(task, worker, &InheritedEnv::default(), None).await
+    run_task_killable(task, worker, &InheritedEnv::default(), Control::default()).await
 }
 
-/// [`run_task`] that also ends when `kill` fires (a service replica whose
-/// health check failed); the message becomes the result's error.
+/// [`run_task`] that also ends when `ctl` says so (a service replica whose
+/// health check failed).
 pub(crate) async fn run_task_killable(
     task: TaskSpec,
     worker: String,
     inherit: &InheritedEnv,
-    kill: Option<tokio::sync::oneshot::Receiver<String>>,
+    ctl: Control,
 ) -> TaskResult {
     let deadline = task
         .timeout_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
-    run_process(&task, worker, None, inherit, deadline, kill).await
+    run_process(&task, worker, None, inherit, deadline, ctl).await
 }
 
 /// Runs the task's command, in `cwd` if given (else the job's `cwd`),
@@ -746,7 +803,7 @@ async fn run_process(
     cwd: Option<&Path>,
     inherit: &InheritedEnv,
     deadline: Option<Instant>,
-    kill: Option<tokio::sync::oneshot::Receiver<String>>,
+    ctl: Control,
 ) -> TaskResult {
     let mut cmd = shell(&task.command);
     apply_task_env(&mut cmd, task, inherit);
@@ -755,19 +812,19 @@ async fn run_process(
     } else if let Some(dir) = &task.cwd {
         cmd.current_dir(dir);
     }
-    run_command(cmd, task, worker, deadline, kill).await
+    run_command(cmd, task, worker, deadline, ctl).await
 }
 
 /// Runs `cmd` for `task` in its own process group (Unix) or Job Object
 /// (Windows), keeping the tails of its output, and kills the whole tree at
-/// `deadline` or when `kill` fires (1.3: shared by the native and broker
+/// `deadline` or when `ctl` says so (1.3: shared by the native and broker
 /// backends).
 pub(crate) async fn run_command(
     mut cmd: Command,
     task: &TaskSpec,
     worker: String,
     deadline: Option<Instant>,
-    kill: Option<tokio::sync::oneshot::Receiver<String>>,
+    ctl: Control,
 ) -> TaskResult {
     let start = Instant::now();
     // Not started until the process is (and, on Windows, confined).
@@ -826,8 +883,9 @@ pub(crate) async fn run_command(
     // The process exists and (on Windows) is confined and resumed: from
     // here on the attempt ran, however it ends.
     result.started = Some(true);
-    let stdout = child.stdout.take().expect("piped");
-    let stderr = child.stderr.take().expect("piped");
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let Control { kill, output } = ctl;
 
     let work = async {
         let status = async {
@@ -835,7 +893,12 @@ pub(crate) async fn run_command(
             meter.exited().await;
             child.wait().await
         };
-        tokio::join!(status, read_tail(stdout), read_tail(stderr))
+        let (status, (), ()) = tokio::join!(
+            status,
+            read_tail(&mut stdout, &output.stdout),
+            read_tail(&mut stderr, &output.stderr)
+        );
+        status
     };
     let timed_out = async {
         match deadline {
@@ -872,10 +935,8 @@ pub(crate) async fn run_command(
         result.usage = group.job.as_ref().and_then(crate::winjob::Job::usage);
     }
     match outcome {
-        Ok((status, out, err)) => {
+        Ok(status) => {
             group.disarm();
-            result.stdout_tail = out;
-            result.stderr_tail = err;
             match status {
                 Ok(s) => {
                     result.exit_code = s.code();
@@ -891,8 +952,17 @@ pub(crate) async fn run_command(
             drop(group);
             let _ = child.kill().await;
             result.error = Some(why);
+            // What it printed last may still be in the pipes.
+            let rest = async {
+                tokio::join!(
+                    read_tail(&mut stdout, &output.stdout),
+                    read_tail(&mut stderr, &output.stderr)
+                )
+            };
+            let _ = tokio::time::timeout(DRAIN, rest).await;
         }
     }
+    output.fill(&mut result);
     result.duration_ms = start.elapsed().as_millis() as u64;
     result
 }
@@ -908,7 +978,7 @@ async fn run_workspace_task(
     worker: String,
     ctx: Option<Arc<TaskCtx>>,
     inherit: InheritedEnv,
-    kill: Option<tokio::sync::oneshot::Receiver<String>>,
+    ctl: Control,
 ) -> (TaskResult, Option<WorkspaceGuard>) {
     let start = Instant::now();
     let deadline = task.timeout_secs.map(|s| start + Duration::from_secs(s));
@@ -1030,12 +1100,14 @@ async fn run_workspace_task(
 
     result = match task.isolation {
         crate::isolation::Isolation::Native => {
-            run_process(&task, worker, Some(&ws), &inherit, deadline, kill).await
+            run_process(&task, worker, Some(&ws), &inherit, deadline, ctl).await
         }
         // Never run in a weaker tier than asked (1.3).
         crate::isolation::Isolation::Broker => match &ctx.local.broker {
             #[cfg(unix)]
-            Some(bin) => crate::isolation::run(&task, worker, &ws, deadline, bin).await,
+            Some(bin) => {
+                crate::isolation::run_watched(&task, worker, &ws, deadline, bin, ctl.output).await
+            }
             #[cfg(not(unix))]
             Some(_) => fail(
                 TaskResult::for_task(&task, worker).not_started(),
@@ -1705,7 +1777,13 @@ mod tests {
             let mut t = task("true", None);
             t.collect = vec!["out".into()];
             let env = InheritedEnv::default();
-            running.spawn(run_workspace_task(t, "w".into(), Some(ctx), env, None));
+            running.spawn(run_workspace_task(
+                t,
+                "w".into(),
+                Some(ctx),
+                env,
+                Control::default(),
+            ));
             tokio::time::sleep(Duration::from_millis(50)).await;
             running.shutdown().await;
             // Time for the cleanup, then the step runs.
@@ -1936,6 +2014,75 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_timed_out_task_keeps_its_output() {
+        let cmd = "yes abcdefgh | head -c 200000; echo END; echo oops >&2; sleep 30";
+        let r = run_task(task(cmd, Some(3)), "w".into()).await;
+        assert_eq!(r.error.as_deref(), Some("timed out after 3s"));
+        assert_eq!((r.success, r.exit_code), (false, None));
+        assert!(r.stdout_tail.len() <= OUTPUT_TAIL);
+        assert!(r.stdout_tail.ends_with("END\n"));
+        assert_eq!(r.stderr_tail, "oops\n");
+
+        // Also when it closed its streams long before.
+        let cmd = "echo out; echo err >&2; exec >&- 2>&-; sleep 30";
+        let r = run_task(task(cmd, Some(3)), "w".into()).await;
+        assert_eq!(r.error.as_deref(), Some("timed out after 3s"));
+        assert_eq!((&*r.stdout_tail, &*r.stderr_tail), ("out\n", "err\n"));
+    }
+
+    /// The worker has usually read nothing yet when this task is killed: the
+    /// only thread is busy until the task has printed. Several times, as it
+    /// is up to chance whether the worker looks at the output or the kill
+    /// first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_still_in_the_pipe_of_a_killed_task_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            let printed = tmp.path().join(format!("printed-{i}"));
+            let cmd = format!(
+                "echo last; echo words >&2; touch {}; sleep 30",
+                printed.display()
+            );
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let ctl = Control {
+                kill: Some(rx),
+                ..Default::default()
+            };
+            let env = InheritedEnv::default();
+            let (r, ()) = tokio::join!(
+                run_task_killable(task(&cmd, None), "w".into(), &env, ctl),
+                async {
+                    let t0 = Instant::now();
+                    while !printed.exists() {
+                        assert!(t0.elapsed() < Duration::from_secs(30));
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    tx.send("health check failed".into()).unwrap();
+                }
+            );
+            assert_eq!(r.error.as_deref(), Some("health check failed"));
+            assert_eq!((&*r.stdout_tail, &*r.stderr_tail), ("last\n", "words\n"));
+        }
+    }
+
+    /// A process that left the task's process group survives the kill and
+    /// holds the streams open; the result does not wait for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_that_escaped_does_not_hold_up_the_result() {
+        let cmd = "echo out; python3 -c 'import os,time; os.setsid(); \
+                   print(\"away\", flush=True); time.sleep(15)' & sleep 30";
+        let t0 = Instant::now();
+        let r = run_task(task(cmd, Some(3)), "w".into()).await;
+        let took = t0.elapsed();
+        assert_eq!(r.error.as_deref(), Some("timed out after 3s"));
+        assert!(r.stdout_tail.starts_with("out\n"), "{r:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn output_is_truncated_to_tail() {
         let r = run_task(
             task("yes abcdefgh | head -c 200000; echo END", None),
@@ -1987,10 +2134,13 @@ mod tests {
     #[tokio::test]
     async fn windows_timeout_kills_task() {
         let t0 = Instant::now();
-        let r = run_task(task("ping -n 30 127.0.0.1 >nul", Some(1)), "w".into()).await;
+        let cmd = "echo before& echo oops 1>&2& ping -n 30 127.0.0.1 >nul";
+        let r = run_task(task(cmd, Some(3)), "w".into()).await;
         assert!(!r.success);
+        assert_eq!(r.stdout_tail.trim(), "before");
+        assert_eq!(r.stderr_tail.trim(), "oops");
         assert!(r.error.unwrap().contains("timed out"));
-        assert!(t0.elapsed() < Duration::from_secs(10));
+        assert!(t0.elapsed() < Duration::from_secs(12));
     }
 
     const ENV_CHILD: &str = "CMESH_TEST_ENV_SCRUB_CHILD";
@@ -2021,7 +2171,7 @@ mod tests {
             Ok(names) => InheritedEnv::only(names.split(',').map(String::from).collect()).unwrap(),
             Err(_) => InheritedEnv::default(),
         };
-        let r = run_task_killable(t, "w".into(), &inherit, None).await;
+        let r = run_task_killable(t, "w".into(), &inherit, Control::default()).await;
         assert!(r.success, "{r:?}");
         print!("BEGIN-ENV\n{}\nEND-ENV", r.stdout_tail);
     }

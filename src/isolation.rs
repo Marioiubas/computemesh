@@ -466,6 +466,19 @@ pub async fn run(
     deadline: Option<std::time::Instant>,
     bin: &Path,
 ) -> TaskResult {
+    run_watched(task, worker, ws, deadline, bin, Default::default()).await
+}
+
+/// [`run`], sharing what the task prints while it runs.
+#[cfg(unix)]
+pub(crate) async fn run_watched(
+    task: &TaskSpec,
+    worker: String,
+    ws: &Path,
+    deadline: Option<std::time::Instant>,
+    bin: &Path,
+    output: std::sync::Arc<crate::worker::Output>,
+) -> TaskResult {
     let fail = |msg: String| {
         let mut r = TaskResult::for_task(task, worker.clone()).not_started();
         r.error = Some(msg);
@@ -508,7 +521,11 @@ pub async fn run(
             cmd.env_remove(&k);
         }
     }
-    let mut r = crate::worker::run_command(cmd, task, worker.clone(), deadline, None).await;
+    let ctl = crate::worker::Control {
+        output,
+        ..Default::default()
+    };
+    let mut r = crate::worker::run_command(cmd, task, worker.clone(), deadline, ctl).await;
     // That was the broker's client, not the task.
     r.usage = None;
     if r.error

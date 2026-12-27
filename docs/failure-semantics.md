@@ -95,6 +95,12 @@ failure. On Unix the tree is the task's process group, killed with
 SIGKILL. On Windows it is the task's Job Object (see
 [Process trees](#process-trees)).
 
+What the task had printed is kept like that of any other failed attempt
+(after 1.6.1; up to 1.6.1 it was lost). That is what it had *written*: many
+programs hold their output back when it does not go to a terminal, and what
+they hold is lost with them. Run Python with `-u` or set
+`PYTHONUNBUFFERED=1`, and use `stdbuf -oL` for C programs on Linux.
+
 ### A worker crashes or its connection drops
 
 The coordinator sees the connection close, removes the worker, frees its
@@ -189,8 +195,8 @@ stays cancelled after a restart.
 The job is marked cancelled (committed before the CLI gets `ok`). Pending
 tasks become `Cancelled` immediately. Running tasks become `Cancelled` and
 their workers receive an `Abort`; the worker kills the task's process
-tree (see [Process trees](#process-trees)) and reports it, which frees the
-slots and memory it held. Nothing in a cancelled job is ever retried or
+tree (see [Process trees](#process-trees)) and reports it, with what it had
+printed (after 1.6.1), which frees the slots and memory it held. Nothing in a cancelled job is ever retried or
 requeued, including when a worker running one of its tasks is lost. A task that finishes successfully in the instant
 between cancel and abort keeps status `Cancelled` (its output is still
 stored).

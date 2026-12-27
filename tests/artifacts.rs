@@ -1027,10 +1027,17 @@ async fn cancel_stops_an_artifact_task_and_releases_its_candidates() {
     let m = coordinator(Duration::from_secs(5)).await;
     let (_w, wd) = artifact_worker(&m, "w", 1);
     let mut c = client(&m).await;
-    let mut j = job("mkdir out && echo x > out/a && sleep 30", 1);
+    let mut j = job("mkdir out && echo x > out/a && echo made; sleep 30", 1);
     j.collect = vec!["out/*".into()];
     let (id, _) = c.submit(j).await.unwrap();
     wait_until(&mut c, id, Duration::from_secs(10), |v| v.running == 1).await;
+    let made = wd.path().join(format!("workspaces/job-{id}/task-0"));
+    wait_for("the task has written its output", || {
+        std::fs::read_dir(&made)
+            .is_ok_and(|mut d| d.any(|l| l.unwrap().path().join("out/a").exists()))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // it prints right after
     c.cancel(id).await.unwrap();
     let v = wait_until(&mut c, id, Duration::from_secs(10), |v| v.finished).await;
     assert_eq!(v.cancelled, 1);
@@ -1045,9 +1052,11 @@ async fn cancel_stops_an_artifact_task_and_releases_its_candidates() {
         .owners_with_prefix("candidate:")
         .unwrap()
         .is_empty());
-    let (_, tasks, _) = c.job_tasks(id, false, false, None).await.unwrap();
+    let (_, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
     assert_eq!(tasks[0].status, TaskStatus::Cancelled);
-    assert!(tasks[0].last.as_ref().is_none_or(|r| r.outputs.is_none()));
+    let r = tasks[0].last.as_ref().unwrap();
+    assert!(r.outputs.is_none());
+    assert_eq!(r.stdout_tail, "made\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

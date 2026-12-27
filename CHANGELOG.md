@@ -8,6 +8,17 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A task that is stopped keeps what it printed.** The output of a task
+  that hit its `--timeout` was thrown away, although it often shows where the
+  task got stuck. The last 8 KiB of stdout and stderr are now kept, as for
+  any other failed task: `cmesh job <id> --failed --output`. The same goes
+  for a cancelled task (`cmesh job <id> --output`) and for a service replica
+  that is restarted because its health check failed. A program that holds
+  its output back until it ends, such as Python without `-u`, still loses
+  what it had not written yet. Needs the new version on the worker only.
+
 ## [1.6.1] - 2026-12-27
 
 A patch release with four bug fixes. Three are in the coordinator and one is

@@ -1674,7 +1674,8 @@ async fn serve_worker(
                         Publication::Release { .. } => {}
                     }
                 }
-                if outcome.is_accepted() {
+                // Whatever is stored counts, also of a cancelled task.
+                if !matches!(outcome, Completion::Stale) {
                     *st.output_bytes.entry(job).or_default() += size;
                 }
                 debug!(worker = id, job, index, ok, ?outcome, "result");
