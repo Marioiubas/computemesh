@@ -8,6 +8,14 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-27
+
+A patch release with four bug fixes. Three are in the coordinator and one is
+in the worker, so upgrade both, in any order; clients can follow whenever you
+like. The wire protocol version, the database schema and the fields of the
+`--json` output are the same, so it works with 1.3 to 1.6.0 machines, and a
+coordinator can go back to 1.6.0.
+
 ### Fixed
 
 - **A coordinator starts although its database is locked for a moment.**
@@ -27,9 +35,10 @@ the failure semantics only change in backward-compatible ways.
 - **No task directory stays behind on a worker.** A task that ended in
   the instant it started, say because the coordinator was killed right after
   assigning it, could leave its `workspaces/job-<J>` directory behind until
-  the worker was started again.
+  the worker was started again. Needs 1.6.1 on the worker; the other fixes
+  need it on the coordinator.
 
-### Added
+### Tests
 
 - `tests/soak.rs`: hundreds of jobs of different kinds while the coordinator
   and the workers are killed and frozen at random. It checks what clients
