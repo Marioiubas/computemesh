@@ -8,7 +8,7 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
-## [1.6.2] - 2026-12-27
+## [1.6.2] - 2026-12-28
 
 A patch release with one bug fix. It is in the worker, so upgrade the
 workers; the coordinator and the clients can follow whenever you like. The
