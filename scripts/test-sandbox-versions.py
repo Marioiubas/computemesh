@@ -13,8 +13,8 @@ read: the revisions are checked out and built in DIR. For every revision:
     broker task runs.
 
 docs/platforms.md has the resulting table. Exit code 0: everything is as
-REVISIONS says. Needs Python 3.9, a Rust toolchain, `lsof` and `pgrep`, and
-Linux (with bubblewrap) or macOS.
+REVISIONS says. Needs Python 3.9, a Rust toolchain, `pgrep`, and Linux (with
+bubblewrap) or macOS.
 """
 
 import argparse
@@ -24,6 +24,8 @@ import os
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -117,10 +119,16 @@ class Mesh:
         until(lambda: json.loads(self.run(self.cmesh, "status", "--json").stdout)["workers"], 20, "the worker joins")
 
     def daemon(self):
-        """This home's brokerd: the process that has its lock or log open."""
-        out = self.run("lsof", "-t", self.home / "state" / "brokerd.lock", self.home / "state" / "brokerd.log").stdout
-        pids = {int(p) for p in out.split()}
-        return [p for p in pids if "brokerd" in self.run("ps", "-o", "comm=", "-p", p).stdout]
+        """The process that serves this home's socket, or None. (On Linux
+        brokerd is not dumpable, so `lsof` cannot see its files.)"""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            try:
+                s.connect(str(self.home / "run" / "ctl.sock"))
+                if sys.platform == "darwin":
+                    return s.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID
+                return struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            except OSError:
+                return None
 
     def submit(self, digest, timeout, command, *more):
         return self.run(self.cmesh, "submit", "--attempts", "1", "--isolation", "broker", "--broker-policy", digest,
@@ -136,8 +144,9 @@ class Mesh:
                 p.wait(10)
             except subprocess.TimeoutExpired:
                 p.kill()
-        for p in self.daemon():
-            os.kill(p, signal.SIGTERM)
+        pid = self.daemon()
+        if pid:
+            os.kill(pid, signal.SIGTERM)
         until(lambda: not self.daemon(), 5)
         shutil.rmtree(self.dir, ignore_errors=True)
 
@@ -169,9 +178,10 @@ def daemon_lost(cmesh, broker, how, serial):
         check(found, f"not submitted: {out}")
         i = found[1]
         until(sleeps, 20, "the task starts")
-        pids = m.daemon()
-        check(len(pids) == 1, f"one brokerd expected: {pids}")
-        os.kill(pids[0], signal.SIGKILL)
+        pid = m.daemon()
+        name = m.run("ps", "-o", "comm=", "-p", pid).stdout.strip() if pid else None
+        check(name and "brokerd" in name, f"brokerd not found: {pid}, {name}")
+        os.kill(pid, signal.SIGKILL)
         start = time.monotonic()
         if how == "cancel" and not until(lambda: m.job(i)["finished"], 3):
             m.run(cmesh, "cancel", i)
@@ -191,12 +201,14 @@ def daemon_lost(cmesh, broker, how, serial):
         m.close()
 
 
-def test(cmesh, directory, n, revision):
-    rev, speaks, leaves, note = revision
-    broker, lines = directory / "broker", [f"{rev[:7]} ({note})"]
+def test(cmesh, directory, n, revision, lines):
+    """Tests one revision; adds what it finds to `lines`."""
+    _, speaks, leaves, _ = revision
+    broker = directory / "broker"
     if not speaks:
         refused(cmesh, broker)
-        return [*lines, "  a worker with this broker refuses to start"]
+        lines.append("  a worker with this broker refuses to start")
+        return
 
     m = Mesh(cmesh, broker)
     try:
@@ -216,8 +228,7 @@ def test(cmesh, directory, n, revision):
         state, error, seconds, left = daemon_lost(cmesh, broker, how, 2 * n + k)
         lines.append(f"  brokerd killed ({how}): {state} after {seconds:.0f} s, {left} left running: {error}")
         want = leaves and sys.platform == "darwin"
-        check(bool(left) == want, "\n".join([*lines, f"processes left: {left}, but the table says {want}"]))
-    return lines
+        check(bool(left) == want, f"processes left: {left}, but REVISIONS says {want}")
 
 
 def main():
@@ -240,10 +251,12 @@ def main():
     built = [build(a.clone.resolve(), work, r[0]) for r in revisions]
 
     def one(n):
+        lines = [f"{revisions[n][0][:7]} ({revisions[n][3]})"]
         try:
-            return True, test(cmesh, built[n], n, revisions[n])
+            test(cmesh, built[n], n, revisions[n], lines)
+            return True, lines
         except Exception as e:  # noqa: BLE001 (every failure is reported)
-            return False, [f"{revisions[n][0][:7]} FAILED: {type(e).__name__}: {e}"]
+            return False, [*lines, f"  FAILED: {type(e).__name__}: {e}"]
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:

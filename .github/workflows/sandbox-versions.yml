@@ -42,7 +42,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q bubblewrap build-essential cmake lsof
+          sudo apt-get install -y -q bubblewrap build-essential cmake
           # As in ci.yml: user namespaces for the system bwrap only.
           gate=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
           if [ -f "$gate" ] && [ "$(cat "$gate")" = "1" ]; then
