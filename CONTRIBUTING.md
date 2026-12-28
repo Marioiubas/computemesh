@@ -49,6 +49,15 @@ python3 scripts/test-versions.py
 After a release, add it to `RELEASES` in that script. CI fails if the last
 release of an earlier 1.x is missing there.
 
+`scripts/test-sandbox-versions.py` tests your build with several commits of
+[Sandbox](https://github.com/Marioiubas/sandbox), given a full clone of it.
+CI runs it on Linux and macOS when the broker backend or its tests change.
+It takes about a minute, and a few more the first time to build them:
+
+```bash
+python3 scripts/test-sandbox-versions.py ../sandbox --build target/sandbox
+```
+
 ## Lint and format
 
 CI runs exactly these on Linux and macOS; please run them before opening a

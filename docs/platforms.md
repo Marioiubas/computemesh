@@ -54,6 +54,39 @@ policy. The coordinator then receives an ordinary native job and cannot
 tell. After submitting with an older client, check the job's isolation with
 `cmesh job <id>`.
 
+### Which Sandbox versions work
+
+ComputeMesh needs a Sandbox whose broker speaks `broker.exec/v1`. Sandbox has
+no releases yet, so these are commits of its repository. Each was tested on
+2026-12-28 with ComputeMesh 1.6.2, on ubuntu-24.04 and macos-15:
+
+| Sandbox commit | Broker jobs | `brokerd` dies during a task, macOS | `brokerd` dies during a task, Linux |
+|---|---|---|---|
+| `3aa9802` and older (to 2026-12-14) | **Refused.** The broker has no `capabilities` command, so a worker given `--broker` will not start. | – | – |
+| `cfc27d5` (2026-12-14), the first with `broker exec` | Work | The task's processes keep running | The task fails at once, nothing is left |
+| `1893840` (2026-12-15), used in CI for every change | Work | The task's processes keep running | The task fails at once, nothing is left |
+| `4ac5a20` (2026-12-20) | Work | The task's processes keep running | The task fails at once, nothing is left |
+| `6fefcac` (2026-12-20) | Work | The task fails at once, nothing is left | The task fails at once, nothing is left |
+| `73c0caf` (2026-12-23) | Work | The task fails at once, nothing is left | The task fails at once, nothing is left |
+| `60b4208` (2026-12-28) | Work | The task fails at once, nothing is left | The task fails at once, nothing is left |
+
+- **"Work" means that the broker tests pass** (`tests/broker.rs`): outputs,
+  no writes outside the workspace, the environment, the policy digest,
+  timeout and cancel with no process left, the output of stopped tasks, and
+  no native run when the broker breaks. They use a policy without network,
+  credentials or MCP servers, so those grants are not covered.
+- **On macOS, `6fefcac` or newer is the better choice**, because of the
+  `brokerd` column.
+- **What newer versions add is not used.** From `4ac5a20` on in this table,
+  `broker capabilities` lists `features`; `fencing/v1` and `leases/v1` are
+  there from `73c0caf` on. ComputeMesh does not read the list and sends the
+  same request to every version. It asks only for the `broker` tier.
+- **Versions in between and newer ones** are not tested, but a worker checks
+  its broker's contract when it starts.
+
+`scripts/test-sandbox-versions.py` runs these tests. CI does so when the
+broker backend or its tests change.
+
 ### What the broker sandbox does not do
 
 Found by the independent broker acceptance of 1.3.0-rc.9 (Sandbox
@@ -88,13 +121,15 @@ a worker is deployed, not fallbacks to native execution.
 - **The environment is the job's plus Sandbox's baseline.** Only the job's
   `--env` variables are passed from ComputeMesh, but Sandbox adds its own
   baseline (`HOME`, `PATH`, proxy variables for brokered egress).
-- **If `brokerd` dies mid-task, the sandboxed processes keep running.**
-  The task's timeout and cancel are reported as done, but the processes
-  outlive them until they exit. They stay inside the sandbox, so nothing
-  escapes; restart the broker service and, if needed, end them by hand. A
-  task without `--timeout` can stay `running` for up to 24 hours, the cap on
-  untimed broker tasks, so give broker tasks a `--timeout`. This is
-  Sandbox's behaviour at `1893840`.
+- **On macOS, before Sandbox `6fefcac`: if `brokerd` dies mid-task, the
+  sandboxed processes keep running.** The task's timeout and cancel are
+  reported as done, but the processes outlive them until they exit. They
+  stay inside the sandbox, so nothing escapes; restart the broker service
+  and, if needed, end them by hand. A task without `--timeout` can stay
+  `running` for up to 24 hours, the cap on untimed broker tasks, so give
+  broker tasks a `--timeout`. On Linux, and on macOS from `6fefcac` on, the
+  processes are stopped and the task fails at once
+  ([versions](#which-sandbox-versions-work)).
 - **`broker capabilities` does not validate `broker.toml` fully.** A worker
   can advertise a policy its broker then refuses for every job; those tasks
   fail and use up attempts. Check a new policy with a test job.
@@ -125,8 +160,10 @@ Under the broker, the following limits are **enforced**:
   job prints this for every run.
 - **Source of these values.** They are what `broker capabilities` reported
   for Sandbox `1893840` in CI on ubuntu-24.04 and macos-15 (2026-12-20).
-  A different Sandbox revision or host may differ. Check `broker
-  capabilities` on the host itself.
+  A different Sandbox revision or host may differ: on Linux, Sandbox
+  `4ac5a20` and newer can also limit the process count, memory and CPU of a
+  whole session (`aggregate`). Check `broker capabilities` on the host
+  itself.
 - **Not passed today.** ComputeMesh does not pass CPU, memory or file
   limits to the broker. Only the wall clock is requested. The backend's
   per-process limits apply as its policy sets them.

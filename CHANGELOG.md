@@ -8,6 +8,14 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Documentation
+
+- **Which Sandbox versions work with `--isolation broker`**, tested on Linux
+  and macOS ([platforms.md](docs/platforms.md#which-sandbox-versions-work)).
+  The table also corrects one limit: processes that keep running after
+  `brokerd` dies are a matter of macOS with Sandbox before `6fefcac`, not of
+  Linux or of newer versions.
+
 ## [1.6.2] - 2026-12-28
 
 A patch release with one bug fix. It is in the worker, so upgrade the

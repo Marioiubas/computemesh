@@ -159,6 +159,11 @@ one and back while jobs run. It does not cover jobs that run under a broker
 binaries. A 1.0.0 built from its tag passed the same tests on macOS on
 2026-12-26.
 
+Which Sandbox versions work under `--broker` is in
+[platforms.md](platforms.md#which-sandbox-versions-work), tested by
+`scripts/test-sandbox-versions.py`. The pinned revision is unchanged
+(`1893840`).
+
 ## Platform matrix
 
 See [platforms.md](platforms.md) for what each OS supports, what is

@@ -9,7 +9,7 @@ read: the revisions are checked out and built in DIR. For every revision:
   * without `broker.exec/v1`: a worker given that broker refuses to start;
   * with it: the broker tests pass (scripts/broker-acceptance.sh), and a
     broker task whose brokerd is killed never counts as succeeded, ends, and
-    leaves processes behind only where the table says so. The worker's next
+    leaves processes behind only where REVISIONS says so. The worker's next
     broker task runs.
 
 docs/platforms.md has the resulting table. Exit code 0: everything is as
@@ -41,8 +41,8 @@ REVISIONS = [
     ("3aa980296dbe76c7ce46046a0076dca2ed7a69f1", False, None, "the last without `broker exec`"),
     ("cfc27d5ea2f1831c8d2a11c37e0776ee6f23c143", True, True, "the first with `broker exec`"),
     ("1893840fd026b0ca6aa4eeb0f8e6831f9f090c85", True, True, "the revision CI tests every change with"),
-    ("4ac5a20d2114d7d2ea2bbbab7cf44ac534ec97e9", True, True, "the last that does not clean up after brokerd"),
-    ("6fefcac96abbc7180f89ee1fd3ad8846c442e433", True, False, "the first that does"),
+    ("4ac5a20d2114d7d2ea2bbbab7cf44ac534ec97e9", True, True, "the last that leaves processes behind on macOS"),
+    ("6fefcac96abbc7180f89ee1fd3ad8846c442e433", True, False, "the first that stops them"),
     ("73c0caf839601e1a0a1d7592edadbfa784fb3897", True, False, "fencing, leases and tiers"),
     ("60b420832d1c0986904b9c6d64fc7ee3296591e1", True, False, "`main` on 2026-12-28"),
 ]

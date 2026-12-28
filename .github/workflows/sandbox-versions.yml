@@ -6,8 +6,6 @@ name: Sandbox versions
 # backend or its tests change, and by hand.
 on:
   workflow_dispatch:
-  push:
-    branches: [test/sandbox-versions]
   pull_request:
     paths:
       - src/isolation.rs
