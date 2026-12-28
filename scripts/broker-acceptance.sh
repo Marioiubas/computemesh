@@ -10,6 +10,9 @@
 # ComputeMesh commit so a run can be recorded as evidence; it does not record
 # anything itself and is not an acceptance verdict.
 #
+# Everything runs in a broker home of its own: the broker under test never
+# opens the policy, audit log or daemon of the user who runs this.
+#
 # CMESH_ACCEPTANCE_CARGO overrides the cargo command; it exists only so
 # scripts/test-broker-acceptance.sh can inject faults.
 set -eu
@@ -29,12 +32,18 @@ for f in "$broker" "$(dirname "$broker")/brokerd" "$(dirname "$broker")/broker-s
 done
 
 cd "$(dirname "$0")/.."
+# In /tmp to keep it short: the path of the daemon's socket is limited.
+home=$(mktemp -d /tmp/cmba.XXXXXX)
+out=$(mktemp)
+trap 'rm -rf "${home:?}"; rm -f "$out"' EXIT
+mkdir "$home/config"
+echo 'version = 1' > "$home/config/broker.toml"
+export BROKER_HOME="$home" BROKER_DAEMON_IDLE_SECS=5
+
 echo "computemesh $(git describe --always --dirty 2>/dev/null || echo unknown) $(grep -m1 '^version' Cargo.toml)"
 "$broker" capabilities || fail "broker capabilities exited $?"
 
 cargo=${CMESH_ACCEPTANCE_CARGO:-cargo}
-out=$(mktemp)
-trap 'rm -f "$out"' EXIT
 # No pipeline: under POSIX sh a pipeline's status is its last command's,
 # so `cargo ... | tee` would hide a failing cargo. Capture, then show.
 status=0

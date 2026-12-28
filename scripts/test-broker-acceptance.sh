@@ -12,10 +12,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
 
-# A complete fake broker install.
+# A complete fake broker install. It fails unless the script gave it a home
+# of its own, so a run can never use the user's broker.
+unset BROKER_HOME
 mkdir -p "$tmp/broker"
 for f in broker brokerd broker-sandbox-shim; do
-    printf '#!/bin/sh\necho "contract broker.exec/v1"\n' > "$tmp/broker/$f"
+    printf '#!/bin/sh\n[ -f "$BROKER_HOME/config/broker.toml" ] || exit 4\necho "contract broker.exec/v1"\n' > "$tmp/broker/$f"
     chmod +x "$tmp/broker/$f"
 done
 

@@ -106,6 +106,20 @@ async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// What the job's only task printed, once its result is stored (the result of
+/// a cancelled task arrives after the job has finished).
+async fn printed(c: &mut Client, id: JobId) -> (String, String) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
+        if let Some(r) = &tasks[0].last {
+            return (r.stdout_tail.clone(), r.stderr_tail.clone());
+        }
+        assert!(Instant::now() < deadline, "no result: {tasks:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn last_error(c: &mut Client, id: JobId) -> String {
     let (_, tasks, _) = c.job_tasks(id, false, false, None).await.unwrap();
     tasks[0]
@@ -132,10 +146,11 @@ fn capabilities_digest(bin: &Path) -> String {
 /// 2. it cannot write outside it;
 /// 3. its environment arrives through the request;
 /// 4. a job authorised against another policy is never placed;
-/// 5. the timeout ends it, leaving no process behind;
+/// 5. the timeout ends it, leaving no process behind, and what it printed is
+///    kept;
 /// 6. cancelling ends it and its whole process tree (a detached grandchild
-///    included), and outputs it wrote before the cancel are never
-///    published (the lease is over);
+///    included), what it printed is kept, and outputs it wrote before the
+///    cancel are never published (the lease is over);
 /// 7. a broker that breaks after its worker registered makes broker tasks
 ///    fail; they never run natively.
 #[tokio::test(flavor = "multi_thread")]
@@ -262,7 +277,7 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
 
     // 5. The timeout ends the sandboxed task, and nothing is left running.
     let marker = format!("sleep 66{}", std::process::id() % 1000 + 1000);
-    let mut j = job(&marker, &digest);
+    let mut j = job(&format!("echo step 1; echo careful >&2; {marker}"), &digest);
     j.timeout_secs = Some(2);
     let t = Instant::now();
     let (id, _) = client.submit(j).await.unwrap();
@@ -270,6 +285,10 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
     assert_eq!(v.failed, 1);
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     wait_until("no process outlives the timeout", || procs(&marker) == 0).await;
+    let (out, err) = printed(&mut client, id).await;
+    assert_eq!(out, "step 1\n");
+    // The broker's client may add its own lines to stderr.
+    assert!(err.contains("careful\n"), "{err:?}");
 
     // 6. Cancelling a running broker task ends it, leaves no process, and
     //    the outputs it wrote are never published.
@@ -278,7 +297,7 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
     // background child and a foreground one.
     let mut j = job(
         &format!(
-            "mkdir -p out && echo stale > out/r.txt && ({marker} &) ; {marker} & {marker}; wait"
+            "echo step 1; mkdir -p out && echo stale > out/r.txt && ({marker} &) ; {marker} & {marker}; wait"
         ),
         &digest,
     );
@@ -294,6 +313,7 @@ async fn broker_jobs_run_sandboxed_end_to_end() {
     let v = wait_done(&mut client, id).await;
     assert_eq!(v.cancelled, 1, "{v:?}");
     wait_until("no process outlives the cancel", || procs(&marker) == 0).await;
+    assert_eq!(printed(&mut client, id).await.0, "step 1\n");
     let (_, tasks, _) = client.job_tasks(id, false, false, None).await.unwrap();
     assert!(
         tasks[0]

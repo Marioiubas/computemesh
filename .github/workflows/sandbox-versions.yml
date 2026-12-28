@@ -1,0 +1,54 @@
+name: Sandbox versions
+
+# Tests ComputeMesh with several Sandbox revisions, from before `broker exec`
+# to a recent one (the table in docs/platforms.md). The `broker` job in ci.yml
+# tests every change with the pinned revision; this one runs when the broker
+# backend or its tests change, and by hand.
+on:
+  workflow_dispatch:
+  push:
+    branches: [test/sandbox-versions]
+  pull_request:
+    paths:
+      - src/isolation.rs
+      - src/isolation/**
+      - tests/broker.rs
+      - scripts/broker-acceptance.sh
+      - scripts/test-sandbox-versions.py
+      - .github/workflows/sandbox-versions.yml
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sandbox-versions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Marioiubas/sandbox
+          path: sandbox
+          fetch-depth: 0
+      - name: Install bubblewrap (Linux backend)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap build-essential cmake lsof
+          # As in ci.yml: user namespaces for the system bwrap only.
+          gate=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -f "$gate" ] && [ "$(cat "$gate")" = "1" ]; then
+            sudo install -m 0644 sandbox/code/packaging/apparmor/broker-bwrap /etc/apparmor.d/broker-bwrap
+            sudo apparmor_parser -r /etc/apparmor.d/broker-bwrap
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 scripts/test-sandbox-versions.py sandbox --build "$RUNNER_TEMP/sandbox-builds"
