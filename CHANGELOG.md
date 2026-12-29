@@ -8,6 +8,25 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Fixed
+
+- **On Linux, a lost connection no longer ends `cmesh`.** Every `cmesh`
+  program could end without a message when it wrote to a connection that the
+  other side had just closed. A worker that was sending while its coordinator
+  went away did not reconnect, the processes of its tasks went on running and
+  their workspaces stayed behind. The coordinator could end the same way when
+  a client left before it had its answers. A closed connection is now an
+  ordinary error: the worker reconnects and the coordinator goes on.
+  `cmesh status | head` still stops quietly. This happened in every version
+  since 1.1.0. macOS and Windows were not affected. Upgrade the coordinator,
+  the workers and the clients on Linux; each fixes itself only.
+
+### Tests
+
+- `tests/closed_connections.rs`: both ends of a connection, the coordinator
+  and a worker, each with a peer that closes it while they write.
+- `tests/soak.rs` says which program ended by itself, and how.
+
 ### Documentation
 
 - **Which Sandbox versions work with `--isolation broker`**, tested on Linux
