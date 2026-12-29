@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use computemesh::client::Client;
-use computemesh::coordinator::{Coordinator, CoordinatorConfig};
+use computemesh::coordinator::{Coordinator, CoordinatorConfig, LOCK_FILE};
 use computemesh::protocol::{JobId, JobSpec, JobView, NodeInfo};
 use computemesh::transfer;
 use computemesh::worker::{self, WorkerConfig};
@@ -85,11 +85,22 @@ impl Identity {
         let c = Coordinator::bind("127.0.0.1:0", CoordinatorConfig::new(state))
             .await
             .unwrap();
-        Identity {
+        let id = Identity {
             fp: c.fingerprint().to_string(),
             admin: c.credentials().admin_token.clone(),
             worker_token: c.credentials().worker_token.clone(),
+        };
+        drop(c);
+        // A thread of its own closes the database, and SQLite then removes
+        // `state.db-wal`. The lock is released after that. A coordinator
+        // that is a program has ended by the time it counts as stopped.
+        let lock = std::fs::File::open(state.join(LOCK_FILE)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while lock.try_lock().is_err() {
+            assert!(Instant::now() < deadline, "the database is still open");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        id
     }
 }
 

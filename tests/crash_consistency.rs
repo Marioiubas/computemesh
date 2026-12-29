@@ -514,6 +514,19 @@ impl SmallDisk {
     }
 
     fn free(&mut self) {
+        self.remove_filler();
+        // The space may come back a little later. Until then SQLite cannot
+        // even open the database, because it has to create its log.
+        let probe = self.dir.join("probe");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(e) = std::fs::write(&probe, vec![0u8; 4 << 20]) {
+            assert!(Instant::now() < deadline, "the disk stays full: {e}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_file(&probe).unwrap();
+    }
+
+    fn remove_filler(&mut self) {
         if let Some((stop, keep)) = self.keeper.take() {
             drop(stop);
             let _ = keep.join();
@@ -542,7 +555,7 @@ fn take_all(file: &Path) {
 
 impl Drop for SmallDisk {
     fn drop(&mut self) {
-        self.free();
+        self.remove_filler();
         if self.shared.is_some() {
             let _ = std::fs::remove_dir_all(self.dir.join("state"));
         } else {
