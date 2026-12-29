@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # The last release of every 1.x that has binaries (1.0 has none). Add each
 # new release here; `check_releases` fails if one is missing.
-RELEASES = ["1.1.0", "1.2.3", "1.3.0", "1.4.1", "1.5.1", "1.6.1"]
+RELEASES = ["1.1.0", "1.2.3", "1.3.0", "1.4.1", "1.5.1", "1.6.2"]
 
 # Who needs which version for what (docs/protocol.md, features).
 ARTIFACTS, TOKENS, DEPENDENCIES, GPUS = (1, 1), (1, 2), (1, 2), (1, 2)

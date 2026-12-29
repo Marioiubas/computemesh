@@ -8,6 +8,14 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-29
+
+A patch release with one bug fix, for Linux. It is in the coordinator, the
+workers and the clients, so upgrade all of them on Linux, in any order. On
+macOS and Windows nothing changes. The wire protocol version, the database
+schema and the fields of the `--json` output are the same, so it works with
+1.3 to 1.6.2 machines, and a coordinator can go back to 1.6.2.
+
 ### Fixed
 
 - **On Linux, a lost connection no longer ends `cmesh`.** Every `cmesh`
@@ -18,14 +26,18 @@ the failure semantics only change in backward-compatible ways.
   a client left before it had its answers. A closed connection is now an
   ordinary error: the worker reconnects and the coordinator goes on.
   `cmesh status | head` still stops quietly. This happened in every version
-  since 1.1.0. macOS and Windows were not affected. Upgrade the coordinator,
-  the workers and the clients on Linux; each fixes itself only.
+  since 1.1.0. macOS and Windows were not affected. Each program needs 1.6.3
+  itself: a new coordinator does not protect an older worker.
 
 ### Tests
 
 - `tests/closed_connections.rs`: both ends of a connection, the coordinator
   and a worker, each with a peer that closes it while they write.
 - `tests/soak.rs` says which program ended by itself, and how.
+- Two tests that failed now and then no longer depend on timing:
+  `tests/backup.rs` waits until a coordinator has closed its database before
+  it copies the files, and `tests/crash_consistency.rs` waits until the space
+  of a deleted file is back before it goes on.
 
 ### Documentation
 

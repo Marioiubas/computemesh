@@ -115,6 +115,10 @@ process trees (the kernel closes the job handles); on Unix nothing kills
 them, the orphaned task processes run until they exit (or die writing to
 their closed stdout).
 
+On Linux before 1.6.3, a worker that was sending when the connection closed
+could itself die from it, without a message, and so could a coordinator or a
+client.
+
 Any result the old worker sends later is stale and ignored.
 
 ### A worker freezes (no crash, no traffic)
