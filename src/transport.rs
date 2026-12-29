@@ -36,7 +36,9 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{self, Poll};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -46,15 +48,55 @@ use rustls::{CertificateError, DigitallySignedStruct, OtherError, SignatureSchem
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 pub use tokio_rustls::TlsAcceptor;
 
 /// Server side of an accepted TLS connection.
-pub type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
+pub type ServerStream = tokio_rustls::server::TlsStream<Socket>;
 /// Client side of an established TLS connection.
-pub type ClientStream = tokio_rustls::client::TlsStream<TcpStream>;
+pub type ClientStream = tokio_rustls::client::TlsStream<Socket>;
+
+/// A TCP connection on which a write never raises SIGPIPE.
+///
+/// The `cmesh` binary ends on SIGPIPE, so that `cmesh status | head` stops
+/// quietly. Rust's standard library keeps plain writes to a socket from
+/// raising it, but on Linux not vectored ones, and TLS uses those. A worker
+/// that was sending when its coordinator went away was killed. This type
+/// leaves out `poll_write_vectored`, so that every write is a plain one. TLS
+/// records are written one at a time then, at most 16 KiB each.
+#[derive(Debug)]
+pub struct Socket(TcpStream);
+
+impl AsyncRead for Socket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Socket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 
 /// Upper bound on the TLS handshake, on both sides. A peer that connects
 /// and then stalls (or speaks something other than TLS) is dropped after it.
@@ -245,7 +287,7 @@ async fn accept_within(
     limit: Duration,
 ) -> Result<ServerStream> {
     let peer = peer_name(&tcp);
-    match tokio::time::timeout(limit, acceptor.accept(tcp)).await {
+    match tokio::time::timeout(limit, acceptor.accept(Socket(tcp))).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => Err(TransportError::Handshake {
             peer,
@@ -303,7 +345,7 @@ async fn handshake_client(tcp: TcpStream, addr: &str, pin: [u8; 32]) -> Result<C
     let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from(CERT_NAME).expect("static server name is valid");
     let peer = addr.to_string();
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, tcp)).await {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, Socket(tcp))).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => {
             if let Some(actual) = pin_mismatch(&e) {

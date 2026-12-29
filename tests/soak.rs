@@ -211,11 +211,16 @@ fn signal(c: &Child, sig: i32) {
     }
 }
 
-/// SIGKILL. The program must still have been running.
-async fn kill(c: &mut Child, who: &str) {
+/// Only this test ends programs.
+fn assert_runs(c: &mut Child, who: &str) {
     if let Some(s) = c.try_wait().unwrap() {
         panic!("{who} ended by itself: {s}");
     }
+}
+
+/// SIGKILL. The program must still have been running.
+async fn kill(c: &mut Child, who: &str) {
+    assert_runs(c, who);
     c.start_kill().unwrap();
     let _ = c.wait().await;
 }
@@ -669,9 +674,13 @@ async fn check_results(s: &Arc<Shared>) -> (usize, u64) {
 }
 
 /// No slot stays taken and no workspace stays behind.
-async fn check_idle(s: &Shared) {
+async fn check_idle(s: &Shared, coord: &mut Child, all: &mut [Child]) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
+        assert_runs(coord, "coordinator");
+        for (i, w) in all.iter_mut().enumerate() {
+            assert_runs(w, &format!("worker {i}"));
+        }
         let r = s
             .mesh
             .retry("idle", |mut c| async move { c.status().await });
@@ -770,7 +779,7 @@ async fn jobs_keep_every_promise_while_programs_are_killed_and_frozen() {
     .unwrap();
     assert!(s.settled.load(Ordering::Relaxed));
     let took = start.elapsed();
-    check_idle(&s).await;
+    check_idle(&s, &mut coord, &mut workers).await;
 
     // Everything is as reported after one more kill, too.
     kill(&mut coord, "coordinator").await;
@@ -784,7 +793,7 @@ async fn jobs_keep_every_promise_while_programs_are_killed_and_frozen() {
     let refused = s.refused.load(Ordering::Relaxed);
     assert_eq!(told + refused, jobs);
     let (files, bytes) = check_results(&s).await;
-    check_idle(&s).await;
+    check_idle(&s, &mut coord, &mut workers).await;
     kill(&mut coord, "coordinator").await;
     for (i, w) in workers.iter_mut().enumerate() {
         kill(w, &format!("worker {i}")).await;
