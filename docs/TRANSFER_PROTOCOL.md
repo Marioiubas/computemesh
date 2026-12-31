@@ -37,6 +37,45 @@ inputs and outputs of retained jobs (`--artifacts-max-bytes`, default
 remove the bottleneck at the cost of a much larger authorization surface;
 it is not planned for 1.x.
 
+### Two workers at a time
+
+If all workers downloaded a large new input at once, they would share the
+link and all of them would wait until the end. So the coordinator sends large
+inputs to **two workers at a time**: the first ones start sooner, and the last
+one usually hardly later. The protocol is the same, and workers of any version
+take part.
+
+**If two workers do not fill the link, more are let in.** The coordinator
+starts with one worker, adds the second and measures. As long as more workers
+make the total clearly faster, it adds more. It also tries more when the total
+drops, because slower workers may have the turns by then.
+
+**This costs time when the link has room for everybody.** Measuring takes a
+moment, so the last worker is then usually 1 to 5 s later than if all had
+started at once. With workers of very different speeds it can be more, because
+a slow one may have to wait first; a task never waits longer than 60 s. If
+your link has room for all workers, use `--input-workers 0`.
+
+`cmesh coordinator --input-workers N` sets how many are served at a time when
+the link is full. It is not an upper limit. 0 sends to all at once, as in 1.6.
+
+* Only requests by workers for 8 MiB or more wait. Manifests, small files,
+  uploads and `cmesh fetch` never do.
+* The turn belongs to the worker, for all its connections, until they close.
+  While the worker checks and stores a file, its turn does not count, so
+  others are served. The others follow in the order in which they asked.
+* **A task with `--timeout` never waits**, and neither does any other task on
+  the same worker while it is there: both may need the same file.
+* A task waits at most 60 s in total, then it is served anyway. At most 32
+  connections wait; further ones are served at once.
+* A worker that receives less than 8 MB/s, and less than a quarter of what the
+  others receive on average, loses its turn but goes on receiving. It does not wait again
+  for 10 minutes, or until it reconnects.
+* A waiting task counts as running. If it is cancelled, it stops waiting.
+
+Measurements are in
+[the design](design/worker-to-worker-transfer.md#a-smaller-change-first).
+
 Deduplication is **per whole file**: a file whose bytes did not change is
 never sent again, but a file with one changed byte is sent in full. See
 [ARTIFACT_STORE.md](ARTIFACT_STORE.md#what-deduplication-buys-and-what-it-does-not)
@@ -209,6 +248,7 @@ matches. The receiver always verifies too:
 | Frame / chunk write | 30 s (`WRITE_TIMEOUT`) | A peer that stops reading is dropped |
 | Client reply wait | 120 s | Client side, per reply or chunk |
 | Slot wait | 30 s | Waiting for one of the 64 worker (or 8 admin) data-connection slots |
+| Turn wait | 60 s in total per task | A worker's request for a large input is served without a [turn](#two-workers-at-a-time) |
 | Busy retry | 5 retries, 200 ms doubling | Client side, after a `coordinator busy` refusal |
 
 Transfers a worker makes count toward the task's `--timeout` (waiting for

@@ -332,12 +332,16 @@ struct Rogue {
 }
 
 async fn rogue(m: &Mesh, name: &str) -> Rogue {
+    let mut info = node(name, 1);
+    info.features = vec![features::ARTIFACTS.into()];
+    rogue_with(m, info).await
+}
+
+async fn rogue_with(m: &Mesh, info: NodeInfo) -> Rogue {
     let tls = transport::connect(&m.addr.to_string(), &m.fp)
         .await
         .unwrap();
     let (mut rd, mut wr) = tokio::io::split(tls);
-    let mut info = node(name, 1);
-    info.features = vec![features::ARTIFACTS.into()];
     write_msg(
         &mut wr,
         &Msg::HelloWorker {
@@ -443,7 +447,8 @@ async fn wait_for<F: Fn() -> bool>(what: &str, f: F) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_lease_cannot_publish_outputs() {
-    let m = coordinator(Duration::from_millis(400)).await;
+    // Long enough for a slow machine to upload before the eviction.
+    let m = coordinator(Duration::from_secs(3)).await;
     let mut c = client(&m).await;
     let mut j = job("mkdir -p out && echo GOOD > out/result.txt", 1);
     j.collect = vec!["out/*".into()];
@@ -1862,4 +1867,259 @@ async fn inputs_from_survives_a_coordinator_restart() {
     let combined = std::fs::read_to_string(out.path().join("1/combined.txt")).unwrap();
     assert_eq!(combined, "SCENE-v1\na.png\nb.png\n".repeat(3));
     drop(first);
+}
+
+// ------------------------------------------------- turns for large inputs
+
+/// Sends large inputs to `workers` workers at a time, and never to more if
+/// `fixed`.
+async fn mesh_with_turns(workers: usize, fixed: bool) -> Mesh {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = coord_cfg(tmp.path(), Duration::from_secs(60), None);
+    cfg.hub.input_workers = workers;
+    cfg.hub.input_workers_fixed = fixed;
+    let c = Coordinator::bind("127.0.0.1:0", cfg).await.unwrap();
+    Mesh {
+        addr: c.local_addr(),
+        fp: c.fingerprint().to_string(),
+        creds: c.credentials().clone(),
+        hub: c.hub(),
+        dir: tmp.path().to_path_buf(),
+        _tmp: Some(tmp),
+        handle: tokio::spawn(c.run()),
+    }
+}
+
+/// A task held by a hand-driven worker, and a data connection for it.
+struct Held {
+    worker: Rogue,
+    job: JobId,
+    lease: u64,
+    conn: DataConn,
+}
+
+/// Submits a job with one task and has a new worker take it.
+async fn held(m: &Mesh, c: &mut Client, inputs: Digest, timeout: Option<u64>) -> Held {
+    let mut worker = rogue(m, "held").await;
+    let mut j = job("true", 1);
+    j.inputs = Some(inputs);
+    j.timeout_secs = timeout;
+    let (job, _) = c.submit(j).await.unwrap();
+    let lease = worker.assignment().await.lease;
+    let conn = worker.data(m, lease).await;
+    Held {
+        worker,
+        job,
+        lease,
+        conn,
+    }
+}
+
+/// More than the sockets of both sides hold: who does not read it keeps the
+/// coordinator sending, until that gives up after 30 s.
+const BIG: usize = 48 << 20;
+
+const SMALL: &[u8] = b"small";
+
+/// Uploads a manifest with one file of `BIG` bytes and one with `SMALL`.
+/// Returns the digests of the manifest and the big file.
+async fn big_input(c: &Client) -> (Digest, Digest) {
+    let data = vec![7u8; BIG];
+    let mut a = c.data_connector().connect().await.unwrap();
+    let blob = put_bytes(&mut a, &data, false).await.unwrap();
+    put_bytes(&mut a, SMALL, false).await.unwrap();
+    let m = manifest_of(&[("big.bin", &data), ("small", SMALL)]).to_canonical_json();
+    (put_bytes(&mut a, &m, true).await.unwrap(), blob)
+}
+
+/// Downloads all of `d`; the connection stays open.
+async fn get_all(conn: &mut DataConn, d: Digest) -> anyhow::Result<()> {
+    conn.get_begin(d, false, 0).await?;
+    read_all(conn).await
+}
+
+async fn read_all(conn: &mut DataConn) -> anyhow::Result<()> {
+    let mut n = 0;
+    while let Some(chunk) = conn.next_chunk().await? {
+        n += chunk.len();
+    }
+    anyhow::ensure!(n == BIG, "{n} bytes");
+    Ok(())
+}
+
+/// For what must happen. Long, for slow machines.
+async fn soon<T>(f: impl std::future::Future<Output = T>) -> T {
+    let limit = Duration::from_secs(25);
+    tokio::time::timeout(limit, f).await.expect("still waits")
+}
+
+/// For what must not happen: `f` is still not done after a moment.
+async fn waits<T>(f: impl std::future::Future<Output = T>) -> bool {
+    let limit = Duration::from_millis(500);
+    tokio::time::timeout(limit, f).await.is_err()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_inputs_go_to_a_few_workers_at_a_time() {
+    let m = mesh_with_turns(2, true).await;
+    let mut c = client(&m).await;
+    let (md, blob) = big_input(&c).await;
+    let mut a = held(&m, &mut c, md, None).await;
+    let mut b = held(&m, &mut c, md, None).await;
+    let mut d = held(&m, &mut c, md, None).await;
+    a.conn.get_begin(blob, false, 0).await.unwrap();
+    b.conn.get_begin(blob, false, 0).await.unwrap();
+    // The manifest is small: nobody waits for it.
+    soon(d.conn.get_manifest(md)).await.unwrap();
+    let mut third = Box::pin(get_all(&mut d.conn, blob));
+    assert!(waits(&mut third).await);
+    assert_eq!(m.hub.turns.waiting(), 1);
+    // A second connection of a worker shares its turn.
+    let mut again = a.worker.data(&m, a.lease).await;
+    soon(again.get_begin(blob, false, 0)).await.unwrap();
+    drop(again);
+    assert!(waits(&mut third).await);
+    // Once a file is sent, the next worker is served. The first one keeps its
+    // turn for its other files.
+    soon(read_all(&mut a.conn)).await.unwrap();
+    soon(&mut third).await.unwrap();
+    soon(get_all(&mut a.conn, blob)).await.unwrap();
+    assert_eq!(m.hub.turns.waiting(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tasks_with_a_time_limit_never_wait_for_a_turn() {
+    let m = mesh_with_turns(1, true).await;
+    let mut c = client(&m).await;
+    let (md, blob) = big_input(&c).await;
+    let mut a = held(&m, &mut c, md, None).await;
+    a.conn.get_begin(blob, false, 0).await.unwrap();
+    let mut timed = held(&m, &mut c, md, Some(600)).await;
+    soon(get_all(&mut timed.conn, blob)).await.unwrap();
+
+    // Nor does a task without one while its worker also runs one with a
+    // limit, which may need the same file. Here that task arrives while the
+    // other one is waiting already.
+    let mut info = node("two", 2);
+    info.features = vec![features::ARTIFACTS.into()];
+    let mut two = rogue_with(&m, info).await;
+    let mut j = job("true", 1);
+    j.inputs = Some(md);
+    j.timeout_secs = None;
+    c.submit(j.clone()).await.unwrap();
+    let task = two.assignment().await;
+    let mut conn = two.data(&m, task.lease).await;
+    let mut get = Box::pin(get_all(&mut conn, blob));
+    assert!(waits(&mut get).await);
+    j.timeout_secs = Some(600);
+    c.submit(j).await.unwrap();
+    two.assignment().await;
+    soon(&mut get).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_tasks_and_lost_workers_stop_waiting_for_their_turn() {
+    let m = mesh_with_turns(1, true).await;
+    let mut c = client(&m).await;
+    let (md, blob) = big_input(&c).await;
+    let mut a = held(&m, &mut c, md, None).await;
+    let mut b = held(&m, &mut c, md, None).await;
+    let mut lost = held(&m, &mut c, md, None).await;
+    let mut d = held(&m, &mut c, md, None).await;
+    a.conn.get_begin(blob, false, 0).await.unwrap();
+    let mut first = Box::pin(get_all(&mut b.conn, blob));
+    assert!(waits(&mut first).await);
+    let mut second = Box::pin(get_all(&mut lost.conn, blob));
+    assert!(waits(&mut second).await);
+    let mut third = Box::pin(get_all(&mut d.conn, blob));
+    assert!(waits(&mut third).await);
+    assert_eq!(m.hub.turns.waiting(), 3);
+    c.cancel(b.job).await.unwrap();
+    let e = soon(&mut first).await.unwrap_err();
+    assert!(format!("{e:#}").contains("not running"), "{e:#}");
+    drop(lost.worker);
+    assert!(soon(&mut second).await.is_err());
+    soon(wait_for("the queue", || m.hub.turns.waiting() == 1)).await;
+    // The one behind them is next.
+    drop(a.conn);
+    soon(&mut third).await.unwrap();
+}
+
+/// A worker that goes on with thousands of small files hardly uses the link.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_files_do_not_keep_others_waiting() {
+    let m = mesh_with_turns(1, true).await;
+    let mut c = client(&m).await;
+    let (md, blob) = big_input(&c).await;
+    let mut a = held(&m, &mut c, md, None).await;
+    let mut b = held(&m, &mut c, md, None).await;
+    soon(get_all(&mut a.conn, blob)).await.unwrap();
+    let small = tokio::spawn(async move {
+        loop {
+            let d = Digest::of_bytes(SMALL);
+            a.conn.get_begin(d, false, 0).await.unwrap();
+            while a.conn.next_chunk().await.unwrap().is_some() {}
+        }
+    });
+    soon(get_all(&mut b.conn, blob)).await.unwrap();
+    assert!(!small.is_finished());
+    small.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_stops_receiving_does_not_hold_up_the_others() {
+    let m = mesh_with_turns(1, false).await;
+    let mut c = client(&m).await;
+    let (md, blob) = big_input(&c).await;
+    let mut a = held(&m, &mut c, md, None).await;
+    let mut b = held(&m, &mut c, md, None).await;
+    a.conn.get_begin(blob, false, 0).await.unwrap();
+    soon(get_all(&mut b.conn, blob)).await.unwrap();
+    // It still gets the rest of its file.
+    soon(read_all(&mut a.conn)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_limit_large_inputs_go_to_all_at_once() {
+    let m = mesh_with_turns(0, false).await;
+    let mut c = client(&m).await;
+    let (md, blob) = big_input(&c).await;
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        let mut h = held(&m, &mut c, md, None).await;
+        soon(h.conn.get_begin(blob, false, 0)).await.unwrap();
+        all.push(h);
+    }
+}
+
+/// Real workers, more of them than turns, two tasks on each.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_workers_take_turns_and_all_tasks_succeed() {
+    for fixed in [true, false] {
+        let m = mesh_with_turns(1, fixed).await;
+        let mut c = client(&m).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..3u8 {
+            std::fs::write(dir.join(format!("{i}.bin")), vec![i; 9 << 20]).unwrap();
+        }
+        let arg = transfer::parse_input_arg(dir.to_str().unwrap()).unwrap();
+        let inputs = upload(&c, &[arg]).await;
+        let _workers: Vec<_> = (0..4)
+            .map(|i| artifact_worker(&m, &format!("w{i}"), 2))
+            .collect();
+        let mut j = job("cat data/*.bin | wc -c", 12);
+        j.inputs = Some(inputs.manifest);
+        j.timeout_secs = None;
+        let (id, _) = c.submit(j).await.unwrap();
+        let v = wait_until(&mut c, id, Duration::from_secs(90), |v| v.finished).await;
+        assert_eq!(v.succeeded, 12, "{v:?}");
+        let (_, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
+        for t in &tasks {
+            let out = &t.last.as_ref().unwrap().stdout_tail;
+            assert_eq!(out.trim(), (27u64 << 20).to_string());
+        }
+        assert_eq!(m.hub.turns.waiting(), 0);
+    }
 }

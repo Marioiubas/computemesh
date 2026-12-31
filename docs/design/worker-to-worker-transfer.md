@@ -1,9 +1,8 @@
 # Design: direct worker-to-worker transfer
 
-* **Status:** Proposed. Not approved and not implemented. It is a new
-  feature, so it stays behind the Phase 1 gate of the
-  [roadmap](../COMPUTEMESH_MASTER_ROADMAP.md) unless the owner decides
-  otherwise.
+* **Status:** Proposed. Not approved and not implemented. Only the
+  [smaller change](#a-smaller-change-first) is: the coordinator sends large
+  new files to two workers at a time.
 * **Date:** 2026-12-31, against 1.6.3.
 * **Would change:** the statements that worker-to-worker transfer is not
   planned for 1.x, in [TRANSFER_PROTOCOL.md](../TRANSFER_PROTOCOL.md) and
@@ -27,8 +26,8 @@ workers that need the same large, new files. With two it gains nothing for one
 file and some time for many files. On shared Wi-Fi it is slower than today.
 A worker beside the coordinator does not count, because it needs no network.
 [A smaller change](#a-smaller-change-first), sending a new file to two workers
-at a time, was measured with a prototype. It needs more than two workers and
-opens no port.
+at a time, is built and measured. It needs more than two workers and opens no
+port.
 
 ## Problem
 
@@ -326,16 +325,17 @@ the scheduler, so that all its orderings can be tested.
 
 ## A smaller change first
 
-Today all workers fetch the same new file at once and share the coordinator's
-link, so all of them wait until the end. The coordinator could instead serve
-**two workers at a time**. It opens no port, needs no new trust, and works on
-Wi-Fi. Only the coordinator changes.
+**Implemented.** Up to 1.6.3 all workers fetch the same new file at once and
+share the coordinator's link, so all of them wait until the end. Now the
+coordinator serves **two workers at a time**. It opens no port, needs no new
+trust, and works on Wi-Fi. Only the coordinator changes. The rules are in
+[TRANSFER_PROTOCOL.md](../TRANSFER_PROTOCOL.md#two-workers-at-a-time).
 
 An earlier version of this document proposed one worker at a time and
 calculated that the last worker would be ready no later than today. A
 prototype showed that this is wrong.
 
-### Measured
+### Measured with the prototype
 
 A coordinator on a MacBook sent one new 150 MB file over Wi-Fi to 4 workers.
 The workers were the released 1.3.0, unmodified. Median of 5 runs:
@@ -364,23 +364,51 @@ With an emulated link of 40 MB/s, 4 workers and a 100 MB file (median of 3 to
   coordinator learns its speed only by sending to it. The prototype then
   remembers it for an hour.
 
-### What it needs
+### Measured with the finished feature
 
-* A worker keeps its turn for all files of its task.
-* A worker slower than 8 MB/s loses its turn, keeps receiving, and does not
-  wait again.
-* A task waits at most 60 s, and not at all with `--timeout`. Today's workers
-  give up when the coordinator is silent for 120 s, so a longer wait would
-  fail their tasks.
-* It too is a new feature behind the Phase 1 gate.
+The same machines and workers as above, one new 150 MB file. The times are
+from submitting the job until a task starts, so they include checking and
+storing the file on the worker, which the table above does not.
+
+| | 1st starts | 2nd | 3rd | 4th | Job done |
+|---|---:|---:|---:|---:|---:|
+| 4 tasks, all at once (`--input-workers 0`) | 10.1 s | 10.1 s | 10.1 s | 10.1 s | 10.2 s |
+| 4 tasks, two at a time | 5.2 s | 6.1 s | 8.2 s | 8.7 s | 8.8 s |
+| 12 tasks of 3 s, all at once | 10.8 s | 10.8 s | 10.8 s | 10.9 s | 24.1 s |
+| 12 tasks of 3 s, two at a time | 5.4 s | 6.2 s | 8.3 s | 8.8 s | 19.9 s |
+
+Medians of 5 runs, and of 3 runs for 12 tasks. In one of those 3 the network
+was slower for both.
+
+**On a link with room for all workers it costs time.** With everything on one
+MacBook (500 MB, 4 workers, 4 runs), the job took 9.1 s with two at a time and
+8.0 s with all at once.
+
+### Simulated
+
+400 random networks, once: 2 to 15 workers, links of 12 to 1,200 MB/s, workers
+of 1 to 1,200 MB/s, 20 MB to 1 GB for each, and a link speed that varies by up
+to 40 %.
+Compared with all at once:
+
+* **The workers together ask for more than 3 times the link** (178 networks):
+  on average, files arrive after 0.74 of the time (median). The worst case is
+  1.66 times.
+* **The link has room for all** (138 networks): 1.14 times (median). The worst
+  case is 2.8 times.
+* On average, files arrive more than 5 % later in 149 of the 400.
+* The last worker is more than 2.5 s later in 70, more than 5 s later in 18,
+  and at most 20 s later.
+
+So the change is right for a full link, which is what it is for, and a small
+loss elsewhere. The tests in `src/turns.rs` hold typical cases of both kinds.
 
 ### Not measured
 
 * Workers on separate or wired machines: all 4 ran on one Mac mini, through
   one SSH tunnel.
-* More than 4 workers, cancelling a waiting task, a coordinator restart, and
-  uploads at the same time.
-* The prototype did not skip the wait for tasks with `--timeout`.
+* More than 4 workers, and uploads at the same time.
+* A link faster than gigabit between two machines.
 
 ## Alternatives not chosen
 
@@ -403,5 +431,6 @@ With an emulated link of 40 MB/s, 4 workers and a 100 MB file (median of 3 to
 1. Is an optional open port on workers acceptable at all?
 2. Is a revocation delay of up to 20 s, for files the worker was already
    allowed to read, acceptable?
-3. Should the smaller change, two workers at a time, come first?
-4. Does any of this start before Alpha 001 is complete?
+
+Decided on 2026-12-31: the smaller change comes first, and new features no
+longer wait for Alpha 001.

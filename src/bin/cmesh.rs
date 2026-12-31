@@ -179,6 +179,11 @@ enum Cmd {
         /// Largest single artifact file accepted, e.g. 64G.
         #[arg(long, value_parser = parse_bytes, default_value = "64G")]
         artifacts_max_blob_bytes: u64,
+        /// Send large new input files to this many workers at a time, so
+        /// that the first ones can start sooner; to more if the link has
+        /// room (0: to all at once). Tasks with --timeout never wait.
+        #[arg(long, value_name = "N", default_value_t = computemesh::turns::DEFAULT_INPUT_WORKERS)]
+        input_workers: usize,
         /// Refuse the shared worker token: only per-worker tokens
         /// (`cmesh token create`) can join.
         #[arg(long)]
@@ -704,6 +709,7 @@ async fn run(cli: Cli) -> Result<i32> {
             durable_fsync,
             artifacts_max_bytes,
             artifacts_max_blob_bytes,
+            input_workers,
             no_shared_worker_token,
             max_worker_slots,
             show_credentials,
@@ -715,6 +721,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let mut cfg = CoordinatorConfig::new(&state_dir);
             cfg.artifacts.max_total_bytes = artifacts_max_bytes;
             cfg.artifacts.max_blob_bytes = artifacts_max_blob_bytes;
+            cfg.hub.input_workers = input_workers;
             cfg.heartbeat_timeout =
                 Duration::from_secs(usable_heartbeat_timeout(heartbeat_timeout));
             cfg.rotate_credentials = rotate_credentials;

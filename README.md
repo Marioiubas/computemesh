@@ -327,7 +327,10 @@ job downloaded nothing (both workers had them cached).
   [ARTIFACT_STORE.md](docs/ARTIFACT_STORE.md#what-deduplication-buys-and-what-it-does-not).
 * Every byte goes through the coordinator (no worker-to-worker transfer),
   so its disk and network are the bottleneck; put it on the best-connected
-  machine.
+  machine. It sends large new inputs to two workers at a time (more if the
+  link has room), so that the first ones start sooner. `--input-workers`
+  changes the number, 0 means all at once; see
+  [TRANSFER_PROTOCOL.md](docs/TRANSFER_PROTOCOL.md#two-workers-at-a-time).
 * Outputs are lease-fenced: only the run the coordinator accepts publishes
   its files; a stale or evicted run's uploads are discarded.
 * A workspace is a fresh directory, not a sandbox: tasks still run with the
@@ -383,7 +386,7 @@ See [examples/pipeline](examples/pipeline) and
 
 | Command | Purpose | Key options |
 |---|---|---|
-| `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--no-shared-worker-token`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G) |
+| `cmesh coordinator` | Run the coordinator (one per mesh) | `-l/--listen` (default `0.0.0.0:7878`), `--state-dir`, `--heartbeat-timeout` (15 s), `--rotate-credentials`, `--no-shared-worker-token`, `--max-finished-jobs` (1000), `--finished-ttl-hours` (168), `--durable-fsync`, `--artifacts-max-bytes` (256G), `--artifacts-max-blob-bytes` (64G), `--input-workers` (2) |
 | `cmesh token create\|list\|revoke` | Per-worker tokens | `create [--name NAME] [--expires 30d]` (prints the token once), `list`, `revoke <ID\|NAME>` |
 | `cmesh worker` | Join as a worker | `-c`, `-f`, `-t` (shared or per-worker token), `-s/--slots`, `--memory` (MiB offered), `--tag`, `-n/--name`, `--state-dir` (`~/.computemesh/worker`), `--cache-max-bytes` (50G), `--keep-workspaces`, `--env-allow NAME,...`, `--gpus N\|none`, `--gpu-ids 0,2` |
 | `cmesh submit` | Submit one task per index | `--json`, `-r/--range a:b`, `--step`, `-n/--name`, `--cpus`, `--mem`, `--min-mem`, `--gpus`, `--vram` (MiB), `--require`, `--attempts` (3), `--timeout`, `--cwd`, `-e/--env K=V`, `--allow-secret-env NAME`, `--refuse-secret-env`, `-w/--wait`, `--request-id`, `--input PATH[:DEST]`, `--collect PATTERN`, `--max-output-bytes` (16G), `--after JOB`, `--inputs-from JOB` |

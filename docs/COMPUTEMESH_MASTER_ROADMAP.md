@@ -31,7 +31,8 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.6.1 | Bug fixes in the coordinator (a start while the database is locked, PR #63; why a service waits and the count of `token revoke`, PR #64) and in the worker (task directories that stayed behind, PR #64). A test with many jobs while programs are killed, and tests against the released versions. Protocol version and database schema unchanged. | **Released 2026-12-27** (tag `v1.6.1` at `eba7a84`, GitHub, crates.io, Homebrew tap), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.0 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.0 and rollbacks to them kept all jobs and output. It had no independent verification round. PRs #63 to #65 merged. |
 | 1.6.2 | Bug fix in the worker: a task that is stopped by its timeout, a cancel or a failed health check keeps what it printed (PR #67). Protocol version and database schema unchanged. | **Released 2026-12-28** (tag `v1.6.2` at `51c3853`, GitHub, crates.io, Homebrew tap), with the owner's authorization. The changelog inside the tag says 2026-12-27, the day it was tagged. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.1 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.1 and rollbacks to them kept all jobs and output. It had no independent verification round. PRs #67 and #68 merged. |
 | 1.6.3 | Bug fix for Linux in the coordinator, the workers and the clients: a connection that the other side closes no longer ends the program (PR #71). A tested list of the Sandbox versions that work (PR #70). Protocol version and database schema unchanged. | **Released 2026-12-31** (tag `v1.6.3` at `51e6206`, GitHub, crates.io, Homebrew tap), with the owner's authorization. The changelog inside the tag says 2026-12-29, the day it was prepared. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.2 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.2 and rollbacks to them kept all jobs and output. The fix itself was tested on Linux in CI only. It had no independent verification round. PRs #70, #71 and #72 merged. |
-| Later | See [Later](#later) | Not started. Blocked by the Phase 1 gate. |
+| Unreleased | The coordinator sends large new input files to two workers at a time (`--input-workers`). Protocol version and database schema unchanged. | **Tested.** Not released, no release number yet. |
+| Later | See [Later](#later) | Not started. No longer blocked by Alpha 001. |
 
 ## Phase 1: Alpha 001 release closure
 
@@ -232,7 +233,9 @@ These are for the owner. Nothing here is decided by this branch.
    - New Sandbox authority, obligation and restrictive-composition contracts are a separately reviewed milestone. The pinned Sandbox integration stays as it is.
 3. **Alpha 001: postponed entirely by the owner.** Its pins, acceptance
    contracts, isolation-case requirements and verdicts stay untouched until
-   the owner explicitly authorizes changes.
+   the owner explicitly authorizes changes. Since 2026-12-31 new features do
+   not wait for it: the owner lifted the Phase 1 gate. Entries below that
+   mention the gate describe the time before.
 4. **Done: IntelligenceOS `cmesh-json-v1`** was to land together with
    ComputeMesh 1.3, not before. It was merged on 2026-12-22, after the release.
    - It is pushed for separate independent review (CM13-03).
@@ -272,14 +275,22 @@ These are for the owner. Nothing here is decided by this branch.
 13. **Done: 1.6.3 release authorization.** The owner authorized the release
     on 2026-12-31. A patch release: one bug fix, no new options.
 
+14. **Done: features without Alpha 001.** The owner decided on 2026-12-31 that
+    Alpha 001 no longer blocks new features, and that sending inputs to two
+    workers at a time is built first. Merging and releasing it still need the
+    owner's authorization, as always.
+
 PRs #8 and #9 are closed as superseded by #11, with their branches kept.
 
 ## Later
 
-These stay **research** until the Phase 1 gate is closed, which needs every required Alpha 001 case to pass.
+These are **research**. They no longer wait for Alpha 001; each one starts when
+the owner decides so.
 
 - **First:** Linux broker backend validation; broker-isolated services.
 - **Then:** Scheduling policy, quotas, multi-coordinator.
+- **Open:** [Direct worker-to-worker transfer](design/worker-to-worker-transfer.md),
+  with questions for the owner.
 - **2.0:** Speculative. Not started, by instruction.
 
 A separate `NOETFORM_FABRIC_ARCHITECTURE.md` is not written yet. Its scope

@@ -470,6 +470,11 @@ impl Leases for CoordLeases {
             max_output_bytes: spec.max_output_bytes,
         })
     }
+
+    fn may_wait(&self, worker: WorkerId, lease: Lease) -> bool {
+        let st = self.0.lock();
+        st.sched.running_lease(worker, lease).is_some() && !st.sched.runs_time_limited(worker)
+    }
 }
 
 /// Checks the 1.1 artifact fields of a new job.

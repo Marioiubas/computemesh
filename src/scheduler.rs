@@ -2030,6 +2030,17 @@ impl Scheduler {
             .then_some(key)
     }
 
+    /// Whether `worker` holds any task with a time limit (`--timeout`).
+    pub fn runs_time_limited(&self, worker: WorkerId) -> bool {
+        self.workers.get(&worker).is_some_and(|w| {
+            w.inflight.keys().any(|(job, _)| {
+                self.jobs
+                    .get(job)
+                    .is_some_and(|j| j.spec.timeout_secs.is_some())
+            })
+        })
+    }
+
     /// Records that a held service replica's `Assign` was sent to its
     /// worker (after its start record committed). From now on losing the
     /// worker counts as a restart. No effect on any other lease.
@@ -3430,6 +3441,23 @@ mod tests {
         assert!(s.job_blocked_reasons(id).is_empty());
         assert_eq!(s.schedule()[0].worker, 2);
         check_invariants(&s);
+    }
+
+    #[test]
+    fn runs_time_limited_only_while_such_a_task_is_there() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, artifact_node("a", 2));
+        let mut j = job(1);
+        j.timeout_secs = None;
+        s.submit(j.clone()).unwrap();
+        s.schedule();
+        assert!(!s.runs_time_limited(1));
+        j.timeout_secs = Some(5);
+        s.submit(j).unwrap();
+        let timed = s.schedule().remove(0);
+        assert!(s.runs_time_limited(1));
+        accept(&mut s, &timed, true);
+        assert!(!s.runs_time_limited(1) && !s.runs_time_limited(99));
     }
 
     #[test]

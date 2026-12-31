@@ -40,6 +40,7 @@ inputs and outputs between clients and workers (see
 | `src/client.rs`, `src/bin/cmesh.rs` | Request/response client and the CLI. |
 | `src/artifacts/` | Content-addressed blob store, manifests, staging and collection (ADR 0001, [ARTIFACT_STORE.md](ARTIFACT_STORE.md)). One per node. |
 | `src/hub.rs` | 1.1: the coordinator's artifact hub: data-connection server, authorization rules, output checks, lease-fenced publication, pin reconciliation at start. |
+| `src/turns.rs` | Sends large new inputs to two workers at a time, or more if the link has room ([TRANSFER_PROTOCOL.md](TRANSFER_PROTOCOL.md#two-workers-at-a-time)). |
 | `src/transfer.rs` | 1.1: client side of data connections: input upload (`submit --input`), output download (`fetch`), worker fetch into and upload from its local cache. |
 | `src/dependencies.rs` | Job dependencies (`--inputs-from`): builds a dependent job's combined input manifest from its dependencies' published outputs (`deps/<job>/<index>/…`). The waiting / release / cascade logic itself is in the scheduler, which reports `DepEvent`s the coordinator persists. |
 

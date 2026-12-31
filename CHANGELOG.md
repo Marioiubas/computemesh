@@ -8,6 +8,20 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+### Added
+
+- **Large new input files go to two workers at a time**, so the first tasks of
+  a job start sooner and the last ones usually hardly later. Until now all
+  workers downloaded at once, shared the coordinator's link and waited until
+  the end. If two workers do not fill the link, the coordinator notices and
+  lets more in. That takes a moment, so on a link with room for all workers
+  the last ones start a few seconds later than before. Tasks with `--timeout`
+  never wait, a worker with a slow connection does not hold up the others for
+  long, and files under 8 MiB are sent at once as before.
+  `cmesh coordinator --input-workers N` changes the number; 0 turns it off.
+  Only the coordinator needs the new version. See
+  [docs/TRANSFER_PROTOCOL.md](docs/TRANSFER_PROTOCOL.md#two-workers-at-a-time).
+
 ## [1.6.3] - 2026-12-31
 
 A patch release with one bug fix, for Linux. It is in the coordinator, the

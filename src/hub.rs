@@ -43,6 +43,7 @@ use crate::protocol::{
     read_chunk, read_msg, send_msg, write_chunk, ArtifactStats, JobId, Lease, Msg, TaskResult,
     WorkerId, MAX_CHUNK, MAX_MISSING_DIGESTS,
 };
+use crate::turns::{Turn, Turns, MIN_WAIT_BYTES};
 
 /// Concurrent worker data connections the coordinator serves.
 pub const MAX_DATA_CONNS: usize = 64;
@@ -108,6 +109,11 @@ pub struct LeaseInfo {
 pub trait Leases: Send + Sync {
     /// `Some` iff `lease` is `Running` on `worker` right now.
     fn running(&self, worker: WorkerId, lease: Lease) -> Option<LeaseInfo>;
+
+    /// Whether `lease` may wait for its turn to be sent large inputs
+    /// ([`crate::turns`]): it is running, and `worker` runs no task with a
+    /// time limit. Such a task may be waiting for the same download.
+    fn may_wait(&self, worker: WorkerId, lease: Lease) -> bool;
 }
 
 /// One data operation, as far as authorization is concerned.
@@ -170,6 +176,12 @@ pub struct HubConfig {
     pub gc_min_idle: Duration,
     /// Abandoned resumable uploads are dropped after this.
     pub upload_idle: Duration,
+    /// Large new input files are sent to this many workers at a time, or more
+    /// while the link has room (0: to all at once). See [`crate::turns`].
+    pub input_workers: usize,
+    /// Never more than `input_workers`, room or not. For tests.
+    #[doc(hidden)]
+    pub input_workers_fixed: bool,
 }
 
 impl Default for HubConfig {
@@ -177,6 +189,8 @@ impl Default for HubConfig {
         Self {
             gc_min_idle: Duration::from_secs(3600),
             upload_idle: Duration::from_secs(600),
+            input_workers: crate::turns::DEFAULT_INPUT_WORKERS,
+            input_workers_fixed: false,
         }
     }
 }
@@ -188,6 +202,8 @@ pub struct Hub {
     conns: Arc<Semaphore>,
     /// Separate slots for admin data connections.
     admin_conns: Arc<Semaphore>,
+    /// Whose turn it is to be sent large inputs.
+    pub turns: Arc<Turns>,
     per_lease: Counter<Lease>,
     per_worker: Counter<WorkerId>,
     open_conns: AtomicUsize,
@@ -340,6 +356,7 @@ impl Hub {
     pub fn new(store: BlobStore, cfg: HubConfig) -> Self {
         Self {
             store,
+            turns: Turns::new(cfg.input_workers, cfg.input_workers_fixed),
             cfg,
             conns: Arc::new(Semaphore::new(MAX_DATA_CONNS)),
             admin_conns: Arc::new(Semaphore::new(MAX_ADMIN_DATA_CONNS)),
@@ -447,6 +464,7 @@ impl Hub {
     /// ([`Self::confirm_candidates`]), so nothing stays pinned.
     pub fn release_lease(&self, lease: Lease) {
         lock(&self.lease_budgets).remove(&lease);
+        self.turns.forget(lease);
         if let Err(e) = self.store.unpin(&candidate_owner(lease)) {
             warn!(lease, "cannot unpin candidates: {e}");
         }
@@ -727,6 +745,9 @@ impl Hub {
             }
         }
         let _open = Open(&self.open_conns, permit);
+        // Kept until the connection closes: a worker fetches all inputs of a
+        // task over one connection.
+        let mut turn: Option<Turn> = None;
 
         loop {
             let req = match tokio::time::timeout(DATA_IDLE, read_msg(&mut rd)).await {
@@ -892,7 +913,27 @@ impl Hub {
                         deny_req(&mut wr, e).await?;
                         return Ok(());
                     }
-                    self.handle_get(&mut wr, digest, offset).await?;
+                    if let (Principal::Worker { worker, lease }, false) =
+                        (&principal, manifest || !self.turns.is_on())
+                    {
+                        let store = self.store.clone();
+                        let size = blocking(move || store.size(&digest)).await?;
+                        let rest = size.ok().flatten().unwrap_or(0).saturating_sub(offset);
+                        if rest >= MIN_WAIT_BYTES && !turn.as_ref().is_some_and(Turn::is_valid) {
+                            drop(turn.take());
+                            let may = || leases.may_wait(*worker, *lease);
+                            turn = self.turns.wait(*worker, *lease, may).await;
+                            // The task may have ended meanwhile.
+                            facts.lease = facts_for_lease(&principal);
+                            if let Err(e) = authorize(&principal, DataOp::Get { manifest }, &facts)
+                            {
+                                deny_req(&mut wr, e).await?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    self.handle_get(&mut wr, digest, offset, turn.as_ref())
+                        .await?;
                 }
                 other => {
                     let name = format!("{other:?}");
@@ -1080,6 +1121,7 @@ impl Hub {
         wr: &mut W,
         digest: Digest,
         offset: u64,
+        turn: Option<&Turn>,
     ) -> Result<()> {
         let store = self.store.clone();
         let reader = match blocking(move || store.open_from(&digest, offset)).await? {
@@ -1095,6 +1137,10 @@ impl Hub {
             }
         };
         let size = reader.len();
+        // Small files say nothing about the link, and must not keep others
+        // waiting.
+        let large = size.saturating_sub(offset) >= MIN_WAIT_BYTES;
+        let sending = turn.filter(|_| large).map(Turn::sending);
         send_msg(wr, &Msg::Sending { size, offset }).await?;
         let mut reader = Some(reader);
         let mut buf = Vec::with_capacity(MAX_CHUNK);
@@ -1123,6 +1169,9 @@ impl Hub {
             reader = Some(r);
             buf = b;
             write_chunk(wr, &buf[..n]).await?;
+            if let Some(s) = &sending {
+                s.sent(n);
+            }
             self.downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
             if n == 0 {
                 return Ok(());
@@ -1475,6 +1524,9 @@ mod tests {
     impl Leases for Running {
         fn running(&self, _: WorkerId, _: Lease) -> Option<LeaseInfo> {
             lock(&self.0).then(lease)
+        }
+        fn may_wait(&self, _: WorkerId, _: Lease) -> bool {
+            *lock(&self.0)
         }
     }
 
