@@ -26,8 +26,9 @@ it, instead of from the coordinator.
 workers that need the same large, new files. With two it gains nothing for one
 file and some time for many files. On shared Wi-Fi it is slower than today.
 A worker beside the coordinator does not count, because it needs no network.
-[A smaller change](#a-smaller-change-first) helps with any number of workers
-and opens no port.
+[A smaller change](#a-smaller-change-first), sending a new file to two workers
+at a time, was measured with a prototype. It needs more than two workers and
+opens no port.
 
 ## Problem
 
@@ -49,7 +50,9 @@ Time until every worker has 2 GB of new input, over links of 110 MB/s. This
 is a **simulation**, not a measurement: it leaves out disks, CPU and
 connection set-up. It uses the rules under [Choosing a source](#choosing-a-source). The
 figures for 20 files also depend on the order in which files are handed out, so
-read them as approximate.
+read them as approximate. It also assumes that one worker can fill a link. A
+2012 Mac mini took in only 79 MB/s from one transfer, so with such machines
+direct transfer gains less than shown.
 
 | Workers | Today | Direct, one 2 GB file | Direct, 20 files of 100 MB |
 |---:|---:|---:|---:|
@@ -325,23 +328,59 @@ the scheduler, so that all its orderings can be tested.
 
 Today all workers fetch the same new file at once and share the coordinator's
 link, so all of them wait until the end. The coordinator could instead serve
-one worker at a time.
+**two workers at a time**. It opens no port, needs no new trust, and works on
+Wi-Fi. Only the coordinator changes.
 
-With 4 workers and 2 GB (calculated):
+An earlier version of this document proposed one worker at a time and
+calculated that the last worker would be ready no later than today. A
+prototype showed that this is wrong.
 
-| | First worker ready | Average | Last |
+### Measured
+
+A coordinator on a MacBook sent one new 150 MB file over Wi-Fi to 4 workers.
+The workers were the released 1.3.0, unmodified. Median of 5 runs:
+
+| | 1st ready | 2nd | 3rd | 4th |
+|---|---:|---:|---:|---:|
+| Today | 8.0 s | 8.0 s | 8.0 s | 8.0 s |
+| One at a time | 3.2 s | 5.7 s | 8.2 s | 10.6 s |
+| Two at a time | 4.2 s | 4.2 s | 8.3 s | 8.3 s |
+
+One worker at a time did not fill the link: 55 to 62 MB/s, against 72
+to 76 MB/s for four at once.
+
+With an emulated link of 40 MB/s, 4 workers and a 100 MB file (median of 3 to
+6 runs):
+
+| Time until the job was done | Today | One at a time | Two at a time |
 |---|---:|---:|---:|
-| Today | 73 s | 73 s | 73 s |
-| One at a time | 18 s | 45 s | 73 s |
+| 12 tasks of 3 s | 21.0 s | 18.0 s | 18.9 s |
+| 4 tasks, one worker limited to 5 MB/s | 20.3 s | 25.5 s | 25.5 s |
+| The same, once that worker is known to be slow | 20.3 s | 20.3 s | 20.3 s |
 
-* It opens no port, needs no new trust, and works on Wi-Fi.
-* It does not reduce what the coordinator sends, and the last worker is no
-  faster.
-* It needs the same limits as above: wait at most 60 s, and not at all for
-  a task with `--timeout`. Today's workers give up when the coordinator is silent for
-  120 s, so a longer wait would fail their tasks. With many workers or large
-  files the gain is therefore smaller.
+* The whole job gets faster only if it has more tasks than workers. Otherwise
+  some results come earlier, but the job ends at the same time.
+* A slow worker that has to wait its turn makes the job end later. The
+  coordinator learns its speed only by sending to it. The prototype then
+  remembers it for an hour.
+
+### What it needs
+
+* A worker keeps its turn for all files of its task.
+* A worker slower than 8 MB/s loses its turn, keeps receiving, and does not
+  wait again.
+* A task waits at most 60 s, and not at all with `--timeout`. Today's workers
+  give up when the coordinator is silent for 120 s, so a longer wait would
+  fail their tasks.
 * It too is a new feature behind the Phase 1 gate.
+
+### Not measured
+
+* Workers on separate or wired machines: all 4 ran on one Mac mini, through
+  one SSH tunnel.
+* More than 4 workers, cancelling a waiting task, a coordinator restart, and
+  uploads at the same time.
+* The prototype did not skip the wait for tasks with `--timeout`.
 
 ## Alternatives not chosen
 
@@ -364,5 +403,5 @@ With 4 workers and 2 GB (calculated):
 1. Is an optional open port on workers acceptable at all?
 2. Is a revocation delay of up to 20 s, for files the worker was already
    allowed to read, acceptable?
-3. Should the smaller change come first?
+3. Should the smaller change, two workers at a time, come first?
 4. Does any of this start before Alpha 001 is complete?
