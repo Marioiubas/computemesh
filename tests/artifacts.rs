@@ -1052,9 +1052,18 @@ async fn cancel_stops_an_artifact_task_and_releases_its_candidates() {
         .owners_with_prefix("candidate:")
         .unwrap()
         .is_empty());
-    let (_, tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
-    assert_eq!(tasks[0].status, TaskStatus::Cancelled);
-    let r = tasks[0].last.as_ref().unwrap();
+    // The worker removes the workspace and reports the result at the same
+    // time, so the result can arrive a moment later.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let r = loop {
+        let (_, mut tasks, _) = c.job_tasks(id, false, true, None).await.unwrap();
+        assert_eq!(tasks[0].status, TaskStatus::Cancelled);
+        if let Some(r) = tasks[0].last.take() {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "the result never arrived");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     assert!(r.outputs.is_none());
     assert_eq!(r.stdout_tail, "made\n");
 }
