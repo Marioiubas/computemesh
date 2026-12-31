@@ -8,7 +8,7 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
-## [1.6.3] - 2026-12-29
+## [1.6.3] - 2026-12-31
 
 A patch release with one bug fix, for Linux. It is in the coordinator, the
 workers and the clients, so upgrade all of them on Linux, in any order. On
