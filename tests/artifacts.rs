@@ -13,8 +13,8 @@ use computemesh::client::Client;
 use computemesh::coordinator::{Coordinator, CoordinatorConfig, Credentials};
 use computemesh::hub::{candidate_owner, job_owner, Hub};
 use computemesh::protocol::{
-    features, read_msg, write_msg, DataPurpose, JobId, JobSpec, JobView, Msg, NodeInfo, TaskResult,
-    TaskSpec, TaskStatus, PROTOCOL_VERSION,
+    features, read_msg, write_msg, DataPurpose, HealthCheck, JobId, JobSpec, JobView, Msg,
+    NodeInfo, Probe, ServiceSpec, TaskResult, TaskSpec, TaskStatus, PROTOCOL_VERSION,
 };
 use computemesh::scheduler::NEEDS_ARTIFACTS;
 use computemesh::transfer::{self, Connector, DataConn};
@@ -1996,6 +1996,29 @@ async fn tasks_with_a_time_limit_never_wait_for_a_turn() {
     a.conn.get_begin(blob, false, 0).await.unwrap();
     let mut timed = held(&m, &mut c, md, Some(600)).await;
     soon(get_all(&mut timed.conn, blob)).await.unwrap();
+
+    // The same for a service that has to pass a health check in time.
+    let mut info = node("service", 1);
+    info.features = vec![features::ARTIFACTS.into(), features::SERVICES.into()];
+    let mut service = rogue_with(&m, info).await;
+    let mut j = job("true", 1);
+    j.inputs = Some(md);
+    j.timeout_secs = None;
+    j.service = Some(ServiceSpec {
+        port: true,
+        health: Some(HealthCheck {
+            probe: Probe::Tcp,
+            interval_secs: 5,
+            timeout_secs: 3,
+            failure_threshold: 3,
+            start_period_secs: 60,
+        }),
+        max_backoff_secs: 300,
+    });
+    c.submit(j).await.unwrap();
+    let task = service.assignment().await;
+    let mut conn = service.data(&m, task.lease).await;
+    soon(get_all(&mut conn, blob)).await.unwrap();
 
     // Nor does a task without one while its worker also runs one with a
     // limit, which may need the same file. Here that task arrives while the

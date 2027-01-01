@@ -48,13 +48,15 @@ take part.
 **If two workers do not fill the link, more are let in.** The coordinator
 starts with one worker, adds the second and measures. As long as more workers
 make the total clearly faster, it adds more. It also tries more when the total
-drops, because slower workers may have the turns by then.
+drops, because slower workers may have the turns by then. If more workers did
+not help, it tries again after 20 s, and then after longer and longer pauses
+of up to 5 minutes, because the link may only have had a bad moment.
 
 **This costs time when the link has room for everybody.** Measuring takes a
 moment, so the last worker is then usually 1 to 5 s later than if all had
 started at once. With workers of very different speeds it can be more, because
-a slow one may have to wait first; a task never waits longer than 60 s. If
-your link has room for all workers, use `--input-workers 0`.
+a slow one may have to wait first; a task waits at most 60 s. If the link has a
+bad moment just while more are tried, it can be some 20 s more. If your link has room for all workers, use `--input-workers 0`.
 
 `cmesh coordinator --input-workers N` sets how many are served at a time when
 the link is full. It is not an upper limit. 0 sends to all at once, as in 1.6.
@@ -65,9 +67,15 @@ the link is full. It is not an upper limit. 0 sends to all at once, as in 1.6.
   While the worker checks and stores a file, its turn does not count, so
   others are served. The others follow in the order in which they asked.
 * **A task with `--timeout` never waits**, and neither does any other task on
-  the same worker while it is there: both may need the same file.
-* A task waits at most 60 s in total, then it is served anyway. At most 32
-  connections wait; further ones are served at once.
+  the same worker while it is there: both may need the same file. The same
+  goes for a service with a health check until it is ready, because its start
+  period includes the download.
+* A task waits at most 60 s in total, then it is served anyway. The time it
+  waits for another task on the same worker to download the same file does not
+  count, and a new attempt starts from zero.
+* At most 32 connections wait; further ones are served at once. So with more
+  than about 34 workers at a time the gain gets smaller, and with 64 it is
+  gone.
 * A worker that receives less than 8 MB/s, and less than a quarter of what the
   others receive on average, loses its turn but goes on receiving. It does not wait again
   for 10 minutes, or until it reconnects.

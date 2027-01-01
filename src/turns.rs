@@ -64,6 +64,13 @@ const FAST_LINK: f64 = 160e6;
 const DROPPED: f64 = 0.7;
 /// Added workers may stay if they make the total this much faster.
 const HELPS: f64 = 1.15;
+/// If more workers did not help, they are tried again after this long, as
+/// long as some wait: one bad moment of the link must not decide for good.
+/// Each time in vain doubles the pause.
+const TRY_AGAIN: Duration = Duration::from_secs(20);
+const TRY_AGAIN_MAX: Duration = Duration::from_secs(320);
+/// Such a try ends after this long, if too few workers are left to measure.
+const TRY_ENDS: Duration = Duration::from_secs(10);
 /// A worker is slow if it gets less than this part of what the others get on
 /// average, over this many seconds of sending, and less than this many bytes
 /// per second. Workers faster than [`FAST_LINK`] are left out, as they may be
@@ -166,6 +173,11 @@ struct State {
     /// All holders together, while as many are active as allowed.
     meter: Meter,
     last_tick: Option<Instant>,
+    /// While the link is full: when to try more again. During such a try:
+    /// when to give it up.
+    try_at: Option<Instant>,
+    /// How long to wait before the next one.
+    pause: Duration,
 }
 
 impl State {
@@ -182,6 +194,8 @@ impl State {
             allowed: if fixed { limit } else { 1 },
             meter: Meter::default(),
             last_tick: None,
+            try_at: None,
+            pause: TRY_AGAIN,
         }
     }
 
@@ -209,6 +223,7 @@ impl State {
             // Other workers, maybe at another time: measure anew.
             (self.link, self.allowed) = (Link::Unknown, 1);
             self.meter = Meter::default();
+            (self.try_at, self.pause) = (None, TRY_AGAIN);
         }
         let first = match self.queue.front() {
             None => true,
@@ -318,8 +333,55 @@ impl State {
         let secs = self.meter.secs / self.allowed.max(1) as f64;
         let enough = secs >= WINDOW && self.meter.bytes >= WINDOW_BYTES;
         if !self.fixed && (enough || secs >= WINDOW_MAX) {
+            let tried = matches!(self.link, Link::Trying(..));
             self.judge_link();
+            match self.link {
+                Link::Full { .. } if tried => self.try_later(now),
+                Link::Full { .. } => {}
+                _ => (self.try_at, self.pause) = (None, TRY_AGAIN),
+            }
         }
+        if self.try_at.is_some_and(|at| now >= at) {
+            self.try_again(now);
+        }
+    }
+
+    fn try_later(&mut self, now: Instant) {
+        self.try_at = Some(now + self.pause);
+        self.pause = (2 * self.pause).min(TRY_AGAIN_MAX);
+    }
+
+    /// Tries more workers although they did not help before, or ends that.
+    fn try_again(&mut self, now: Instant) {
+        match self.link {
+            Link::Full { now: total, .. } => {
+                let mut waiting: Vec<_> = self.queue.iter().map(|(_, w)| *w).collect();
+                waiting.sort_unstable();
+                waiting.dedup();
+                if waiting.is_empty() {
+                    return;
+                }
+                let k = self.allowed;
+                self.link = Link::Trying(k, total);
+                // Exactly as many as there will be, or it could not be measured.
+                // Those let in by an earlier try may still be here.
+                self.allowed = (k + k.min(waiting.len()))
+                    .max(self.active(now))
+                    .min(crate::hub::MAX_DATA_CONNS);
+                self.try_at = Some(now + TRY_ENDS);
+            }
+            Link::Trying(k, total) => {
+                self.link = Link::Full {
+                    now: total,
+                    best: total,
+                    fewer: None,
+                };
+                self.allowed = k;
+                self.try_later(now);
+            }
+            Link::Unknown => return,
+        }
+        self.meter = Meter::default();
     }
 
     /// Decides how many workers are served at a time from now on.
@@ -706,6 +768,8 @@ mod tests {
         store: f64,
         /// The link changes by up to this part, every 0.1 s.
         noise: f64,
+        /// From when to when the link carries only 40 MB/s.
+        dip: std::ops::Range<f64>,
     }
 
     /// The speed of a worker beside the coordinator.
@@ -759,7 +823,12 @@ mod tests {
                         .wrapping_mul(6364136223846793005)
                         .wrapping_add(1442695040888963407);
                     let r = (random >> 33) as f64 / (1u64 << 31) as f64;
-                    link = self.link * (1.0 + self.noise * (2.0 * r - 1.0));
+                    let full = if self.dip.contains(&secs) {
+                        40.0
+                    } else {
+                        self.link
+                    };
+                    link = full * (1.0 + self.noise * (2.0 * r - 1.0));
                 }
                 for (i, w) in ws.iter_mut().enumerate() {
                     if w.done.is_some() {
@@ -839,6 +908,7 @@ mod tests {
             files: 1,
             store: 0.05,
             noise: 0.0,
+            dip: 0.0..0.0,
         }
     }
 
@@ -899,6 +969,97 @@ mod tests {
             let (all, two) = (mean(&n.run(0)), mean(&n.run(2)));
             println!("{name}: mean {all:.1} -> {two:.1}");
             assert!(two < 0.85 * all, "{name}: mean {two}, was {all}");
+        }
+    }
+
+    /// The link has room for all, but not for a moment, maybe just when more
+    /// workers are tried.
+    #[test]
+    fn one_bad_moment_of_the_link_does_not_decide_for_good() {
+        // With 5, 8 and 12 workers, those let in by the first try are more
+        // than the next one would allow.
+        for (workers, limit) in [(8, 2), (5, 2), (8, 3), (12, 1)] {
+            for (secs, from) in (0..24).map(|i| ([0.5, 1.0, 2.0][i % 3], i as f64 * 0.25)) {
+                let n = Net {
+                    dip: from..from + secs,
+                    ..net(1000.0, vec![20.0; workers], 1000.0)
+                };
+                let (all, few) = (n.run(0)[workers - 1], n.run(limit)[workers - 1]);
+                assert!(
+                    few < all + TRY_AGAIN.as_secs_f64() + 5.0,
+                    "{workers} workers, limit {limit}, {secs} s from {from}: {few}, was {all}"
+                );
+            }
+        }
+    }
+
+    /// `n` workers want files all the time, over a link that two fill. Those
+    /// let in to try more leave again after it, or already at its start.
+    /// Returns when each try began and how long it took, in seconds.
+    fn tries_on_a_full_link(n: usize, leave_early: bool) -> Vec<(f64, f64)> {
+        let (mut s, t) = (State::new(2, false), Instant::now());
+        let mut tickets = vec![None; n];
+        let mut turns: Vec<Option<(u64, u64)>> = vec![None; n];
+        let mut tries = Vec::new();
+        let mut began = None;
+        for step in 0..12_000 {
+            let secs = step as f64 * TICK.as_secs_f64();
+            let now = t + TICK * step;
+            s.tick(now);
+            let trying = s.allowed > 2;
+            for w in 0..n {
+                if turns[w].is_some() {
+                    continue;
+                }
+                if trying && leave_early {
+                    tickets[w].take().into_iter().for_each(|t| s.leave_queue(t));
+                    continue;
+                }
+                match s.ask(now, w as u64, tickets[w]) {
+                    Answer::Wait(ticket) => tickets[w] = Some(ticket),
+                    Answer::Go(id) => {
+                        tickets[w].take().into_iter().for_each(|t| s.leave_queue(t));
+                        let id = id.unwrap();
+                        turns[w] = Some((id, s.start_send(now, id)));
+                    }
+                }
+            }
+            let part = 10_000_000 / turns.iter().flatten().count();
+            for (id, send) in turns.iter().flatten() {
+                s.sent(now, *id, *send, part);
+            }
+            match began {
+                None if s.allowed > 2 => began = Some(secs),
+                Some(from) if s.allowed == 2 => {
+                    tries.push((from, secs - from));
+                    began = None;
+                    for (id, send) in turns.iter_mut().skip(2).filter_map(Option::take) {
+                        s.end_send(now, id, send);
+                        s.release(now, id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(began.is_none(), "{n}: still trying");
+        tries
+    }
+
+    #[test]
+    fn trying_again_in_vain_is_short_and_becomes_rare() {
+        assert_eq!(tries_on_a_full_link(2, false), [], "nobody waits");
+        for (n, leave_early) in [(3, false), (4, false), (10, false), (4, true)] {
+            let tries = tries_on_a_full_link(n, leave_early);
+            println!("{n} {leave_early}: {tries:.1?}");
+            // In 1200 s: after 20, 40, 80, 160, 320 and 320 s.
+            assert!((4..=6).contains(&tries.len()), "{n}: {tries:?}");
+            for (i, (from, took)) in tries.iter().enumerate() {
+                let limit = if leave_early { 10.5 } else { 3.0 };
+                assert!(*took < limit, "{n}: {tries:?}");
+                let pause = (TRY_AGAIN * (1 << i)).min(TRY_AGAIN_MAX).as_secs_f64();
+                let before = i.checked_sub(1).map_or(0.0, |i| tries[i].0 + tries[i].1);
+                assert!(from - before >= pause - 0.2, "{n}: {tries:?}");
+            }
         }
     }
 

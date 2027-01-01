@@ -8,6 +8,15 @@ the failure semantics only change in backward-compatible ways.
 
 ## [Unreleased]
 
+## [1.7.0] - 2027-01-01
+
+One new feature, in the coordinator: large new input files go to two workers
+at a time. It is on by default. Only the coordinator needs the new version.
+The wire protocol version, the database schema and the fields of the `--json`
+output are the same as in 1.6.3, so it works with 1.3 to 1.6.3 clients and
+workers, and a coordinator can go back to 1.6.3 (without `--input-workers`,
+which 1.6.3 does not know).
+
 ### Added
 
 - **Large new input files go to two workers at a time**, so the first tasks of
@@ -16,8 +25,9 @@ the failure semantics only change in backward-compatible ways.
   the end. If two workers do not fill the link, the coordinator notices and
   lets more in. That takes a moment, so on a link with room for all workers
   the last ones start a few seconds later than before. Tasks with `--timeout`
-  never wait, a worker with a slow connection does not hold up the others for
-  long, and files under 8 MiB are sent at once as before.
+  never wait, and neither do services with a health check while they start. A
+  worker with a slow connection does not hold up the others for long, and
+  files under 8 MiB are sent at once as before.
   `cmesh coordinator --input-workers N` changes the number; 0 turns it off.
   Only the coordinator needs the new version. See
   [docs/TRANSFER_PROTOCOL.md](docs/TRANSFER_PROTOCOL.md#two-workers-at-a-time).

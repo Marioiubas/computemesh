@@ -2030,15 +2030,21 @@ impl Scheduler {
             .then_some(key)
     }
 
-    /// Whether `worker` holds any task with a time limit (`--timeout`).
+    /// Whether `worker` holds any task whose time is limited while it fetches
+    /// its inputs: by `--timeout`, or by the start period of a service with a
+    /// health check that is not ready yet.
     pub fn runs_time_limited(&self, worker: WorkerId) -> bool {
-        self.workers.get(&worker).is_some_and(|w| {
-            w.inflight.keys().any(|(job, _)| {
-                self.jobs
-                    .get(job)
-                    .is_some_and(|j| j.spec.timeout_secs.is_some())
-            })
-        })
+        let limited = |&(job, slot): &(JobId, usize)| {
+            let Some(j) = self.jobs.get(&job) else {
+                return false;
+            };
+            let checked = j.spec.service.as_ref().is_some_and(|s| s.health.is_some());
+            let ready = (j.tasks.get(slot)).is_some_and(|t| t.replica == Some(ReplicaState::Ready));
+            j.spec.timeout_secs.is_some() || (checked && !ready)
+        };
+        self.workers
+            .get(&worker)
+            .is_some_and(|w| w.inflight.keys().any(limited))
     }
 
     /// Records that a held service replica's `Assign` was sent to its
@@ -3458,6 +3464,37 @@ mod tests {
         assert!(s.runs_time_limited(1));
         accept(&mut s, &timed, true);
         assert!(!s.runs_time_limited(1) && !s.runs_time_limited(99));
+    }
+
+    /// The start period of a health check includes the download.
+    #[test]
+    fn a_service_is_time_limited_until_its_health_check_passes() {
+        let mut s = Scheduler::new();
+        s.add_worker(1, service_node("a", 4));
+        s.submit(service(1)).unwrap();
+        s.schedule();
+        assert!(!s.runs_time_limited(1), "nothing checks it");
+        let mut j = service(1);
+        j.service.as_mut().unwrap().health = Some(crate::protocol::HealthCheck {
+            probe: Probe::Tcp,
+            interval_secs: 5,
+            timeout_secs: 3,
+            failure_threshold: 3,
+            start_period_secs: 60,
+        });
+        let (id, _) = s.submit(j).unwrap();
+        let a = s.schedule().remove(0);
+        assert!(s.runs_time_limited(1));
+        for (state, limited) in [(ReplicaState::Starting, true), (ReplicaState::Ready, false)] {
+            s.set_replica_status(1, id, 0, a.task.lease, state, Some(8080));
+            assert_eq!(s.runs_time_limited(1), limited);
+        }
+        // Its next start counts again.
+        accept(&mut s, &a, false);
+        let entry = s.delayed.pop_first().unwrap();
+        s.delayed.insert((Instant::now(), entry.1, entry.2));
+        assert_eq!(s.schedule().len(), 1);
+        assert!(s.runs_time_limited(1));
     }
 
     #[test]

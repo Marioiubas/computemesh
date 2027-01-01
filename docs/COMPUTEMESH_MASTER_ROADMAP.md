@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2026-12-31, after the release of `v1.6.3`.
+Status as of 2027-01-01, prepared for `v1.7.0`, which is not released yet.
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -31,7 +31,7 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.6.1 | Bug fixes in the coordinator (a start while the database is locked, PR #63; why a service waits and the count of `token revoke`, PR #64) and in the worker (task directories that stayed behind, PR #64). A test with many jobs while programs are killed, and tests against the released versions. Protocol version and database schema unchanged. | **Released 2026-12-27** (tag `v1.6.1` at `eba7a84`, GitHub, crates.io, Homebrew tap), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.0 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.0 and rollbacks to them kept all jobs and output. It had no independent verification round. PRs #63 to #65 merged. |
 | 1.6.2 | Bug fix in the worker: a task that is stopped by its timeout, a cancel or a failed health check keeps what it printed (PR #67). Protocol version and database schema unchanged. | **Released 2026-12-28** (tag `v1.6.2` at `51c3853`, GitHub, crates.io, Homebrew tap), with the owner's authorization. The changelog inside the tag says 2026-12-27, the day it was tagged. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.1 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.1 and rollbacks to them kept all jobs and output. It had no independent verification round. PRs #67 and #68 merged. |
 | 1.6.3 | Bug fix for Linux in the coordinator, the workers and the clients: a connection that the other side closes no longer ends the program (PR #71). A tested list of the Sandbox versions that work (PR #70). Protocol version and database schema unchanged. | **Released 2026-12-31** (tag `v1.6.3` at `51e6206`, GitHub, crates.io, Homebrew tap), with the owner's authorization. The changelog inside the tag says 2026-12-29, the day it was prepared. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.2 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.2 and rollbacks to them kept all jobs and output. The fix itself was tested on Linux in CI only. It had no independent verification round. PRs #70, #71 and #72 merged. |
-| Unreleased | The coordinator sends large new input files to two workers at a time (`--input-workers`). Protocol version and database schema unchanged. | **Tested.** Not released, no release number yet. |
+| 1.7.0 | The coordinator sends large new input files to two workers at a time (`--input-workers`, PR #76). Protocol version and database schema unchanged. | **Prepared, not released.** Waiting for the owner's authorization to merge, tag and publish. |
 | Later | See [Later](#later) | Not started. No longer blocked by Alpha 001. |
 
 ## Phase 1: Alpha 001 release closure
@@ -124,12 +124,13 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 - **The client refuses services on an old coordinator.** `submit_with_id` now refuses services when the coordinator lacks the `services` feature. An older coordinator would run each replica once, as a task.
 - **The JSON output shows each worker's broker.** In `cmesh status --json`, each worker gains `broker: {contract, policy_digest} | null`. This is a compatible addition within `computemesh.cli/v1`.
 
-## Compatibility matrix (1.6.3)
+## Compatibility matrix (1.7.0)
 
-"1.3" in this table also covers 1.4 to 1.6, unless a row names them.
+"1.3" in this table also covers 1.4 to 1.7, unless a row names them.
 
 | Combination | Behaviour |
 |---|---|
+| 1.7 with 1.3 to 1.6.3 clients, coordinators or workers | Everything the older one has works both ways. Sending to two workers at a time needs only a 1.7 coordinator. |
 | 1.6.3 with 1.6.0 to 1.6.2 clients, coordinators or workers | Everything works both ways. On Linux, a program older than 1.6.3 can still end when its connection closes. |
 | 1.6.2 with 1.6.0 or 1.6.1 clients, coordinators or workers | Everything works both ways. A stopped task keeps its output if its worker has 1.6.2. |
 | 1.6.1 with 1.6.0 clients, coordinators or workers | Everything works both ways. Each fix needs 1.6.1 only on the machine it is for: the coordinator, or the worker for the task directories. |
@@ -137,7 +138,7 @@ Conflict resolutions in the 1.3 merge, beyond keeping both sides' fields:
 | 1.5.1 with 1.5.0 or older coordinators or workers | Everything the older one has works both ways. Waiting for space on a full coordinator disk needs 1.5.1 on both; otherwise the attempt fails, as before. |
 | 1.5 with 1.3 or 1.4 clients, coordinators or workers | Everything the older one has works both ways. The storage fixes and the placement of retries need only a 1.5 coordinator, and `fetch --flatten` only a 1.5 client. |
 | 1.4 with 1.3 clients, coordinators or workers | Everything 1.3 has works both ways. A job's isolation is shown only if the client and the coordinator are both 1.4; a 1.4 client shows `unknown` for a 1.3 coordinator. `--env-allow` needs only a 1.4 worker, and the `--env` name check only a 1.4 client. |
-| 1.3 to 1.5 database opened by 1.5 or 1.6, and back | Same schema (4), so both work. |
+| 1.3 to 1.6 database opened by 1.5 to 1.7, and back | Same schema (4), so both work. |
 | 1.3 client, 1.0–1.2 coordinator | Plain jobs work. The client refuses services, broker jobs, GPU jobs (before 1.2) and dependencies (before 1.2), and never sends them. |
 | 1.3 coordinator, 1.0–1.2 worker | Plain jobs run. Service replicas and broker jobs are never placed on it, because it advertises neither feature. They wait with a reason. |
 | 1.3 worker without `--broker` | Runs native jobs only. Broker jobs are not placed on it. |
@@ -180,8 +181,9 @@ refused, and which limits are enforced versus only reserved. In short:
   request. macOS cannot enforce memory or process counts, and nothing
   claims it does.
 
-## Known limitations (1.6.3)
+## Known limitations (1.7.0)
 
+- **On a link with room for all workers, the last ones start a large new input a few seconds later than in 1.6**, or some 20 s later if the link has a bad moment just then. `--input-workers 0` avoids it. See [TRANSFER_PROTOCOL.md](TRANSFER_PROTOCOL.md#two-workers-at-a-time).
 - **A stopped task loses what its program had not written yet**, for example Python without `-u`. See [failure-semantics.md](failure-semantics.md#a-task-exceeds---timeout).
 - **What a task used is a lower bound on Linux and macOS**, and is not measured for broker tasks. See [platforms.md](platforms.md#what-a-task-used).
 - **A task that waits for space on the coordinator's disk holds its slot**, for as long as it takes. Free some space, or cancel the job.
@@ -279,6 +281,10 @@ These are for the owner. Nothing here is decided by this branch.
     Alpha 001 no longer blocks new features, and that sending inputs to two
     workers at a time is built first. Merging and releasing it still need the
     owner's authorization, as always.
+
+15. **1.7.0: release authorization.** The owner asked to prepare it on
+    2026-12-31. It adds an option and changes how large new input files are
+    sent, so it is not a patch release.
 
 PRs #8 and #9 are closed as superseded by #11, with their branches kept.
 
