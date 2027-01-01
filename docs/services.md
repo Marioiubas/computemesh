@@ -73,6 +73,8 @@ replica's state goes like this:
 1. **starting:** it was just started. It is checked every second.
    - Failures don't count for the first `--start-period` seconds (default 60;
      900 for `--runtime`), because a model can take minutes to load.
+   - Downloading the input files counts towards it. If the download takes
+     longer, the replica is restarted, so allow more time for large files.
 2. **ready:** a check passed. The replica is listed as an endpoint and is
    checked every `--health-interval` seconds (default 5).
 3. **unhealthy:** a check failed after it was ready. It is removed from the

@@ -1,6 +1,6 @@
 # ComputeMesh master roadmap
 
-Status as of 2027-01-01, prepared for `v1.7.0`, which is not released yet.
+Status as of 2027-01-01, after the release of `v1.7.0`.
 
 Every capability below is labelled with one of four states, and they are not
 interchangeable:
@@ -31,7 +31,7 @@ No capability is **independently accepted** yet. Alpha 001 remains
 | 1.6.1 | Bug fixes in the coordinator (a start while the database is locked, PR #63; why a service waits and the count of `token revoke`, PR #64) and in the worker (task directories that stayed behind, PR #64). A test with many jobs while programs are killed, and tests against the released versions. Protocol version and database schema unchanged. | **Released 2026-12-27** (tag `v1.6.1` at `eba7a84`, GitHub, crates.io, Homebrew tap), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.0 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.0 and rollbacks to them kept all jobs and output. It had no independent verification round. PRs #63 to #65 merged. |
 | 1.6.2 | Bug fix in the worker: a task that is stopped by its timeout, a cancel or a failed health check keeps what it printed (PR #67). Protocol version and database schema unchanged. | **Released 2026-12-28** (tag `v1.6.2` at `51c3853`, GitHub, crates.io, Homebrew tap), with the owner's authorization. The changelog inside the tag says 2026-12-27, the day it was tagged. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.1 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.1 and rollbacks to them kept all jobs and output. It had no independent verification round. PRs #67 and #68 merged. |
 | 1.6.3 | Bug fix for Linux in the coordinator, the workers and the clients: a connection that the other side closes no longer ends the program (PR #71). A tested list of the Sandbox versions that work (PR #70). Protocol version and database schema unchanged. | **Released 2026-12-31** (tag `v1.6.3` at `51e6206`, GitHub, crates.io, Homebrew tap), with the owner's authorization. The changelog inside the tag says 2026-12-29, the day it was prepared. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.2 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.2 and rollbacks to them kept all jobs and output. The fix itself was tested on Linux in CI only. It had no independent verification round. PRs #70, #71 and #72 merged. |
-| 1.7.0 | The coordinator sends large new input files to two workers at a time (`--input-workers`, PR #76). Protocol version and database schema unchanged. | **Prepared, not released.** Waiting for the owner's authorization to merge, tag and publish. |
+| 1.7.0 | The coordinator sends large new input files to two workers at a time (`--input-workers`, PR #76). Protocol version and database schema unchanged. | **Released 2027-01-01** (tag `v1.7.0` at `88b176e`, GitHub, crates.io, Homebrew tap), with the owner's authorization. CI passed, including the broker tests on Linux and macOS. All five release archives and both `.deb` packages are byte-identical to the reviewed build, both macOS targets were rebuilt byte-identical outside CI, and the crates.io package matches the tag. The released binary passed `scripts/test-versions.py` against 1.1.0 to 1.6.3 (macOS arm64); upgrades from 1.3.0, 1.4.1, 1.5.1 and 1.6.3 and rollbacks to them kept all jobs and output. The released binaries also sent large files from a Mac to five workers on one Linux machine: a service with a health check did not wait for a turn, and the coordinator tried more workers again after about 20 s. It had no independent verification round. PRs #76 and #77 merged. |
 | Later | See [Later](#later) | Not started. No longer blocked by Alpha 001. |
 
 ## Phase 1: Alpha 001 release closure
@@ -282,8 +282,8 @@ These are for the owner. Nothing here is decided by this branch.
     workers at a time is built first. Merging and releasing it still need the
     owner's authorization, as always.
 
-15. **1.7.0: release authorization.** The owner asked to prepare it on
-    2026-12-31. It adds an option and changes how large new input files are
+15. **Done: 1.7.0 release authorization.** The owner authorized the release
+    on 2027-01-01. It adds an option and changes how large new input files are
     sent, so it is not a patch release.
 
 PRs #8 and #9 are closed as superseded by #11, with their branches kept.
