@@ -132,7 +132,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-26.04, macos-15]
         # The Sandbox revision ComputeMesh is tested against. Changing it is
         # a reviewed edit (docs/COMPUTEMESH_MASTER_ROADMAP.md records it).
         sandbox: [1893840fd026b0ca6aa4eeb0f8e6831f9f090c85]
@@ -153,15 +153,17 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap build-essential cmake
           # Ubuntu 23.10+ gates unprivileged user namespaces behind AppArmor;
-          # grant them to the system bwrap only, as Sandbox's installer does.
-          gate=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [ -f "$gate" ] && [ "$(cat "$gate")" = "1" ]; then
+          # grant them to the system bwrap only, and only where it has none:
+          # Ubuntu 26.04 ships its own profile, and a second one breaks both.
+          if ! bwrap --unshare-user --unshare-net --ro-bind / / /bin/true; then
             sudo install -m 0644 sandbox/code/packaging/apparmor/broker-bwrap /etc/apparmor.d/broker-bwrap
             sudo apparmor_parser -r /etc/apparmor.d/broker-bwrap
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          # The action's own key does not tell two Ubuntu versions apart.
+          key: ${{ matrix.os }}
           workspaces: |
             . -> target
             sandbox/code -> target

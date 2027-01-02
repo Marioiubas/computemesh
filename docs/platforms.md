@@ -87,6 +87,31 @@ no releases yet, so these are commits of its repository. Each was tested on
 `scripts/test-sandbox-versions.py` runs these tests. CI does so when the
 broker backend or its tests change.
 
+### Ubuntu 26.04: do not add Sandbox's `broker-bwrap` profile
+
+Ubuntu 23.10 and newer let a program create the sandbox only if an AppArmor
+profile allows it.
+
+- **Ubuntu 24.04** has no such profile for `bwrap`. Install the one that
+  Sandbox ships.
+- **Ubuntu 26.04** has its own profile for `/usr/bin/bwrap`, and isolated
+  jobs work without any setup. Do not add `broker-bwrap` from Sandbox: two
+  profiles for the same program cancel each other, and then `bwrap` fails
+  for every program on the computer. Isolated tasks fail with `bwrap:
+  loopback: Failed RTM_NEWADDR: Operation not permitted`; they do not run
+  without isolation.
+
+If `broker-bwrap` is on a 26.04 host, for example after an upgrade from
+24.04, remove it:
+
+```bash
+sudo apparmor_parser -R /etc/apparmor.d/broker-bwrap && sudo rm /etc/apparmor.d/broker-bwrap
+```
+
+Tested on 2027-01-01 with ComputeMesh 1.7.0 and Sandbox `1893840` and
+`60b4208`: on a Mac mini with Ubuntu 26.04 and on GitHub's ubuntu-26.04, where
+the jobs failed with both profiles and worked again after the removal.
+
 ### What the broker sandbox does not do
 
 Found by the independent broker acceptance of 1.3.0-rc.9 (Sandbox
@@ -199,5 +224,6 @@ and the client must all be 1.6 or newer.
 | Platform | Native suite | Broker suite (real Sandbox, required mode) |
 |---|---|---|
 | Linux (ubuntu-24.04) | CI | CI `broker` job (Sandbox pinned in `ci.yml`) |
+| Linux (ubuntu-26.04) | Not run | CI `broker` job |
 | macOS (macos-15; locally aarch64) | CI | CI `broker` job; also run locally |
 | Windows | CI (`tests/windows.rs`, including refusing `--broker`) | Not applicable: refused |
