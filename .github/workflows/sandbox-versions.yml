@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-26.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -41,12 +41,13 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap build-essential cmake
-          # As in ci.yml: user namespaces for the system bwrap only.
-          gate=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [ -f "$gate" ] && [ "$(cat "$gate")" = "1" ]; then
+          # As in ci.yml: for the system bwrap only, and only if it has none.
+          if ! bwrap --unshare-user --unshare-net --ro-bind / / /bin/true; then
             sudo install -m 0644 sandbox/code/packaging/apparmor/broker-bwrap /etc/apparmor.d/broker-bwrap
             sudo apparmor_parser -r /etc/apparmor.d/broker-bwrap
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }} # two Ubuntu versions must not share a cache
       - run: python3 scripts/test-sandbox-versions.py sandbox --build "$RUNNER_TEMP/sandbox-builds"
